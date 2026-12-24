@@ -1,0 +1,61 @@
+use wr_connect_proof::screen::{Observation, ScreenKind, Seen, classify};
+
+fn seen(desktop: &str, signed_in: bool, locked: bool, uac: bool, fresh_boot: bool) -> Seen {
+    classify(&Observation {
+        desktop: desktop.into(),
+        session: 1,
+        signed_in,
+        locked,
+        uac_prompt: uac,
+        fresh_boot,
+    })
+}
+
+#[test]
+fn the_three_required_screens() {
+    assert_eq!(
+        seen("Winlogon", true, false, true, false),
+        Seen::Screen(ScreenKind::Uac)
+    );
+    assert_eq!(
+        seen("Winlogon", true, true, false, false),
+        Seen::Screen(ScreenKind::Lock)
+    );
+    assert_eq!(
+        seen("Winlogon", false, false, false, true),
+        Seen::Screen(ScreenKind::LoginAfterRestart)
+    );
+}
+
+#[test]
+fn similar_screens_are_not_mixed_up() {
+    assert_eq!(
+        seen("Winlogon", false, false, false, false),
+        Seen::Screen(ScreenKind::LoginAfterSignOut)
+    );
+    assert_eq!(
+        seen("Default", true, true, false, false),
+        Seen::Screen(ScreenKind::LockCover)
+    );
+    assert_eq!(
+        seen("Winlogon", true, true, true, false),
+        Seen::Screen(ScreenKind::Lock),
+        "locking while a UAC prompt is open"
+    );
+    assert_eq!(
+        seen("Default", true, false, false, false),
+        Seen::Screen(ScreenKind::Desktop)
+    );
+}
+
+#[test]
+fn other_screens_are_never_counted() {
+    for other in [
+        seen("Winlogon", true, false, false, false), // Ctrl+Alt+Del
+        seen("Default", true, false, true, false),   // UAC without the secure screen
+        seen("Screen-saver", true, true, false, false),
+        seen("", true, false, false, false),
+    ] {
+        assert!(matches!(other, Seen::Other(_)));
+    }
+}

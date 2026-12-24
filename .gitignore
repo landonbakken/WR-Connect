@@ -1,0 +1,7 @@
+# Rust build output
+target/
+
+# Results of the M0 proof. Stills and clips may show private things.
+proof-output/
+*.h264
+*.mp4
