@@ -2,7 +2,7 @@
 
 WR-Connect, a personal remote desktop: a Windows host and a client for Windows and Ubuntu, over Tailscale. The full plan, including the owner's setup and decisions, is in [docs/PLAN.md](docs/PLAN.md); `§` numbers below point to its sections. Finished items are deleted from this file, so the plan is where the full spec stays.
 
-**Status: planning only. Do not start any build work until the owner says so.**
+**Status: the owner approved starting M0 on 2026-12-24.** Later sections still wait for the owner test before them.
 
 **Tags:** `[design]` needs the owner's approval on a choice first. `[alone]` can't run beside other work. `after:` needs that item merged first. `(?)` is unclear; the text holds the best guess.
 
@@ -32,7 +32,7 @@ These are standing rules, not tasks.
 
 ## M0: UAC and login screen proof
 
-- Install the build tools after the owner agrees: Rust, the MSVC build tools, and what SDL3 and FFmpeg need. Done when an empty project builds on Windows and Ubuntu.
+- Install the build tools after the owner agrees: Rust and the MSVC build tools. Done when an empty project builds on Windows.
   Rust is not on the PATH of the owner's laptop. The host itself should only need finished programs copied to it.
 - Prove that capture, hardware encoding and input work on the UAC and login screens of the host with a small test program. after: Install the build tools
   If hardware encoding fails there, use a software encoder on those screens only.
@@ -41,7 +41,9 @@ These are standing rules, not tasks.
 
 ## M1: Video and basic input
 
-- Create the Cargo workspace with `crates/protocol`, `crates/host` (Windows only) and `crates/client`, one shared version number and one name constant. Done when all three build. `[alone]` after: Install the build tools
+- Set up building on Ubuntu, and install what SDL3 and FFmpeg need on both OSes, after the owner agrees. Done when an empty project builds on Ubuntu.
+  Moved here from M0 by the owner. WSL on the laptop has no Linux distribution; the other choice is the owner's Ubuntu computer.
+- Create the Cargo workspace with `crates/protocol`, `crates/host` (Windows only) and `crates/client`, one shared version number and one name constant. Done when all three build. `[alone]` after: Set up building on Ubuntu
 - Define the message types and handshake in `crates/protocol`, with round-trip and malformed-message tests. `[design]` after: Create the Cargo workspace
   Control: reliable stream (handshake, settings, keyframe requests, stats). Input: reliable stream, highest priority, queued absolute mouse moves coalesced. Video and sound: datagrams. Cursor shape and state: reliable stream. Clipboard: reliable stream, lowest priority, never delays input. The version check comes right after the host key check, in a fixed format that never changes.
 - Add video packetizing to `crates/protocol`, with tests for lost, duplicated and reordered packets. after: Define the message types
