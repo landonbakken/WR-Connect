@@ -32,9 +32,7 @@ These are standing rules, not tasks.
 
 ## M0: UAC and login screen proof
 
-- Prove that capture, hardware encoding and input work on the UAC and login screens of the host with a small test program.
-  If hardware encoding fails there, use a software encoder on those screens only.
-- Owner test, then stop: hand over exact steps to run the proof on the host.
+- Owner test, then stop: hand over exact steps to run the proof on the host. The steps are in [proof/README.md](proof/README.md).
   Done when the results are clear for both screens.
 
 ## M1: Video and basic input
