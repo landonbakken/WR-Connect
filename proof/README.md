@@ -69,7 +69,8 @@ this test remotely, because it includes signing out and restarting.
    that is not the login screen. Use Restart and not Shut down, which does not fully restart Windows.
 
 8. When the login screen is back, press **Space** once so the PIN or password box shows, then **touch
-   nothing for 90 seconds**. Then sign in.
+   nothing for 2 minutes**. The test waits 20 seconds before it starts, and tries again if
+   something was not ready. Then sign in.
 
 9. **Get the report:** open an administrator terminal again, as in step 2, and run:
 
@@ -103,12 +104,15 @@ The `RESULT` line near the top sums it up. Each screen then has its own line:
 |---|---|
 | `WORKS with hardware encoding` | Best result. Nothing special is needed for this screen. |
 | `WORKS, but only with software encoding` | Fine too. WR-Connect will use the software encoder on this screen. The FAIL line has the exact error. |
+| `WORKS with software encoding. Hardware encoding ran, but ...` | The software encoder is fine. The hardware encoder made video that could not be played back to check it. Send the report and log. |
+| `NOT VERIFIED` | Video was made, but could not be played back to check it. Send the report and log. |
 | `PROBLEM - did not work: ...` | Something needs a different design. Send the report and log. |
 | `NOT FINISHED` | The screen closed too early. Show it again for longer. |
 | `NOT TESTED YET` | The screen was never seen. Repeat its step. |
 
 Below that is a PASS or FAIL line for the mouse, keyboard, screen capture, hardware encoding and
-software encoding. Software encoding says `NOT NEEDED` when hardware encoding works. If the mouse or
+software encoding. `NOT VERIFIED` means the encoder ran, but its clip could not be checked, and the
+line gives the reason. Software encoding says `NOT NEEDED` when hardware encoding works. If the mouse or
 keyboard fails, first repeat the step without touching either, since your own movement can cause it.
 
 ## If something goes wrong

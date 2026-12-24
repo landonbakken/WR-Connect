@@ -84,7 +84,12 @@ pub fn capture(png: &Path, still_here: StillHere, log: Log) -> Checked {
         }
         let seconds = start.elapsed().as_secs_f64();
         let picture = picture.ok_or(format!(
-            "Windows started the capture but gave no image in {CAPTURE_SECONDS} seconds"
+            "Windows started the capture but gave no image in {CAPTURE_SECONDS} seconds{}",
+            if capture.empty {
+                ", only an empty first one"
+            } else {
+                ""
+            }
         ))?;
         picture.save_png(png)?;
         let share = picture.visible_share() * 100.0;
@@ -288,7 +293,7 @@ pub fn encode(
             }
         };
         if stats.clip == ClipCheck::Black && screen && !screen_visible {
-            stats.clip = ClipCheck::NotChecked("the captured screen was black too".into());
+            stats.clip = ClipCheck::SourceBlack;
         }
         Ok(Some((stats, frames.problem.take())))
     };
@@ -296,16 +301,7 @@ pub fn encode(
         // A finished run counts, even if the screen closed while the clip was being saved.
         Ok(Some((stats, problem))) => {
             // Capture worked on its own, so failing to pass its images on is a real fault.
-            let verdict = stats.judge().and(match problem {
-                Some(why) if screen_visible => Err(format!(
-                    "the encoder ran, but not on live screen images: {why}"
-                )),
-                _ => Ok(()),
-            });
-            match verdict {
-                Ok(()) => (State::Pass, stats.describe()),
-                Err(why) => (State::Fail, format!("{why} - {}", stats.describe())),
-            }
+            stats.outcome(problem.as_deref().filter(|_| screen_visible))
         }
         Ok(None) => closed_early(),
         Err(_) if !still_here() => closed_early(),

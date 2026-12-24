@@ -5,7 +5,7 @@ use super::service::Service;
 use super::store::{self, Run};
 use super::{Explain, Outcome, local_time, security, session, unix_time};
 use crate::limits::{self, InstallState};
-use crate::report::{overall, verdict};
+use crate::report::{overall, verdict, word};
 use crate::results::State;
 use crate::screen::ScreenKind;
 use std::path::Path;
@@ -197,9 +197,8 @@ pub fn self_test(folder: &Path) -> Outcome<()> {
     let still_here = || true;
     let log = |text: &str| println!("  {text}");
     let show = |what: &str, (state, detail): Checked| {
-        let good = state == State::Pass;
-        println!("{} {what}: {detail}", if good { "PASS" } else { "FAIL" });
-        good
+        println!("{} {what}: {detail}", word(state));
+        state == State::Pass
     };
     println!("Testing the normal desktop for about 30 seconds. No input is sent.");
     let visible = show(
@@ -232,6 +231,6 @@ pub fn self_test(folder: &Path) -> Outcome<()> {
     if visible && hardware && software {
         Ok(())
     } else {
-        Err("At least one check failed. See the FAIL lines above.".into())
+        Err("At least one check did not pass. See the lines above.".into())
     }
 }

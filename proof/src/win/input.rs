@@ -1,6 +1,7 @@
 //! Harmless input checks. Windows is asked afterwards whether the input arrived, because
 //! `SendInput` can report success for input that never gets there.
 
+use super::session::InputDesktop;
 use super::{Explain, Outcome};
 use std::thread::sleep;
 use std::time::Duration;
@@ -111,13 +112,38 @@ pub fn release_key() -> Outcome<()> {
     send(ctrl_event(KEYEVENTF_KEYUP))
 }
 
+/// Lets go of the test key on whichever screen is showing now. A new thread is needed because
+/// this one belongs to the screen that has just closed.
+fn release_key_elsewhere() -> Outcome<()> {
+    let release = || {
+        InputDesktop::open()?.attach_thread()?;
+        release_key()
+    };
+    let mut result = Ok(());
+    for _ in 0..TRIES {
+        result = std::thread::Builder::new()
+            .spawn(release)
+            .explain("starting a thread")
+            .and_then(|t| {
+                t.join()
+                    .unwrap_or_else(|_| Err("internal error: the thread stopped".into()))
+            });
+        if result.is_ok() {
+            break;
+        }
+        // Windows may still be switching screens.
+        sleep(Duration::from_millis(100));
+    }
+    result
+}
+
 fn ctrl_is_down() -> bool {
     // SAFETY: no pointers. The top bit means "down now".
     unsafe { GetAsyncKeyState(i32::from(VK_LCONTROL.0)) < 0 }
 }
 
 /// Presses and releases Left Ctrl, which does nothing on its own.
-pub fn check_key() -> Outcome<String> {
+pub fn check_key(log: &dyn Fn(&str)) -> Outcome<String> {
     let mut last = "";
     for _ in 0..TRIES {
         if ctrl_is_down() {
@@ -128,7 +154,15 @@ pub fn check_key() -> Outcome<String> {
         send(ctrl_event(KEYBD_EVENT_FLAGS(0)))?;
         sleep(Duration::from_millis(40));
         let down = ctrl_is_down();
-        release_key()?;
+        if let Err(why) = release_key() {
+            // The screen probably changed while the key was down. It must not stay down.
+            log(&format!("could not release the test key: {why}"));
+            match release_key_elsewhere() {
+                Ok(()) => log("released the test key on the screen that is showing now"),
+                Err(e) => log(&format!("the test key may still be held down: {e}")),
+            }
+            return Err(why);
+        }
         sleep(Duration::from_millis(40));
         match (down, ctrl_is_down()) {
             (true, false) => {

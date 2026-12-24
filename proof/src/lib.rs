@@ -7,6 +7,7 @@ pub mod limits;
 pub mod report;
 pub mod results;
 pub mod screen;
+pub mod supervise;
 #[cfg(windows)]
 pub mod win;
 

@@ -8,18 +8,15 @@ use super::{Explain, Outcome, input, local_time, security};
 use crate::cli::Previous;
 use crate::results::{Results, State, Step};
 use crate::screen::{Observation, ScreenKind, Seen, classify};
+use crate::supervise::EXIT_HUNG;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::WAIT_TIMEOUT;
-use windows::Win32::System::Threading::WaitForSingleObject;
+use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess, WaitForSingleObject};
 
-/// Told to the service through the exit code, so the next agent can blame the right check.
-pub const EXIT_HUNG: u32 = 75;
 /// Longer than any check takes when it works.
 const STEP_LIMIT: Duration = Duration::from_secs(60);
-/// A screen must stay this long before it is tested.
-const SETTLE: Duration = Duration::from_secs(1);
 const LOOK_EVERY: Duration = Duration::from_millis(250);
 
 #[derive(Clone)]
@@ -71,6 +68,8 @@ pub fn run(parent: u32, fresh_boot: bool, previous: Previous) -> Outcome<()> {
         watch(&watched, &log, own_session, fresh_boot);
     });
 
+    // The showing that was last tried, and when that try ended.
+    let mut last_try: Option<(u32, Instant)> = None;
     loop {
         // SAFETY: the handle is owned by `service`. The wait also paces this loop.
         let wait = unsafe { WaitForSingleObject(service.0, LOOK_EVERY.as_millis() as u32) };
@@ -82,7 +81,10 @@ pub fn run(parent: u32, fresh_boot: bool, previous: Previous) -> Outcome<()> {
         let Some((observation, Seen::Screen(kind))) = now.seen else {
             continue;
         };
-        if now.since.elapsed() < SETTLE {
+        let since_last_try = last_try
+            .filter(|(visit, _)| *visit == now.visit)
+            .map(|(_, ended)| ended.elapsed());
+        if !kind.ready(now.since.elapsed(), since_last_try) {
             continue;
         }
         let before = results.attempts.iter().filter(|a| a.open).count();
@@ -103,6 +105,9 @@ pub fn run(parent: u32, fresh_boot: bool, previous: Previous) -> Outcome<()> {
             &format!("{}: {} {state:?}: {detail}", kind.title(), step.title()),
         );
         results.finish(attempt, step, state, detail);
+        if results.attempts.get(attempt).is_some_and(|a| !a.open) {
+            last_try = Some((now.visit, Instant::now()));
+        }
         store.save_results(&results)?;
         remove_worse_files(&store, &results, kind);
     }
@@ -170,25 +175,36 @@ fn check(
     let visible = a.passed(Step::Capture);
     let (shared, log_store) = (shared.clone(), store.clone());
     let still_here = move || view(&shared).visit == visit;
-    let gone = still_here.clone();
+    let still_showing = still_here.clone();
     let work = move || {
         let log = |text: &str| log_store.log("check", text);
         match step {
             Step::Mouse => to_checked(input::check_mouse()),
-            Step::Keyboard => to_checked(input::check_key()),
+            Step::Keyboard => to_checked(input::check_key(&log)),
             Step::Capture => run::capture(&png, &still_here, &log),
             Step::HardwareEncode => run::encode(true, true, &mp4, visible, &still_here, &log),
             Step::SoftwareEncode => run::encode(false, true, &mp4, visible, &still_here, &log),
         }
     };
     match on_input_desktop(work) {
-        Some((State::Fail, _)) if !gone() => {
-            (State::Interrupted, "the screen closed too early".into())
+        Some((State::Fail, detail)) => {
+            // Give `watch` time to notice if the screen closing is what caused this.
+            sleep(LOOK_EVERY * 2);
+            if still_showing() {
+                (State::Fail, detail)
+            } else {
+                (State::Interrupted, "the screen closed too early".into())
+            }
         }
         Some(checked) => checked,
         None => {
             store.log("agent", "the check never finished; restarting");
-            std::process::exit(EXIT_HUNG as i32);
+            // The log and results are already in their files: both are written without a buffer.
+            // A normal exit runs driver clean-up code, which could wait forever for the stuck
+            // thread.
+            // SAFETY: this ends only this process, and does not return if it works.
+            let _ = unsafe { TerminateProcess(GetCurrentProcess(), EXIT_HUNG) };
+            std::process::abort();
         }
     }
 }

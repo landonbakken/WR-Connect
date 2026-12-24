@@ -1,11 +1,11 @@
 //! The temporary Windows service: keeps one agent running in the session on the monitor, and
 //! switches itself off after the safety limit.
 
-use super::agent::EXIT_HUNG;
 use super::store::{self, Run};
 use super::{Explain, Handle, Outcome, security, session, unix_time, wide};
 use crate::cli::{Previous, agent_args};
 use crate::limits;
+use crate::supervise::{AgentCheck, FIRST_BACKOFF, check_agent, may_start, next_backoff};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -25,8 +25,6 @@ use windows::Win32::System::Threading::{
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 
 static STOP: AtomicBool = AtomicBool::new(false);
-const NO_SESSION: u32 = u32::MAX;
-const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
 /// Hands this process to Windows' service manager. Returns when the service has stopped.
 pub fn run() -> Outcome<()> {
@@ -138,7 +136,7 @@ fn supervise() -> Outcome<()> {
     let mut previous = Previous::Stopped;
     let mut agent: Option<Agent> = None;
     let mut wait_until = Instant::now();
-    let mut backoff = Duration::from_secs(1);
+    let mut backoff = FIRST_BACKOFF;
     while !STOP.load(Ordering::SeqCst) {
         if let Some(why) = limits::expired(&state, unix_time(), started.elapsed().as_secs()) {
             log(&format!("switching off for good: {why}"));
@@ -152,28 +150,26 @@ fn supervise() -> Outcome<()> {
         let console = unsafe { WTSGetActiveConsoleSessionId() };
 
         if let Some(running) = agent.take() {
-            if let Some(code) = running.exit_code() {
-                log(&format!("the agent ended with code {code}"));
-                previous = match code {
-                    EXIT_HUNG => Previous::Hung,
-                    0 => Previous::Stopped,
-                    _ => Previous::Crashed,
-                };
-                backoff = if running.started.elapsed() > Duration::from_secs(60) {
-                    Duration::from_secs(1)
-                } else {
-                    (backoff * 2).min(MAX_BACKOFF)
-                };
-                wait_until = Instant::now() + backoff;
-            } else if running.session != console {
-                log(&format!("the monitor moved to session {console}"));
-                running.stop();
-                previous = Previous::Stopped;
-            } else {
-                agent = Some(running);
+            let code = running.exit_code();
+            match check_agent(code, running.session, console) {
+                AgentCheck::Keep => agent = Some(running),
+                AgentCheck::Ended(how) => {
+                    log(&format!(
+                        "the agent ended with code {}",
+                        code.unwrap_or_default()
+                    ));
+                    previous = how;
+                    backoff = next_backoff(backoff, running.started.elapsed());
+                    wait_until = Instant::now() + backoff;
+                }
+                AgentCheck::Moved => {
+                    log(&format!("the monitor moved to session {console}"));
+                    running.stop();
+                    previous = Previous::Stopped;
+                }
             }
         }
-        if agent.is_none() && console != NO_SESSION && Instant::now() >= wait_until {
+        if may_start(agent.is_some(), console, Instant::now() >= wait_until) {
             match Agent::start(&exe, console, !anyone_yet, previous) {
                 Ok(new) => {
                     log(&format!("agent started in session {console}"));
@@ -181,7 +177,7 @@ fn supervise() -> Outcome<()> {
                 }
                 Err(why) => {
                     log(&why);
-                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                    backoff = next_backoff(backoff, Duration::ZERO);
                     wait_until = Instant::now() + backoff;
                 }
             }

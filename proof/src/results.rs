@@ -5,8 +5,6 @@ use crate::screen::{Observation, ScreenKind};
 use serde::{Deserialize, Serialize};
 
 pub const MIN_FPS: f64 = 57.0;
-/// Attempts each time a screen is shown.
-const PER_VISIT: usize = 2;
 /// Complete attempts for one kind of screen.
 const PER_SCREEN: usize = 6;
 /// All attempts for one kind of screen, including interrupted ones. Bounds disk use.
@@ -47,6 +45,8 @@ pub enum State {
     Running,
     Pass,
     Fail,
+    /// Video was encoded, but its clip could not be saved or played back to check it.
+    Unverified,
     /// The screen went away before the check finished. Says nothing about whether it works.
     Interrupted,
     NotNeeded,
@@ -170,7 +170,7 @@ impl Results {
         let of_kind = || self.attempts.iter().filter(|a| a.kind == kind);
         let total = of_kind().count();
         if of_kind().any(Attempt::perfect)
-            || of_kind().filter(|a| a.visit == visit).count() >= PER_VISIT
+            || of_kind().filter(|a| a.visit == visit).count() >= kind.tries_per_visit()
             || of_kind().filter(|a| !a.interrupted()).count() >= PER_SCREEN
             || total >= PER_SCREEN_TOTAL
         {
@@ -229,7 +229,8 @@ impl Results {
             .filter(|a| a.kind == kind)
             .max_by_key(|a| {
                 let count = |state| a.steps.iter().filter(|s| s.state == state).count();
-                (a.perfect(), count(State::Pass), count(State::Fail))
+                let not_passed = count(State::Fail) + count(State::Unverified);
+                (a.perfect(), count(State::Pass), not_passed)
             })
     }
 }
@@ -255,13 +256,35 @@ pub enum ClipCheck {
     ShowsPicture,
     /// The clip was decoded again, but was black although the source was not.
     Black,
+    /// The clip was decoded again and was black, but so was the captured screen. That is the
+    /// capture's fault, not the encoder's.
+    SourceBlack,
     /// The clip could not be written or decoded. The reason goes in the report.
     NotChecked(String),
 }
 
 impl EncodeStats {
-    /// `Ok` when the encoder really kept up with 60 frames a second, otherwise why not.
-    pub fn judge(&self) -> Result<(), String> {
+    /// Passes only when the encoder kept up with 60 frames a second and its clip was played
+    /// back. `not_live` says why the encoder did not get live screen images, if it should have.
+    pub fn outcome(&self, not_live: Option<&str>) -> (State, String) {
+        let fault = self.fault().and(match not_live {
+            Some(why) => Err(format!(
+                "the encoder ran, but not on live screen images: {why}"
+            )),
+            None => Ok(()),
+        });
+        let details = self.describe();
+        match (fault, &self.clip) {
+            (Err(why), _) => (State::Fail, format!("{why} - {details}")),
+            (Ok(()), ClipCheck::NotChecked(_)) => (
+                State::Unverified,
+                format!("encoded but not verified - {details}"),
+            ),
+            (Ok(()), _) => (State::Pass, details),
+        }
+    }
+
+    fn fault(&self) -> Result<(), String> {
         if self.frames_out == 0 || self.bytes == 0 {
             return Err("the encoder produced no video".into());
         }
@@ -283,10 +306,13 @@ impl EncodeStats {
         Ok(())
     }
 
-    pub fn describe(&self) -> String {
+    fn describe(&self) -> String {
         let clip = match &self.clip {
             ClipCheck::ShowsPicture => "the clip plays back and shows a picture".into(),
             ClipCheck::Black => "the clip is black".into(),
+            ClipCheck::SourceBlack => {
+                "the clip plays back but is black, as the captured screen was".into()
+            }
             ClipCheck::NotChecked(why) => format!("the clip could not be checked: {why}"),
         };
         format!(

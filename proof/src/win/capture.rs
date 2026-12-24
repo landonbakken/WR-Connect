@@ -214,6 +214,10 @@ pub struct Capture {
     pub height: u32,
     /// How often Windows ended the capture and it had to be started again.
     pub restarts: u32,
+    /// Windows gave an image with nothing in it before any real one.
+    pub empty: bool,
+    /// No image has been kept since the capture was last started.
+    waiting: bool,
 }
 
 impl Capture {
@@ -225,6 +229,8 @@ impl Capture {
             width: 0,
             height: 0,
             restarts: 0,
+            empty: false,
+            waiting: true,
         };
         capture.connect()?;
         Ok(capture)
@@ -243,6 +249,7 @@ impl Capture {
             match unsafe { output.DuplicateOutput(&self.gpu.device) } {
                 Ok(d) => {
                     self.duplication = Some(d);
+                    self.waiting = true;
                     return Ok(());
                 }
                 Err(_) if Instant::now() < give_up => {
@@ -275,9 +282,11 @@ impl Capture {
                 }
                 Err(e) => return Err(e).explain("capturing the screen"),
             }
-            // Zero means only the mouse pointer moved.
-            let copied = if info.LastPresentTime != 0 {
-                self.keep(resource).map(|()| true)
+            // Zero means the picture did not change. A still screen may give nothing else, so
+            // such an image is used until a changed one arrives.
+            let changed = info.LastPresentTime != 0;
+            let copied = if changed || self.waiting {
+                self.keep(resource, changed)
             } else {
                 Ok(false)
             };
@@ -289,7 +298,9 @@ impl Capture {
         }
     }
 
-    fn keep(&mut self, resource: Option<IDXGIResource>) -> Outcome<()> {
+    /// Copies the image to `latest`. An unchanged one is skipped, returning false, if it is
+    /// black: it may be empty, and must not count as a black screen when a real one follows.
+    fn keep(&mut self, resource: Option<IDXGIResource>, changed: bool) -> Outcome<bool> {
         let resource = resource.ok_or("Windows gave an empty screen image")?;
         let image: ID3D11Texture2D = resource.cast().explain("reading the screen image")?;
         let mut desc = D3D11_TEXTURE2D_DESC::default();
@@ -301,6 +312,15 @@ impl Capture {
                     "the screen image has an unexpected format ({})",
                     desc.Format.0
                 ));
+            }
+            if !changed {
+                let picture = self.gpu.read_back(&image, |stride, data| {
+                    Image::from_rows(desc.Width, desc.Height, stride, data)
+                })?;
+                if picture.is_none_or(|p| p.is_black()) {
+                    self.empty = true;
+                    return Ok(false);
+                }
             }
             if self.latest.is_none() || (self.width, self.height) != (desc.Width, desc.Height) {
                 self.latest = Some(self.gpu.texture(
@@ -318,7 +338,8 @@ impl Capture {
                 self.gpu.context.CopyResource(latest, &image);
             }
         }
-        Ok(())
+        self.waiting = false;
+        Ok(true)
     }
 
     pub fn image(&self) -> Outcome<Option<Image>> {

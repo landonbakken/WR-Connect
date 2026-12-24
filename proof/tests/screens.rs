@@ -1,3 +1,4 @@
+use std::time::Duration;
 use wr_connect_proof::screen::{Observation, ScreenKind, Seen, classify};
 
 fn seen(desktop: &str, signed_in: bool, locked: bool, uac: bool, fresh_boot: bool) -> Seen {
@@ -7,6 +8,7 @@ fn seen(desktop: &str, signed_in: bool, locked: bool, uac: bool, fresh_boot: boo
         signed_in,
         locked,
         uac_prompt: uac,
+        login_program: true,
         fresh_boot,
     })
 }
@@ -58,4 +60,49 @@ fn other_screens_are_never_counted() {
     ] {
         assert!(matches!(other, Seen::Other(_)));
     }
+}
+
+#[test]
+fn an_empty_screen_during_start_up_is_not_the_login_screen() {
+    for desktop in ["Default", "Winlogon"] {
+        for fresh_boot in [true, false] {
+            let o = Observation {
+                desktop: desktop.into(),
+                session: 1,
+                signed_in: false,
+                locked: false,
+                uac_prompt: false,
+                login_program: false,
+                fresh_boot,
+            };
+            assert!(matches!(classify(&o), Seen::Other(_)), "{o:?}");
+        }
+    }
+}
+
+const fn secs(s: u64) -> Duration {
+    Duration::from_secs(s)
+}
+
+#[test]
+fn login_screens_must_settle_for_longer() {
+    for kind in [ScreenKind::LoginAfterRestart, ScreenKind::LoginAfterSignOut] {
+        assert!(!kind.ready(secs(19), None));
+        assert!(kind.ready(secs(20), None));
+    }
+    for kind in [ScreenKind::Uac, ScreenKind::Lock, ScreenKind::Desktop] {
+        assert!(!kind.ready(Duration::from_millis(900), None));
+        assert!(kind.ready(secs(1), None));
+    }
+}
+
+#[test]
+fn login_retries_are_spaced_out() {
+    let login = ScreenKind::LoginAfterRestart;
+    assert!(!login.ready(secs(60), Some(secs(0))));
+    assert!(!login.ready(secs(60), Some(secs(14))));
+    assert!(login.ready(secs(60), Some(secs(15))));
+    assert!(!login.ready(secs(5), Some(secs(15))), "still settling");
+    // A UAC prompt closes by itself, so its retry comes at once.
+    assert!(ScreenKind::Uac.ready(secs(30), Some(secs(0))));
 }

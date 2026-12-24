@@ -24,7 +24,7 @@ fn attempt(kind: ScreenKind, states: [State; 5]) -> Attempt {
     }
 }
 
-use State::{Fail, Interrupted, NotNeeded, Pass};
+use State::{Fail, Interrupted, NotNeeded, Pass, Unverified};
 const GOOD: [State; 5] = [Pass, Pass, Pass, Pass, NotNeeded];
 const SOFTWARE: [State; 5] = [Pass, Pass, Pass, Fail, Pass];
 
@@ -112,4 +112,24 @@ fn the_best_try_is_shown_and_named() {
     let text = render(&results, &[]);
     assert!(text.contains("This is try 2 of 2"));
     assert!(text.contains("All 3 screens work with hardware encoding."));
+}
+
+#[test]
+fn unverified_video_is_never_called_working_hardware() {
+    let fallback = [Pass, Pass, Pass, Unverified, Pass];
+    assert!(say(fallback).starts_with("WORKS with software encoding. Hardware encoding ran"));
+    assert!(overall(&all([GOOD, fallback, GOOD])).contains("at least one needs software"));
+
+    for neither in [
+        [Pass, Pass, Pass, Unverified, Unverified],
+        [Pass, Pass, Pass, Unverified, Fail],
+        [Pass, Pass, Pass, Fail, Unverified],
+    ] {
+        assert!(say(neither).starts_with("NOT VERIFIED"));
+        let results = all([GOOD, neither, GOOD]);
+        assert!(overall(&results).starts_with("1 of 3 screens made video that could not"));
+        assert!(render(&results, &[]).contains("NOT VERIFIED Lock screen - "));
+    }
+    assert!(say([Pass, Fail, Pass, Unverified, Pass]).starts_with("PROBLEM"));
+    assert!(say([Pass, Pass, Pass, Unverified, Interrupted]).starts_with("NOT FINISHED"));
 }

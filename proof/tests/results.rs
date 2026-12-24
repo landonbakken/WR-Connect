@@ -9,6 +9,7 @@ fn observation() -> Observation {
         signed_in: true,
         locked: false,
         uac_prompt: true,
+        login_program: false,
         fresh_boot: false,
     }
 }
@@ -164,7 +165,7 @@ fn stats() -> EncodeStats {
 
 #[test]
 fn encoding_is_judged_by_what_came_out() {
-    assert_eq!(stats().judge(), Ok(()));
+    assert_eq!(stats().outcome(None).0, State::Pass);
     let bad = [
         EncodeStats {
             frames_out: 0,
@@ -188,14 +189,76 @@ fn encoding_is_judged_by_what_came_out() {
         },
     ];
     for s in bad {
-        assert!(s.judge().is_err(), "{s:?}");
+        assert_eq!(s.outcome(None).0, State::Fail, "{s:?}");
     }
+    let (state, detail) = stats().outcome(Some("capture broke"));
+    assert_eq!(state, State::Fail);
+    assert!(detail.contains("capture broke"));
+}
+
+#[test]
+fn a_clip_that_was_not_checked_is_not_a_pass() {
     let unchecked = EncodeStats {
-        clip: ClipCheck::NotChecked("no player".into()),
+        clip: ClipCheck::NotChecked("no headers".into()),
         ..stats()
     };
-    assert_eq!(unchecked.judge(), Ok(()));
-    assert!(unchecked.describe().contains("no player"));
+    let (state, detail) = unchecked.outcome(None);
+    assert_eq!(state, State::Unverified);
+    assert!(detail.starts_with("encoded but not verified"), "{detail}");
+    assert!(detail.contains("no headers"), "{detail}");
+
+    let slow = EncodeStats {
+        fps: 41.0,
+        ..unchecked
+    };
+    assert_eq!(slow.outcome(None).0, State::Fail, "a real fault wins");
+}
+
+#[test]
+fn a_black_screen_is_not_blamed_on_the_encoder() {
+    let black = EncodeStats {
+        clip: ClipCheck::SourceBlack,
+        ..stats()
+    };
+    let (state, detail) = black.outcome(None);
+    assert_eq!(state, State::Pass);
+    assert!(detail.contains("as the captured screen was"), "{detail}");
+}
+
+#[test]
+fn unverified_hardware_encoding_also_tries_software() {
+    let mut r = Results::default();
+    loop {
+        let (a, step) = next(&mut r, ScreenKind::Lock, 1).unwrap();
+        if step == Step::HardwareEncode {
+            r.finish(a, step, State::Unverified, String::new());
+            break;
+        }
+        r.finish(a, step, State::Pass, String::new());
+    }
+    assert_eq!(
+        next(&mut r, ScreenKind::Lock, 1),
+        Some((0, Step::SoftwareEncode))
+    );
+    r.finish(0, Step::SoftwareEncode, State::Pass, String::new());
+    assert!(!r.attempts[0].perfect());
+    assert_eq!(
+        next(&mut r, ScreenKind::Lock, 1),
+        Some((1, Step::Mouse)),
+        "tried again"
+    );
+}
+
+#[test]
+fn a_login_screen_that_was_not_ready_gets_more_tries_but_not_endless_ones() {
+    let login = ScreenKind::LoginAfterRestart;
+    let mut r = Results::default();
+    run_all(&mut r, login, 1, &Step::ORDER);
+    assert_eq!(r.attempts.len(), 3);
+    for visit in 2..50 {
+        run_all(&mut r, login, visit, &Step::ORDER);
+    }
+    assert_eq!(r.attempts.len(), 6);
 }
 
 #[test]

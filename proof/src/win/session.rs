@@ -169,14 +169,18 @@ fn processes_named(name: &str) -> Vec<u32> {
 }
 
 pub fn observe(session: u32, fresh_boot: bool) -> Outcome<Observation> {
+    let runs_here = |name| {
+        processes_named(name)
+            .into_iter()
+            .any(|p| session_of(p) == Some(session))
+    };
     Ok(Observation {
         desktop: InputDesktop::open()?.name()?,
         session,
         signed_in: signed_in(session),
         locked: locked(session),
-        uac_prompt: processes_named("consent.exe")
-            .into_iter()
-            .any(|p| session_of(p) == Some(session)),
+        uac_prompt: runs_here("consent.exe"),
+        login_program: runs_here("LogonUI.exe"),
         fresh_boot,
     })
 }

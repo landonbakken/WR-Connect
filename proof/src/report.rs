@@ -3,10 +3,11 @@
 use crate::results::{Attempt, Results, State, Step};
 use crate::screen::ScreenKind;
 
-fn word(state: State) -> &'static str {
+pub fn word(state: State) -> &'static str {
     match state {
         State::Pass => "PASS",
         State::Fail => "FAIL",
+        State::Unverified => "NOT VERIFIED",
         State::Interrupted | State::Running => "NOT FINISHED",
         State::NotNeeded => "NOT NEEDED",
     }
@@ -39,11 +40,15 @@ pub fn verdict(attempt: Option<&Attempt>) -> String {
         return "NOT FINISHED - the screen closed too early, please show it again for longer"
             .into();
     }
-    if hardware == Some(State::Pass) {
-        "WORKS with hardware encoding".into()
-    } else {
-        "WORKS, but only with software encoding".into()
+    match (hardware, software) {
+        (Some(State::Pass), _) => "WORKS with hardware encoding",
+        (Some(State::Unverified), Some(State::Pass)) => {
+            "WORKS with software encoding. Hardware encoding ran, but its video could not be checked"
+        }
+        (_, Some(State::Pass)) => "WORKS, but only with software encoding",
+        _ => "NOT VERIFIED - video was encoded, but could not be checked",
     }
+    .into()
 }
 
 pub fn overall(results: &Results) -> String {
@@ -54,8 +59,14 @@ pub fn overall(results: &Results) -> String {
     let count = |start: &str| verdicts.iter().filter(|v| v.starts_with(start)).count();
     let problems = count("PROBLEM");
     let works = count("WORKS");
+    let unverified = count("NOT VERIFIED");
     if problems > 0 {
         format!("{problems} of 3 screens have a problem. See the FAIL lines below.")
+    } else if unverified > 0 {
+        format!(
+            "{unverified} of 3 screens made video that could not be checked. \
+             See the NOT VERIFIED lines below."
+        )
     } else if works < 3 {
         format!("Not complete: {works} of 3 screens are done. See which ones are missing below.")
     } else if count("WORKS with hardware") == 3 {
