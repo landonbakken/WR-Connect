@@ -32,9 +32,7 @@ These are standing rules, not tasks.
 
 ## M0: UAC and login screen proof
 
-- Install the build tools after the owner agrees: Rust and the MSVC build tools. Done when an empty project builds on Windows.
-  Rust is not on the PATH of the owner's laptop. The host itself should only need finished programs copied to it.
-- Prove that capture, hardware encoding and input work on the UAC and login screens of the host with a small test program. after: Install the build tools
+- Prove that capture, hardware encoding and input work on the UAC and login screens of the host with a small test program.
   If hardware encoding fails there, use a software encoder on those screens only.
 - Owner test, then stop: hand over exact steps to run the proof on the host.
   Done when the results are clear for both screens.
