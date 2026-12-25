@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod contract;
+pub mod installed;
 pub mod keys;
 pub mod layout;
 pub mod manifest;
@@ -35,8 +36,4 @@ pub fn title(program: &str) -> String {
         " (development build)"
     };
     format!("{PRODUCT} {program} {VERSION}{note}")
-}
-
-fn not_built_yet<T>(what: &str) -> Outcome<T> {
-    Err(format!("{what} is not built yet, so nothing was accepted."))
 }

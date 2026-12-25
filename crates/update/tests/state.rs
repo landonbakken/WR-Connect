@@ -1,8 +1,6 @@
 use serde_json::json;
-use std::path::Path;
-use wr_connect_update::layout::Layout;
+use wr_connect_update::Version;
 use wr_connect_update::state::{Failure, STATE_FORMAT, State};
-use wr_connect_update::{Outcome, Version};
 
 fn version(text: &str) -> Version {
     text.parse().unwrap()
@@ -40,25 +38,4 @@ fn the_saved_form_never_changes() {
     assert_eq!(serde_json::to_value(example()).unwrap(), json);
     json["later"] = 1.into();
     assert_eq!(serde_json::from_value::<State>(json).unwrap(), example());
-}
-
-#[test]
-fn nothing_is_built_yet() {
-    fn refused<T>(result: Outcome<T>) {
-        assert!(result.err().unwrap().contains("not built yet"));
-    }
-    let layout = Layout::new(Path::new("programs"), Path::new("data"));
-    let mut state = example();
-    let new = version("1.2.0");
-    refused(State::load(&layout));
-    refused(State::recover(&layout));
-    refused(state.save(&layout));
-    refused(state.next_start());
-    refused(state.healthy(new));
-    refused(state.stopped(new));
-    refused(state.failed(new, "It stopped."));
-    refused(state.check_newer(new));
-    refused(state.installed(new));
-    refused(state.allow_retry());
-    assert_eq!(state, example());
 }
