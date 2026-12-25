@@ -1,0 +1,198 @@
+//! The menu and the commands, on Windows.
+
+mod machine;
+mod processes;
+mod proof;
+mod service;
+mod system;
+
+use std::io::{BufRead, Write};
+use std::process::ExitCode;
+use wr_connect_host::args::{self, After, Command, Request};
+use wr_connect_host::{run, smart_app_control};
+use wr_connect_update::contract::ALIVE_EVERY;
+use wr_connect_update::{Outcome, PRODUCT};
+
+const FAILED: u8 = 1;
+const BAD_WORDS: u8 = 2;
+const NOT_ADMINISTRATOR: u8 = 3;
+
+pub fn main() -> ExitCode {
+    let words: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|word| word.to_string_lossy().into_owned())
+        .collect();
+    let request = match args::parse(&words) {
+        Ok(request) => request,
+        Err(why) => {
+            eprintln!("{why}\n\n{}", args::HELP);
+            return ExitCode::from(BAD_WORDS);
+        }
+    };
+    ExitCode::from(match request.command {
+        Command::Run => run_host(),
+        Command::Menu => menu(),
+        _ => command(request),
+    })
+}
+
+/// Only contract messages may reach standard output from here on.
+fn run_host() -> u8 {
+    system::keep_pipes_to_ourselves();
+    match run::serve(std::io::stdin(), std::io::stdout(), ALIVE_EVERY) {
+        Ok(()) => 0,
+        Err(_) => FAILED,
+    }
+}
+
+/// Runs one command given on the command line.
+fn command(request: Request) -> u8 {
+    let Request {
+        command,
+        silent,
+        after,
+    } = request;
+    if command.needs_administrator() && !system::is_elevated() {
+        if silent {
+            eprintln!("This needs administrator rights. Run it from an administrator terminal.");
+            return NOT_ADMINISTRATOR;
+        }
+        println!("This needs administrator rights. Windows will ask, then a new window opens.");
+        let words = format!("{} --pause", command.word());
+        return match system::run_as_administrator(&words, true) {
+            Ok(code) => code.unwrap_or(FAILED),
+            Err(why) => {
+                eprintln!("{why}");
+                NOT_ADMINISTRATOR
+            }
+        };
+    }
+    let code = report(perform(command, silent));
+    match after {
+        After::Exit => code,
+        After::Pause => {
+            ask("\nPress Enter to close this window.");
+            code
+        }
+        After::Menu => menu(),
+    }
+}
+
+fn report(result: Outcome<()>) -> u8 {
+    match result {
+        Ok(()) => 0,
+        Err(why) => {
+            eprintln!("\n{why}");
+            FAILED
+        }
+    }
+}
+
+fn perform(command: Command, silent: bool) -> Outcome<()> {
+    match command {
+        Command::Install => install(silent),
+        Command::Uninstall => uninstall(silent),
+        Command::Status => machine::status(),
+        Command::Proof => proof::run(),
+        Command::ProofReport => proof::report(),
+        Command::ProofRemove => proof::remove(),
+        Command::Help | Command::Menu | Command::Run => {
+            println!("{}", args::HELP);
+            Ok(())
+        }
+    }
+}
+
+/// Prints a question and reads the answer. `None` means there is nobody to answer.
+fn ask(question: &str) -> Option<String> {
+    println!("{question}");
+    let _ = std::io::stdout().flush();
+    let mut answer = String::new();
+    match std::io::stdin().lock().read_line(&mut answer) {
+        Ok(0) | Err(_) => None,
+        Ok(_) => Some(answer.trim().to_ascii_lowercase()),
+    }
+}
+
+fn agreed(question: &str) -> bool {
+    ask(&format!("{question} Type y for yes, then Enter."))
+        .is_some_and(|answer| answer == "y" || answer == "yes")
+}
+
+fn install(silent: bool) -> Outcome<()> {
+    // Checked before anything changes.
+    let mut machine = machine::Windows::for_install()?;
+    if let Some(warning) = smart_app_control::warning(system::smart_app_control()) {
+        println!("{warning}\n");
+        if !silent && !agreed("Install anyway?") {
+            return Err("Not installed. Nothing was changed.".into());
+        }
+    }
+    println!("Installing. This takes up to a minute.");
+    let version = wr_connect_update::VERSION;
+    let installed = wr_connect_host::install::install(&mut machine, version)?;
+    match installed.not_running {
+        None => {
+            println!("{PRODUCT} {version} is installed, and its service is running.");
+            println!("It starts by itself with Windows.");
+            Ok(())
+        }
+        Some(why) => Err(format!(
+            "{PRODUCT} {version} was installed, but its service is NOT running: {why}\n\
+             Windows will keep trying. Run \"Status\" in a minute, or \"Install or repair\" \
+             again."
+        )),
+    }
+}
+
+fn uninstall(silent: bool) -> Outcome<()> {
+    let mut machine = machine::Windows::for_uninstall()?;
+    if !silent && !agreed("Remove WR-Connect, its settings and its logs from this PC?") {
+        return Err("Nothing was removed.".into());
+    }
+    wr_connect_host::install::uninstall(&mut machine)?;
+    println!("Removed: the service, the program folder and the data folder.");
+    machine::print_what_remains();
+    Ok(())
+}
+
+fn menu() -> u8 {
+    const CHOICES: [(&str, Command); 6] = [
+        ("Install or repair", Command::Install),
+        ("Status", Command::Status),
+        ("Run the screen proof", Command::Proof),
+        ("Show proof report", Command::ProofReport),
+        ("Remove the proof", Command::ProofRemove),
+        ("Uninstall", Command::Uninstall),
+    ];
+    loop {
+        println!("\n{}\n", wr_connect_update::title("host"));
+        for (number, (name, _)) in CHOICES.iter().enumerate() {
+            println!("  {}. {name}", number + 1);
+        }
+        println!("  {}. Exit\n", CHOICES.len() + 1);
+        let Some(answer) = ask("Type a number, then Enter.") else {
+            return 0;
+        };
+        let number: usize = answer.parse().unwrap_or(0);
+        if number == CHOICES.len() + 1 || answer == "exit" {
+            return 0;
+        }
+        let Some(&(_, command)) = number.checked_sub(1).and_then(|i| CHOICES.get(i)) else {
+            println!("That is not one of the choices.");
+            continue;
+        };
+        println!();
+        if command.needs_administrator() && !system::is_elevated() {
+            println!("This needs administrator rights. Windows will ask.");
+            let words = format!("{} --then-menu", command.word());
+            match system::run_as_administrator(&words, false) {
+                // The new window carries on, with its own menu.
+                Ok(_) => return 0,
+                Err(why) => println!("{why}"),
+            }
+        } else {
+            report(perform(command, false));
+        }
+    }
+}
