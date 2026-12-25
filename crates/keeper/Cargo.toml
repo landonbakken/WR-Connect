@@ -8,6 +8,12 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[[bin]]
+name = "wr-connect-keeper"
+path = "src/main.rs"
+# It has no tests of its own, and the linker settings in build.rs would not suit them.
+test = false
+
 [dependencies]
 wr-connect-update.workspace = true
 

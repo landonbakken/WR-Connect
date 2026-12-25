@@ -59,6 +59,8 @@ pub fn busy(from: Duration, until: Duration) -> Host {
     }
 }
 
+type Behave = Box<dyn Fn(&str, usize) -> Host>;
+
 enum Item {
     Event(Event),
     /// The regular message of a host.
@@ -73,7 +75,7 @@ pub struct Sim {
     now: Duration,
     queue: Vec<(Duration, Item)>,
     /// Gives the behaviour of a version, and how many hosts were started before.
-    behave: Box<dyn Fn(&str, usize) -> Host>,
+    behave: Behave,
     host: Option<(u64, Duration, Host)>,
     starts: usize,
     stopping: bool,
