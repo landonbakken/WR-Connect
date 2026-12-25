@@ -41,7 +41,6 @@ The owner approved this design on 2026-12-24 (§3, §10): a small keeper service
 
 - Let a host update replace the keeper, including its public keys, and restore the old keeper if the new one does not run. Add it to the install test. Done when that passes on the GitHub runner. `[alone]`
   Designed in `crates/update/src/contract.rs`. Until it exists, a keeper fix or new signing keys need an installer run on the host.
-- Make `publish` list the commits since the last release before asking for the passphrase, so the owner sees anything that is not theirs.
 - Set up building on Ubuntu, and install what SDL3 and FFmpeg need on both OSes, after the owner agrees. Done when an empty project builds on Ubuntu.
   Moved here from M0 by the owner. WSL on the laptop has no Linux distribution; the other choice is the owner's Ubuntu computer.
 - Add `crates/protocol` and `crates/client` to the workspace. Done when the client builds on Windows and Ubuntu. `[alone]` after: Set up building on Ubuntu
