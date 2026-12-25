@@ -77,8 +77,10 @@ function Stop-Keeper([double]$Seconds = 30) {
 function Test-Recovery {
     $Actions = (& sc.exe qfailure WR-Connect) -join "`n"
     $Delays = [regex]::Matches($Actions, 'RESTART -- Delay = (\d+) milliseconds') | ForEach-Object { $_.Groups[1].Value }
+    # Read as stored, because sc.exe lays this one out differently from the rest.
+    $Flag = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\WR-Connect').PSObject.Properties['FailureActionsOnNonCrashFailures']
     ($Delays -join ' ') -eq '5000 10000 30000' -and $Actions -match 'RESET_PERIOD \(in seconds\)\s*: 86400' -and
-        ((& sc.exe qfailureflag WR-Connect) -join "`n") -match 'FAILURE_ACTIONS_ON_NONCRASH_FAILURES\s*: TRUE'
+        $Flag -and $Flag.Value -eq 1
 }
 
 function Assert-Service {

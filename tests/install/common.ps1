@@ -191,7 +191,13 @@ function Invoke-Program([string]$Exe, [string]$Words, [string]$Typed = '', [int]
     $Info.RedirectStandardError = $true
     $Info.CreateNoWindow = $true
     $Clock = [Diagnostics.Stopwatch]::StartNew()
-    $Process = [Diagnostics.Process]::Start($Info)
+    # The pipe takes its encoding from the console as the program starts. UTF-8 there, as on
+    # GitHub, would put a byte order mark before what is typed, which no keyboard sends.
+    $Encoding = [Console]::InputEncoding
+    try {
+        [Console]::InputEncoding = New-Object Text.UTF8Encoding $false
+        $Process = [Diagnostics.Process]::Start($Info)
+    } finally { [Console]::InputEncoding = $Encoding }
     # Both at once, or a full pipe would stop the program.
     $Output = $Process.StandardOutput.ReadToEndAsync()
     $Errors = $Process.StandardError.ReadToEndAsync()

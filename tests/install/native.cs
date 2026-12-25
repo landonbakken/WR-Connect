@@ -104,8 +104,9 @@ namespace WrConnectTest
         public static string TryAs(string user, string password, string action, string path)
         {
             IntPtr token;
-            // A network logon, which every user may do and which needs no profile.
-            Need(LogonUserW(user, ".", password, 3, 0, out token), "signing in " + user);
+            // An interactive logon, so that the attempts have the rights of somebody sitting at
+            // the PC, which include more than those of a network logon. It needs no profile.
+            Need(LogonUserW(user, ".", password, 2, 0, out token), "signing in " + user);
             try
             {
                 using (WindowsIdentity.Impersonate(token))

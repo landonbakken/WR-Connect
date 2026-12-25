@@ -58,6 +58,15 @@ try {
     $Code = Invoke-Checks 'Self-test of the install test' {
         Invoke-Check 'the update server starts' -Vital { Start-UpdateServer }
         if ($Only -contains 'Server') {
+            Invoke-Check 'what is typed to a program arrives as it is, also on a UTF-8 console' {
+                $Before = [Console]::InputEncoding
+                try {
+                    [Console]::InputEncoding = [Text.Encoding]::UTF8
+                    $Read = '$In = New-Object IO.MemoryStream; [Console]::OpenStandardInput().CopyTo($In); [BitConverter]::ToString($In.ToArray())'
+                    $Done = Invoke-Program powershell.exe "-NoProfile -Command `"$Read`"" "y`r`n"
+                } finally { [Console]::InputEncoding = $Before }
+                Assert-Equal $Done.Text '79-0D-0A' 'What arrived'
+            }
             Invoke-Check 'the server sends files the way GitHub does, and with every fault' {
                 Assert-That ((Get-WithCurl '') -like '22|*') 'An unpublished file was sent.'
                 Publish-StandIn '9.0.0' good

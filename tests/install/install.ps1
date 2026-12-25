@@ -54,7 +54,8 @@ $Code = Invoke-Checks 'Install, update and uninstall' {
     }
     Invoke-Check 'a normal user can change nothing, and cannot read the data' {
         New-TestUser
-        # Shows that the attempts themselves work.
+        # Shows that the attempts themselves work: Windows lets whoever is signed in at the PC
+        # add to a folder made here.
         $Open = "$env:PUBLIC\wr-connect-test"
         [void](New-Item -ItemType Directory -Force $Open)
         Assert-Equal (Invoke-AsUser 'add a file to' $Open) 'allowed' 'Adding a file to a public folder'
