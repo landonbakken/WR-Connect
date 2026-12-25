@@ -76,13 +76,19 @@ function New-Checkout([string]$Name, [object[]]$Edits) {
 }
 
 # The same as the release command, apart from --locked: the new version numbers change Cargo.lock,
-# but cargo keeps every other version in it.
-function Invoke-Build([string]$Manifest, [string]$Package) {
+# but cargo keeps every other version in it. Cargo reads .cargo\config.toml from the folder it is
+# started in, so it is started in the copy.
+function Invoke-Build([string]$Copy, [string]$Manifest, [string]$Package) {
     $Flags = "target.$Triple.rustflags=['-C', 'link-arg=/Brepro', '-C', 'link-arg=/PDBALTPATH:%_PDB%']"
-    & cargo build --release --manifest-path $Manifest --package $Package --target $Triple `
-        --target-dir $Target --config $Flags --config "profile.release.strip='symbols'" `
-        --config "profile.release.trim-paths='all'"
-    if ($LASTEXITCODE -ne 0) { throw "Building $Package failed." }
+    Push-Location -LiteralPath $Copy
+    try {
+        & cargo build --release --manifest-path $Manifest --package $Package --target $Triple `
+            --target-dir $Target --config $Flags --config "profile.release.strip='symbols'" `
+            --config "profile.release.trim-paths='all'"
+        if ($LASTEXITCODE -ne 0) { throw "Building $Package failed." }
+    } finally {
+        Pop-Location
+    }
 }
 
 function Assert-Holds([string]$Program, [string]$Text, [bool]$Wanted) {
@@ -100,10 +106,10 @@ function Build-Hosts([string]$Copy, [string]$To, [string[]]$Versions) {
         $Line = [regex]'(?m)^version = "\d+\.\d+\.\d+"(?=\r?\nedition)'
         if ($Line.Matches($Text).Count -ne 1) { throw 'Cargo.toml does not have one version line.' }
         Write-Text $Path $Line.Replace($Text, "version = `"$Version`"")
-        Invoke-Build $Path 'wr-connect-keeper'
+        Invoke-Build $Copy $Path 'wr-connect-keeper'
         $env:WR_CONNECT_KEEPER_EXE = "$Built\wr-connect-keeper.exe"
         $env:WR_CONNECT_PROOF_EXE = "$Built\wr-connect-proof.exe"
-        Invoke-Build $Path 'wr-connect-host'
+        Invoke-Build $Copy $Path 'wr-connect-host'
         $env:WR_CONNECT_KEEPER_EXE = $null
         $env:WR_CONNECT_PROOF_EXE = $null
         $Title = & "$Built\wr-connect-keeper.exe" version
@@ -123,10 +129,10 @@ foreach ($Name in 'RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS', 'CARGO_BUILD_RUSTFLAGS
 $env:WR_CONNECT_RELEASE = '1'
 try {
     $Fast = New-Checkout 'fast' ($TestSource + $ShortTimes)
-    Invoke-Build "$Fast\proof\Cargo.toml" 'wr-connect-proof'
+    Invoke-Build $Fast "$Fast\proof\Cargo.toml" 'wr-connect-proof'
     Build-Hosts $Fast "$Programs\fast" '0.1.0', '0.1.1'
     # After the hosts, because these are not part of a release.
-    Invoke-Build "$Fast\tests\install\tools\Cargo.toml" 'wr-connect-install-test'
+    Invoke-Build $Fast "$Fast\tests\install\tools\Cargo.toml" 'wr-connect-install-test'
     foreach ($Name in 'stand-in', 'publish', 'console-keeper') {
         Copy-Item "$Built\$Name.exe" $Programs
     }

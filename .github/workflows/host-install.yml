@@ -110,7 +110,7 @@ jobs:
           name: programs
           path: ${{ runner.temp }}\install-test\programs
           if-no-files-found: error
-          retention-days: 3
+          retention-days: 1
 
   # Tries the scripts without installing anything. If this works and "test" does not, the problem
   # is in the installer, the service or the PC, not in the scripts.

@@ -62,6 +62,8 @@ $Code = Invoke-Checks 'Folders of others, and the event log' {
         [void](New-Item -ItemType Directory $Target)
         Move-Item $DataFolder "$DataFolder.kept"
         & cmd.exe /c mklink /J $DataFolder $Target
+        # Without the link, everything below would pass too.
+        Assert-That ((Get-Item -Force $DataFolder).LinkType -eq 'Junction') 'The link could not be made.'
         Start-Keeper
         [void](Wait-Running '0.2.0' 30)
         Assert-Equal @(Get-ChildItem $Target).Count 0 'The number of files behind the link'
