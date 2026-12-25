@@ -1,0 +1,14 @@
+[package]
+name = "wr-connect-release"
+description = "The owner's command that builds, signs and publishes a WR-Connect release"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+minisign.workspace = true
+serde_json.workspace = true
+wr-connect-update.workspace = true

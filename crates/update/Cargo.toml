@@ -1,0 +1,18 @@
+[package]
+name = "wr-connect-update"
+description = "Names, update checks and the keeper-host contract, shared by every WR-Connect program"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+minisign-verify.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+minisign.workspace = true

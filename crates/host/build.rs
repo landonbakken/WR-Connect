@@ -1,0 +1,60 @@
+//! Puts the keeper and the M0 proof inside the host's `.exe`.
+//!
+//! The release command builds both first, then builds the host with these environment variables:
+//! - `WR_CONNECT_KEEPER_EXE`: full path of `wr-connect-keeper.exe`
+//! - `WR_CONNECT_PROOF_EXE`: full path of `wr-connect-proof.exe`
+//! - `WR_CONNECT_RELEASE=1`: refuse to build if either is missing
+//!
+//! Without them the host still builds, and says what is missing when it is needed.
+
+use std::path::{Path, PathBuf};
+use std::{env, fs, process};
+
+fn main() {
+    println!("cargo::rerun-if-changed=build.rs");
+    if let Err(why) = embed() {
+        println!("cargo::error={why}");
+        process::exit(1);
+    }
+}
+
+fn embed() -> Result<(), String> {
+    println!("cargo::rerun-if-env-changed=WR_CONNECT_RELEASE");
+    let release = env::var_os("WR_CONNECT_RELEASE").is_some();
+    let out = PathBuf::from(env::var_os("OUT_DIR").ok_or("Cargo did not set OUT_DIR.")?);
+    let mut code = String::new();
+    for (name, variable) in [
+        ("KEEPER", "WR_CONNECT_KEEPER_EXE"),
+        ("PROOF", "WR_CONNECT_PROOF_EXE"),
+    ] {
+        println!("cargo::rerun-if-env-changed={variable}");
+        let value = match env::var_os(variable) {
+            Some(path) => {
+                let file = format!("{name}.exe");
+                copy_program(variable, Path::new(&path), &out.join(&file))?;
+                format!("Some(include_bytes!({file:?}))")
+            }
+            None if release => {
+                return Err(format!(
+                    "{variable} is not set. A release must contain that program."
+                ));
+            }
+            None => "None".into(),
+        };
+        code += &format!("const {name}: Option<&[u8]> = {value};\n");
+    }
+    fs::write(out.join("embedded.rs"), code).map_err(|e| format!("Could not write code: {e}"))
+}
+
+fn copy_program(variable: &str, from: &Path, to: &Path) -> Result<(), String> {
+    let shown = from.display();
+    if !from.is_absolute() {
+        return Err(format!("{variable} must be a full path, not \"{shown}\"."));
+    }
+    println!("cargo::rerun-if-changed={shown}");
+    let bytes = fs::read(from).map_err(|e| format!("{variable}: could not read {shown}: {e}"))?;
+    if !bytes.starts_with(b"MZ") {
+        return Err(format!("{variable}: {shown} is not a Windows program."));
+    }
+    fs::write(to, bytes).map_err(|e| format!("Could not copy {shown}: {e}"))
+}

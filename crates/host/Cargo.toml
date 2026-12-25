@@ -1,0 +1,15 @@
+[package]
+name = "wr-connect-host"
+description = "The WR-Connect host, its menu and its installer"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+wr-connect-update.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true

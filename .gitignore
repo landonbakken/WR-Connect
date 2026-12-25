@@ -5,3 +5,6 @@ target/
 proof-output/
 *.h264
 *.mp4
+
+# Private signing keys belong outside the repo. This is only a safety net.
+*.key
