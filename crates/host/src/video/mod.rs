@@ -1,11 +1,14 @@
-//! The host's picture: capture of the main monitor. Everything stays on the graphics card.
+//! The host's picture: capture of the main monitor, then conversion to the
+//! format that encoders take. Everything stays on the graphics card.
 //!
 //! Nothing uses this yet. It is a library module so that tests can reach it.
 
 pub mod capture;
+pub mod convert;
 pub mod cursor;
 pub mod gpu;
 mod hdr;
+mod library;
 pub mod recovery;
 
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
