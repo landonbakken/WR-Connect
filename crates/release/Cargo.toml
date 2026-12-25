@@ -10,5 +10,7 @@ workspace = true
 
 [dependencies]
 minisign.workspace = true
+# Reads a passphrase without showing it. minisign already depends on it.
+rpassword = "7.5.5"
 serde_json.workspace = true
 wr-connect-update.workspace = true

@@ -586,6 +586,7 @@ name = "wr-connect-release"
 version = "0.1.0"
 dependencies = [
  "minisign",
+ "rpassword",
  "serde_json",
  "wr-connect-update",
 ]
