@@ -22,6 +22,12 @@ const TICK: Duration = Duration::from_secs(1);
 const SAVE_AGAIN: Duration = Duration::from_secs(60);
 /// While no version is usable, time between looks for one.
 const LOOK_AGAIN: Duration = Duration::from_secs(60);
+/// A check that runs this long will never end. Every download has a time limit, and together they
+/// are well below this.
+const CHECK_LIMIT: Duration = Duration::from_secs(60 * 60);
+/// After this many failed installs of one version in a row, the next try, which downloads it all
+/// again, waits for the next regular check.
+const INSTALL_TRIES: u32 = 3;
 /// At most this many events are handled before the clock is looked at again, so that a host that
 /// never stops talking cannot hold everything up.
 const MOST_EVENTS: usize = 1000;
@@ -52,8 +58,9 @@ pub trait World {
     /// Ends the host and everything it left behind, by force if needed. Does nothing if there
     /// is none.
     fn end_host(&mut self);
-    /// Runs [`update::check`] in the background. Only one runs at a time.
-    fn start_check(&mut self, state: Option<State>);
+    /// Runs [`update::check`] in the background. Only one runs at a time. After an error none
+    /// runs, and no [`Event::Checked`] comes.
+    fn start_check(&mut self, state: Option<State>) -> Outcome<()>;
     fn log(&mut self, text: &str);
 }
 
@@ -103,15 +110,18 @@ pub struct Supervisor<W> {
     first: bool,
     /// Number of the latest host start. Events with another number are old.
     start: u64,
-    checking: bool,
+    /// Since when a check has been running.
+    checking: Option<Duration>,
     next_check: Duration,
     /// A `CHECK` or `RETRY` not yet acted on.
     asked: Option<ToKeeper>,
     /// Downloaded and checked, but not installed yet.
     downloaded: Option<Release>,
+    /// The version that could not be installed last, and how often in a row.
+    failed_installs: Option<(Version, u32)>,
     /// True until the first update check since the keeper started has worked. Until then a busy
-    /// host does not hold back updates. So restarting the PC always lets one in, even if a
-    /// faulty host always says it is busy.
+    /// host does not hold back updates. So *Restart* in Windows always lets one in, even if a
+    /// faulty host always says it is busy. *Shut down* may not start the keeper afresh.
     fresh: bool,
     /// When to save a state that could not be saved.
     save_at: Option<Duration>,
@@ -131,7 +141,8 @@ impl<W: World> Supervisor<W> {
             },
             first: true,
             start: 0,
-            checking: false,
+            checking: None,
+            failed_installs: None,
             next_check: now,
             asked: None,
             downloaded: None,
@@ -141,10 +152,16 @@ impl<W: World> Supervisor<W> {
         }
     }
 
-    /// Runs until the service must stop, and stops the host. Returns the world, for tests.
-    pub fn run(mut self) -> W {
+    /// Runs until the service must stop, and stops the host. An error means that the keeper has to
+    /// be started afresh. Also returns the world, for tests.
+    pub fn run(mut self) -> (W, Outcome<()>) {
         update::delete_temporary_file(&self.layout);
+        let mut result = Ok(());
         while !self.world.stopping() {
+            if self.check_is_stuck() {
+                result = Err("An update check never ended.".into());
+                break;
+            }
             let more = self.step();
             let mut limit = if more { Duration::ZERO } else { TICK };
             for _ in 0..MOST_EVENTS {
@@ -161,8 +178,20 @@ impl<W: World> Supervisor<W> {
         } else if self.save_at.is_some() {
             self.save();
         }
-        self.world.log("The service stopped.");
-        self.world
+        if result.is_ok() {
+            self.world.log("The service stopped.");
+        }
+        (self.world, result)
+    }
+
+    /// Only a new process is sure to be rid of a stuck check, which could otherwise still write to
+    /// the file of the next one. That restarts the host too, so it waits until no client is
+    /// connected, within the usual limit.
+    fn check_is_stuck(&self) -> bool {
+        let now = self.world.now();
+        self.checking
+            .is_some_and(|since| now.saturating_sub(since) >= CHECK_LIMIT)
+            && !self.busy(now)
     }
 
     /// Does what is due now. Returns true if there may be more to do at once.
@@ -199,7 +228,7 @@ impl<W: World> Supervisor<W> {
             // Left over from an earlier host.
             Event::Message { .. } | Event::Ended { .. } => {}
             Event::Checked(result) => {
-                self.checking = false;
+                self.checking = None;
                 let now = self.world.now();
                 match result {
                     Ok(Found::Nothing(why)) => {
@@ -213,10 +242,7 @@ impl<W: World> Supervisor<W> {
                         self.note(&format!("Downloaded version {}.", release.version));
                         self.downloaded = Some(release);
                     }
-                    Err(why) => {
-                        self.next_check = now + CHECK_RETRY;
-                        self.note(&format!("The update check failed. {why}"));
-                    }
+                    Err(why) => self.check_failed(now, &why),
                 }
             }
         }
@@ -478,7 +504,7 @@ impl<W: World> Supervisor<W> {
     /// installed or tried to.
     fn update(&mut self, now: Duration) -> bool {
         // While the state cannot be read, it is not known which versions are acceptable.
-        if self.checking
+        if self.checking.is_some()
             || matches!(self.phase, Phase::Loading { .. })
             || (self.busy(now) && !self.fresh)
         {
@@ -500,9 +526,16 @@ impl<W: World> Supervisor<W> {
             }
             self.save();
         }
-        self.checking = true;
-        self.world.start_check(self.state.clone());
+        match self.world.start_check(self.state.clone()) {
+            Ok(()) => self.checking = Some(now),
+            Err(why) => self.check_failed(now, &why),
+        }
         false
+    }
+
+    fn check_failed(&mut self, now: Duration, why: &str) {
+        self.next_check = now + CHECK_RETRY;
+        self.note(&format!("The update check failed. {why}"));
     }
 
     fn install(&mut self, release: &Release) {
@@ -511,10 +544,21 @@ impl<W: World> Supervisor<W> {
         update::delete_temporary_file(&self.layout);
         let now = self.world.now();
         if let Err(why) = result {
-            self.next_check = now + CHECK_RETRY;
+            let tries = match self.failed_installs {
+                Some((failed, count)) if failed == version => count.saturating_add(1),
+                _ => 1,
+            };
+            self.failed_installs = Some((version, tries));
+            let wait = if tries < INSTALL_TRIES {
+                CHECK_RETRY
+            } else {
+                CHECK_EVERY
+            };
+            self.next_check = now + wait;
             self.note(&format!("Version {version} was not installed. {why}"));
             return;
         }
+        self.failed_installs = None;
         self.fresh = false;
         self.next_check = now + CHECK_EVERY;
         self.world.log(&format!("Installed version {version}."));

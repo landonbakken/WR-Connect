@@ -51,6 +51,7 @@ impl Windows {
         let own = own_path()?;
         let host = fs::read(&own).map_err(|e| format!("Could not read this program: {e}"))?;
         security::enable_owner_privileges();
+        security::give_new_files_to_administrators()?;
         Ok(Self {
             layout: layout()?,
             keeper,
@@ -126,7 +127,8 @@ impl Machine for Windows {
             create(folder)?;
             security::secure_tree(folder, permissions)?;
         }
-        // Made after their parents are protected, so they inherit that.
+        // Made after their parents are protected, so they inherit the permissions, as do the
+        // files written later. Their owner was chosen in `for_install`.
         create(&self.layout.logs_folder())?;
         create(&self.layout.version_folder(VERSION))
     }

@@ -7,7 +7,7 @@ pub const PROGRAM_FOLDER: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI
 pub const DATA_FOLDER: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
 
 #[cfg(windows)]
-pub use windows_only::{enable_owner_privileges, secure_tree};
+pub use windows_only::{enable_owner_privileges, give_new_files_to_administrators, secure_tree};
 
 #[cfg(windows)]
 mod windows_only {
@@ -24,8 +24,8 @@ mod windows_only {
         ACL, AdjustTokenPrivileges, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl,
         GetSecurityDescriptorOwner, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW,
         OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
-        PSID, SE_PRIVILEGE_ENABLED, SE_RESTORE_NAME, SE_TAKE_OWNERSHIP_NAME,
-        TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
+        PSID, SE_PRIVILEGE_ENABLED, SE_RESTORE_NAME, SE_TAKE_OWNERSHIP_NAME, SetTokenInformation,
+        TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_PRIVILEGES, TOKEN_OWNER, TOKEN_PRIVILEGES, TokenOwner,
     };
     use windows::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
@@ -66,6 +66,33 @@ mod windows_only {
         }
         // SAFETY: opened above and not used again.
         let _ = unsafe { CloseHandle(token) };
+    }
+
+    /// From here on, whatever this program creates belongs to Administrators, not to the person
+    /// who runs it, which some Windows settings would choose. An owner can always change the
+    /// permissions, and the keeper does not trust a data folder of anybody else. Fails without
+    /// administrator rights.
+    pub fn give_new_files_to_administrators() -> Outcome<()> {
+        let what = |e| format!("Could not choose the owner of the new files: {e}");
+        let administrators = parse(super::DATA_FOLDER)?;
+        let owner = TOKEN_OWNER {
+            Owner: administrators.owner,
+        };
+        let mut token = HANDLE::default();
+        // SAFETY: valid out pointer; the structure is the one this class takes, and its SID
+        // outlives the call; the handle is closed and not used again.
+        unsafe {
+            OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_DEFAULT, &mut token)
+                .map_err(what)?;
+            let result = SetTokenInformation(
+                token,
+                TokenOwner,
+                &owner as *const _ as *const _,
+                size_of::<TOKEN_OWNER>() as u32,
+            );
+            let _ = CloseHandle(token);
+            result.map_err(what)
+        }
     }
 
     struct Descriptor {

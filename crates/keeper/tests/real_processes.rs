@@ -7,9 +7,11 @@
 
 mod common;
 
+use common::sim::{Sim, good, minutes};
 use common::{Server, TestInstall, version};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
@@ -29,7 +31,7 @@ use windows::Win32::System::Threading::{
 };
 use wr_connect_keeper::log::{LOG_FILE, Log};
 use wr_connect_keeper::supervisor::{Event, Supervisor, World};
-use wr_connect_keeper::win::child::limited;
+use wr_connect_keeper::win::child::{limited, start_host};
 use wr_connect_keeper::win::fetch::{Limits, read_from};
 use wr_connect_keeper::win::world::Windows;
 use wr_connect_keeper::win::{folders, http};
@@ -95,7 +97,11 @@ fn play_helper() {
         "works" => out.write_all(b"the file").unwrap(),
         "fails" => exit(404),
         "endless" => while out.write_all(&[b'x'; 10_000]).is_ok() {},
-        "stalls" => sleep(60 * SECOND),
+        "stalls" => {
+            write!(out, "id {}", std::process::id()).unwrap();
+            out.flush().unwrap();
+            sleep(60 * SECOND)
+        }
         "drips" => loop {
             out.write_all(b"x").unwrap();
             out.flush().unwrap();
@@ -159,7 +165,7 @@ fn whole_keeper_starts_and_stops_a_real_host() {
     let stopper = world.stopper();
     let layout = (*install).clone();
     let keeper = std::thread::spawn(move || {
-        Supervisor::new(world, layout).run();
+        Supervisor::new(world, layout).run().1.unwrap();
     });
     let log = install.logs_folder().join(LOG_FILE);
     until("a ready host", || {
@@ -211,6 +217,17 @@ fn end_of_host_is_seen_although_a_child_holds_the_pipe_and_the_child_is_ended() 
     assert!(!ended(&child, Duration::ZERO));
     world.end_host();
     assert!(ended(&child, 5 * SECOND));
+}
+
+#[test]
+fn dropping_a_child_ends_it() {
+    let install = install("good");
+    // Its input stays open, or it would end by itself.
+    let (child, _input, _output) = start_host(&install.host_exe(version("1.0.0"))).unwrap();
+    let process = child.process().clone();
+    assert_eq!(process.wait(Some(SECOND)), None);
+    drop(child);
+    assert!(process.wait(Some(5 * SECOND)).is_some());
 }
 
 #[test]
@@ -320,8 +337,11 @@ fn endless_stalled_and_dripping_downloads_are_given_up() {
         silence: 3 * SECOND,
         ..LIMITS
     };
-    let why = help("stalls", &limits).0.unwrap_err();
+    let (result, text) = help("stalls", &limits);
+    let why = result.unwrap_err();
     assert!(why.contains("stopped making progress"), "{why}");
+    let id = text.rsplit("id ").next().unwrap().parse().unwrap();
+    assert!(process(id).is_none_or(|helper| ended(&helper, 5 * SECOND)));
     let limits = Limits {
         time: 3 * SECOND,
         ..LIMITS
@@ -370,6 +390,39 @@ fn folders_of_others_and_links_are_not_trusted() {
     assert_eq!(folders::untrusted(program_data), Ok(None));
     let program_files = layout.program_folder.parent().unwrap();
     assert!(folders::untrusted(program_files).unwrap().is_some());
+}
+
+#[test]
+fn data_folder_that_cannot_be_used_does_not_stop_the_keeper() {
+    let install = TestInstall::new(&["1.0.0"]);
+    // Neither a folder nor, while it is held open, movable.
+    fs::remove_dir_all(&install.data_folder).unwrap();
+    let mut held = File::options();
+    held.write(true).create_new(true).share_mode(0);
+    let held = held.open(&install.data_folder).unwrap();
+
+    let places = folders::places((*install).clone());
+    let spare = install.program_folder.join("data");
+    assert_eq!(places.layout.data_folder, spare);
+    assert_eq!(places.logs, spare.join("logs"));
+    let notes = places.notes.join(" ");
+    assert!(notes.contains("cannot be moved"), "{notes}");
+    // Hosts run and updates arrive as usual.
+    let server = Server::default();
+    server.publish("1.1.0", b"new");
+    let sim = Sim::new_in(places.layout.clone(), &server, |_, _| good());
+    let story = sim.run_for(minutes(10));
+    assert_eq!(story.starts().last().unwrap().1, "1.1.0");
+    assert!(places.layout.state_file().exists());
+
+    // The file is renamed as soon as it can be, and nothing in it is lost. Making the new folder
+    // needs administrator rights, so only then is the spare one no longer used.
+    drop(held);
+    let places = folders::places((*install).clone());
+    let notes = places.notes.join(" ");
+    assert!(notes.contains("was renamed"), "{notes}");
+    let repaired = places.layout.data_folder == install.data_folder;
+    assert_ne!(repaired, spare.join("state.json").exists());
 }
 
 #[test]

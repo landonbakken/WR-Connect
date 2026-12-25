@@ -230,3 +230,40 @@ fn permissions_are_set_but_never_through_a_link_or_second_name() {
     let why = secure_tree(&tree.join("elsewhere"), OPEN).unwrap_err();
     assert!(why.contains("is a link"), "{why}");
 }
+
+/// Does its work only with administrator rights, as on GitHub's runners.
+#[cfg(windows)]
+#[test]
+fn new_files_belong_to_administrators() {
+    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+    use windows::Win32::Security::{
+        IsWellKnownSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+        WinBuiltinAdministratorsSid,
+    };
+    if let Err(why) = wr_connect_host::security::give_new_files_to_administrators() {
+        println!("Skipped: {why}");
+        return;
+    }
+    let temporary = Temporary::new("owner");
+    let mut owner = PSID::default();
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: valid out pointers. The owner points into the descriptor, which is freed after.
+    unsafe {
+        GetNamedSecurityInfoW(
+            &windows::core::HSTRING::from(temporary.folder("new").as_os_str()),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            Some(&mut owner),
+            None,
+            None,
+            None,
+            &mut descriptor,
+        )
+        .ok()
+        .unwrap();
+        let right = IsWellKnownSid(owner, WinBuiltinAdministratorsSid).as_bool();
+        LocalFree(Some(HLOCAL(descriptor.0)));
+        assert!(right);
+    }
+}

@@ -5,20 +5,28 @@
 //! documented to count only after the next start of Windows. So every failure, a panic on any
 //! thread included, ends this process at once and says nothing. Its jobs close with it, which
 //! ends the host and any download.
+//!
+//! **Restarting the PC:** with Fast Startup, which is normally on, *Shut down* saves the running
+//! services to the disk and turning the PC on brings them back, so this service does not start
+//! again. Only *Restart* starts it afresh.
 
 use super::fetch::Helper;
-use super::folders;
+use super::folders::{self, Places};
 use super::world::{Stopper, Windows};
 use crate::log::Log;
 use crate::supervisor::Supervisor;
 use crate::update;
 use std::ffi::c_void;
+use std::sync::mpsc::channel;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use windows::Win32::Foundation::{ERROR_CALL_NOT_IMPLEMENTED, NO_ERROR};
+use windows::Win32::System::EventLog::{
+    DeregisterEventSource, EVENTLOG_ERROR_TYPE, RegisterEventSourceW, ReportEventW,
+};
 use windows::Win32::System::Services::*;
 use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
-use windows::core::{HSTRING, PWSTR};
+use windows::core::{HSTRING, PCWSTR, PWSTR};
 use wr_connect_update::layout::SERVICE_NAME;
 use wr_connect_update::{Outcome, title};
 
@@ -63,9 +71,12 @@ unsafe extern "system" fn service_main(_: u32, _: *mut PWSTR) {
     repair_restarts_now();
     match prepare() {
         Ok(supervisor) => {
-            // Said only now, because from here on a stop is heard. It takes well under a second.
+            // Said only now, because from here on a stop is heard. It takes a few
+            // seconds at most.
             report(SERVICE_RUNNING);
-            supervisor.run();
+            if let Err(why) = supervisor.run().1 {
+                fail(&why);
+            }
         }
         Err(why) => {
             // Time for the restart settings, or Windows might not start it again.
@@ -77,12 +88,15 @@ unsafe extern "system" fn service_main(_: u32, _: *mut PWSTR) {
 }
 
 fn prepare() -> Outcome<Supervisor<Windows>> {
-    let layout = folders::layout()?;
-    let changes = folders::check_data_folder(&layout)?;
-    let log = LOG.get_or_init(|| Log::new(&layout.logs_folder()));
+    let Places {
+        layout,
+        logs,
+        notes,
+    } = folders::places(folders::layout()?);
+    let log = LOG.get_or_init(|| Log::new(&logs));
     log.write(&format!("{} started.", title("keeper")));
-    for change in changes {
-        log.write(&change);
+    for note in notes {
+        log.write(&note);
     }
     let exe = std::env::current_exe().map_err(|e| format!("Could not find this program: {e}"))?;
     let fetch = Arc::new(Helper { exe });
@@ -133,12 +147,46 @@ fn report(state: SERVICE_STATUS_CURRENT_STATE) {
 
 /// Ends the process so that Windows restarts it. Also the panic hook, so it must not panic.
 fn fail(why: &str) -> ! {
+    let text = format!("The keeper failed and will be restarted. {why}");
     if let Some(log) = LOG.get() {
-        log.write(&format!("The keeper failed and will be restarted. {why}"));
+        log.write(&text);
+    }
+    // The log may not be open yet, or not work. On a thread of its own, because the event log is
+    // another service, and waiting for it must not prevent the restart.
+    let (done, wait) = channel();
+    let started = std::thread::Builder::new().spawn(move || {
+        write_event(&text);
+        let _ = done.send(());
+    });
+    if started.is_ok() {
+        let _ = wait.recv_timeout(Duration::from_secs(5));
     }
     // SAFETY: ends this process at once, without running anything else in it.
     let _ = unsafe { TerminateProcess(GetCurrentProcess(), 1) };
     std::process::abort()
+}
+
+/// Adds an error to the Application log, which Event Viewer shows. The source is not registered,
+/// so Event Viewer says that it has no description, and then shows this text.
+fn write_event(text: &str) {
+    let text = HSTRING::from(text);
+    // SAFETY: the strings outlive the calls, and the handle is closed after its last use.
+    unsafe {
+        if let Ok(events) = RegisterEventSourceW(None, &HSTRING::from(SERVICE_NAME)) {
+            let texts = [PCWSTR(text.as_ptr())];
+            let _ = ReportEventW(
+                events,
+                EVENTLOG_ERROR_TYPE,
+                0,
+                1,
+                None,
+                0,
+                Some(&texts),
+                None,
+            );
+            let _ = DeregisterEventSource(events);
+        }
+    }
 }
 
 /// The installer turns restarts off while it works, and a power cut then would leave them off.

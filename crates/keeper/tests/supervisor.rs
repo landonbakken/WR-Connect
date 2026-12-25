@@ -361,6 +361,57 @@ fn failed_check_is_repeated_after_a_minute_and_logged_once() {
 }
 
 #[test]
+fn check_that_never_ends_restarts_the_keeper_once_no_client_is_connected() {
+    let install = TestInstall::new(&["1.0.0"]);
+    let run = |host: Host| {
+        let mut sim = Sim::new(&install, &publishing("1.0.0"), move |_, _| host.clone());
+        sim.bad_checks = (1, 0);
+        sim.run_for(minutes(120))
+    };
+    let story = run(good());
+    assert!(story.failed.unwrap().contains("never ended"));
+    // The host was asked, so this is not held against it.
+    assert_eq!(story.happened.last().unwrap().0, 3601);
+    assert_eq!(install.saved().attempts, 0);
+
+    let story = run(busy(minutes(50), minutes(90)));
+    assert!(story.failed.is_some());
+    let end = story.happened.last().unwrap().0;
+    assert!((5400..5415).contains(&end), "{end}");
+}
+
+#[test]
+fn check_that_cannot_be_started_is_tried_again_after_a_minute() {
+    let install = TestInstall::new(&["1.0.0"]);
+    let mut sim = Sim::new(&install, &publishing("1.1.0"), |_, _| good());
+    sim.bad_checks = (0, 2);
+    let story = sim.run_for(minutes(5));
+    assert_eq!(story.failed, None);
+    assert_eq!(story.times("check")[..3], [0, 60, 120]);
+    assert_eq!(story.starts()[1].1, "1.1.0");
+}
+
+#[test]
+fn failed_installs_of_one_version_are_soon_tried_less_often() {
+    let install = TestInstall::new(&["1.0.0"]);
+    // A file in the place of its folder.
+    let blockers = ["1.1.0", "1.2.0"].map(|text| install.version_folder(version(text)));
+    for blocker in &blockers {
+        fs::write(blocker, "").unwrap();
+    }
+    let server = publishing("1.1.0");
+    let later = server.clone();
+    let story = Sim::new(&install, &server, |_, _| good())
+        .at(minutes(20), move || later.publish("1.2.0", b"new"))
+        .run_for(minutes(40));
+    let checks = story.times("check");
+    let gaps: Vec<u64> = checks.windows(2).map(|two| two[1] - two[0]).collect();
+    // The second version starts counting afresh.
+    let long: Vec<bool> = gaps.iter().map(|gap| *gap >= 900).collect();
+    assert_eq!(long, [false, false, true, true, false, false], "{gaps:?}");
+}
+
+#[test]
 fn state_that_cannot_be_saved_keeps_the_old_version_running() {
     let install = TestInstall::new(&["1.0.0"]);
     state("1.0.0", None, None).save(&install).unwrap();

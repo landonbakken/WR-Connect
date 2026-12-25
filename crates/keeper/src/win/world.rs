@@ -134,19 +134,16 @@ impl World for Windows {
         }
     }
 
-    fn start_check(&mut self, state: Option<State>) {
+    fn start_check(&mut self, state: Option<State>) -> Outcome<()> {
         let (layout, fetch, verify) = (self.layout.clone(), self.fetch.clone(), self.verify);
         let events = self.stopper.events.clone();
-        let result = Builder::new().spawn(move || {
+        let started = Builder::new().spawn(move || {
             let result = update::check(&layout, &*fetch, verify, state.as_ref());
             let _ = events.send(Some(Event::Checked(result)));
         });
-        if let Err(e) = result {
-            // Room is made by the supervisor itself, so this must not wait. If the queue is
-            // full, the thread that could not start is the smaller problem.
-            let why = format!("The check could not be started: {e}.");
-            let _ = self.stopper.events.try_send(Some(Event::Checked(Err(why))));
-        }
+        started
+            .map(drop)
+            .map_err(|e| format!("It could not be started: {e}."))
     }
 
     fn log(&mut self, text: &str) {

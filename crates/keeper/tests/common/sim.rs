@@ -80,6 +80,8 @@ pub struct Sim {
     starts: usize,
     stopping: bool,
     pub check_takes: Duration,
+    /// How many of the first checks never end, and how many after them cannot be started.
+    pub bad_checks: (usize, usize),
     /// Everything that happened, such as "start 1.0.0", and the log lines after "log: ".
     pub happened: Vec<(Duration, String)>,
 }
@@ -90,8 +92,16 @@ impl Sim {
         server: &Server,
         behave: impl Fn(&str, usize) -> Host + 'static,
     ) -> Self {
+        Self::new_in((**install).clone(), server, behave)
+    }
+
+    pub fn new_in(
+        layout: Layout,
+        server: &Server,
+        behave: impl Fn(&str, usize) -> Host + 'static,
+    ) -> Self {
         Self {
-            layout: (**install).clone(),
+            layout,
             server: server.clone(),
             now: seconds(1000),
             queue: Vec::new(),
@@ -100,6 +110,7 @@ impl Sim {
             starts: 0,
             stopping: false,
             check_takes: seconds(5),
+            bad_checks: (0, 0),
             happened: Vec::new(),
         }
     }
@@ -116,10 +127,11 @@ impl Sim {
         let begin = self.now;
         self.queue.push((begin + time, Item::Stop));
         let layout = self.layout.clone();
-        let sim = Supervisor::new(self, layout).run();
+        let (sim, result) = Supervisor::new(self, layout).run();
         assert!(sim.host.is_none(), "a host was left running");
         Story {
-            stop_took: sim.now - begin - time,
+            stop_took: sim.now.saturating_sub(begin + time),
+            failed: result.err(),
             happened: sim
                 .happened
                 .into_iter()
@@ -247,13 +259,22 @@ impl World for Sim {
         }
     }
 
-    fn start_check(&mut self, state: Option<State>) {
+    fn start_check(&mut self, state: Option<State>) -> Outcome<()> {
         self.note("check".into());
+        if self.bad_checks.0 > 0 {
+            self.bad_checks.0 -= 1;
+            return Ok(());
+        }
+        if self.bad_checks.1 > 0 {
+            self.bad_checks.1 -= 1;
+            return Err("No thread.".into());
+        }
         let result = update::check(&self.layout, &self.server, verify, state.as_ref());
         self.queue.push((
             self.now + self.check_takes,
             Item::Event(Event::Checked(result)),
         ));
+        Ok(())
     }
 
     fn log(&mut self, text: &str) {
@@ -263,6 +284,8 @@ impl World for Sim {
 
 /// What happened, with the seconds since the service started.
 pub struct Story {
+    /// Why the keeper has to be started afresh.
+    pub failed: Option<String>,
     pub stop_took: Duration,
     pub happened: Vec<(u64, String)>,
 }
