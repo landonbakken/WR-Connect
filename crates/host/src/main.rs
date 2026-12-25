@@ -1,8 +1,11 @@
-//! The host program, which is also its own installer. Windows only.
+//! The host program, which is also its own menu and installer. Windows only.
 
 #[cfg(windows)]
-fn main() {
-    println!("{}", wr_connect_update::title("host"));
+mod win;
+
+#[cfg(windows)]
+fn main() -> std::process::ExitCode {
+    win::main()
 }
 
 #[cfg(not(windows))]
