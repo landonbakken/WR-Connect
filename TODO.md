@@ -34,11 +34,10 @@ These are standing rules, not tasks.
 
 The owner approved this design on 2026-12-24 (§3, §10): a small keeper service updates and rolls back a separate host program. The repo becomes public, and updates are signed on the owner's laptop.
 
-- Write the shared update checks in `crates/update`: manifest, signature against two keys, version, size, hash and saved state. Tests cover every rejection case, damaged state, and the rollback decisions.
 - Build the first host program in `crates/host`: health messages to the keeper, installer, uninstaller, a small menu, and the M0 proof embedded and started only from the menu.
   Updates never start the proof, and its results stay on the host. The installer says so if Smart App Control is on.
-- Build the keeper in `crates/keeper`: Windows service, low-privilege fetch mode, installing updates, health checks and rollback. after: Write the shared update checks
-- Build the release command in `crates/release`: make keys, build, test, sign, draft, publish as latest, then check the public download. after: Write the shared update checks
+- Build the keeper in `crates/keeper`: Windows service, low-privilege fetch mode, installing updates, health checks and rollback.
+- Build the release command in `crates/release`: make keys, build, test, sign, draft, publish as latest, then check the public download.
   It refuses test keys and keeps the laptop's local paths out of the programs.
 - Test the real service on a disposable GitHub Actions Windows runner: install, update, crash, hang, rollback, killing the keeper during an update, and uninstall, with test keys and a local server. after: Build the keeper
   Needs the owner's go-ahead to create the GitHub repo and push, which makes the source and its history public.
