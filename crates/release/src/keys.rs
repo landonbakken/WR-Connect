@@ -11,11 +11,12 @@ use wr_connect_update::{Outcome, PRODUCT};
 
 pub const MAIN_KEY_FILE: &str = "main.key";
 pub const BACKUP_KEY_FILE: &str = "backup.key";
-/// Shortest passphrase accepted, in characters. The key file format slows down guessing only a
-/// little (scrypt with 32 MiB), so the passphrase itself must be strong if a drive is lost.
-pub const MIN_PASSPHRASE: usize = 20;
-/// Fewest different characters in a passphrase. Five random words have more.
-const MIN_DIFFERENT: usize = 8;
+/// Shortest passphrase accepted, in characters. The owner chose the length of a normal password.
+/// The key file format slows down guessing only a little (scrypt with 32 MiB), so a short one
+/// may not hold for long if a key file is stolen.
+pub const MIN_PASSPHRASE: usize = 8;
+/// Fewest different characters in a passphrase.
+const MIN_DIFFERENT: usize = 5;
 const PASSPHRASE_TRIES: u32 = 3;
 
 // The one rule for test keys: a key is a test key if its public key is in TEST_PUBLIC_KEYS, or
@@ -94,8 +95,8 @@ pub fn make_keys(world: &mut impl World, repo: &Path, folder: &Path) -> Outcome<
 
     world.say(&format!(
         "Step 1: choose a passphrase for the MAIN key, at least {MIN_PASSPHRASE} characters.\n\
-         Use 5 or 6 words picked at random, such as by a password manager, not a sentence or \
-         names. Anyone who finds the file can try billions of guesses.\n\
+         A normal password is fine, but use one that you use nowhere else. Longer is safer if \
+         the file is ever stolen.\n\
          You will type it for every release. Nothing shows while you type."
     ));
     let main_passphrase = new_passphrase(world, "main")?;
@@ -217,14 +218,14 @@ fn new_passphrase(world: &mut impl World, name: &str) -> Outcome<String> {
     let first = world.secret(&format!("New passphrase for the {name} key:"))?;
     if first.trim().chars().count() < MIN_PASSPHRASE {
         return Err(format!(
-            "That passphrase is too short. Use at least {MIN_PASSPHRASE} characters, such as 5 or \
-             6 random words. No keys were made."
+            "That passphrase is too short. Use at least {MIN_PASSPHRASE} characters. No \
+             keys were made."
         ));
     }
     if repeats(&first) {
         return Err(
-            "That passphrase repeats itself, so it is easy to guess. Use 5 or 6 random words. No \
-             keys were made."
+            "That passphrase repeats itself, so it is easy to guess. Choose another. No keys \
+             were made."
                 .into(),
         );
     }

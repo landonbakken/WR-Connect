@@ -158,7 +158,7 @@ fn refuses_bad_passphrases() {
         (vec!["", ""], "too short"),
         (vec!["short", "short"], "too short"),
         // One character less than allowed.
-        (vec!["walnut glacier penc"], "too short"),
+        (vec!["Walnut7"], "too short"),
         (vec!["aaaaaaaaaaaaaaaaaaaaaaaa"], "repeats"),
         (vec!["1212121 2121212 1212121"], "repeats"),
         (vec!["password123password123"], "repeats"),
@@ -171,6 +171,12 @@ fn refuses_bad_passphrases() {
         assert!(why.contains(because), "{why}");
         assert!(setup.nothing_written());
     }
+}
+
+#[test]
+fn a_normal_password_is_enough() {
+    let mut setup = Setup::new(&["Walnut73", "Walnut73", "Glacier5", "Glacier5"]);
+    setup.make().unwrap();
 }
 
 #[test]

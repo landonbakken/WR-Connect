@@ -25,8 +25,8 @@ Commands are for PowerShell. "Laptop" is where you build and sign. "Host" is the
 
 Do this once, on the laptop. You need an empty USB stick, Git, Rust and the GitHub CLI. Sign in to the last one with `gh auth login`.
 
-1. Pick two passphrases, one per key: **5 or 6 random words each, at least 20 characters**. Let a password manager choose the words.
-2. Save both in your password manager, and on paper kept away from the USB stick. Nobody can recover a forgotten passphrase.
+1. Pick two passphrases, one per key. A normal password of **at least 8 characters** works, but use ones that you use nowhere else. Longer is safer: if a key file is stolen, a short one can be guessed.
+2. Save both in a password manager, or on paper kept away from the USB stick. Nobody can recover a forgotten passphrase.
 3. Plug in the USB stick. Open **PowerShell from the Start menu**, not a terminal inside another app, so that no other program sees what you type.
 4. Go to the repo folder and run:
 
