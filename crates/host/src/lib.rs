@@ -9,3 +9,5 @@ pub mod proof_steps;
 pub mod run;
 pub mod security;
 pub mod smart_app_control;
+#[cfg(windows)]
+pub mod video;
