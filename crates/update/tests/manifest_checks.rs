@@ -3,7 +3,7 @@
 use minisign::{KeyAlgorithm, KeyPair};
 use serde_json::{Value, json};
 use std::io::Read;
-use wr_connect_update::keys::PublicKeys;
+use wr_connect_update::keys::{PUBLIC_KEYS, PublicKeys};
 use wr_connect_update::manifest::{
     HOST_PACKAGE, Manifest, Package, sha256, verify_manifest, verify_package, verify_with_test_keys,
 };
@@ -98,12 +98,46 @@ fn a_manifest_too_large_to_accept_is_not_written() {
     assert_says(manifest.to_bytes(), "larger than");
 }
 
-/// The real check accepts nothing signed with a key made here.
+/// A release that is perfect except for its keys is refused by the real check because of the keys.
+/// Works both with the empty placeholder keys and once the real ones are compiled in.
 #[test]
 fn the_real_check_uses_only_the_built_in_keys() {
-    let key = test_key(KeyAlgorithm::Ed25519);
+    let keys = TestKeys::new();
     let bytes = example().to_string().into_bytes();
-    assert!(verify_manifest(&bytes, sign(&key, &bytes).as_bytes()).is_err());
+    let signature = sign(&keys.main, &bytes);
+    keys.verify(&bytes, signature.as_bytes()).unwrap();
+
+    let expected = if [PUBLIC_KEYS.main, PUBLIC_KEYS.backup] == ["", ""] {
+        "public signing key is missing"
+    } else {
+        PUBLIC_KEYS
+            .check()
+            .expect("the built-in keys are not valid");
+        // Any use of a key other than the built-in ones would accept it or say something else.
+        "not signed with either of this program's signing keys"
+    };
+    assert_says(verify_manifest(&bytes, signature.as_bytes()), expected);
+}
+
+#[test]
+fn a_package_listed_twice_is_refused() {
+    let keys = TestKeys::new();
+    let package = example()["packages"][HOST_PACKAGE].to_string();
+    let manifest = |first: &str, second: &str| {
+        format!(
+            r#"{{"format": 1, "product": "WR-Connect", "version": "1.2.3",
+                "packages": {{"{first}": {package}, "{second}": {package}}}}}"#
+        )
+    };
+    let check = |first, second| keys.verify_signed(manifest(first, second).as_bytes());
+    assert_eq!(check(HOST_PACKAGE, "later").unwrap().packages.len(), 2);
+    assert_says(check(HOST_PACKAGE, HOST_PACKAGE), "listed twice");
+    // The same name written in another way, and a package this version does not know.
+    assert_says(
+        check(HOST_PACKAGE, "\\u0068ost-windows-x64"),
+        "listed twice",
+    );
+    assert_says(check("later", "later"), "listed twice");
 }
 
 #[test]

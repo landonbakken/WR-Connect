@@ -5,7 +5,7 @@ mod common;
 use common::{TestInstall, state, version};
 use std::time::Duration;
 use wr_connect_update::contract::MAX_FAILURES;
-use wr_connect_update::state::{BOTH_FAILED_WAIT, NextStart, State};
+use wr_connect_update::state::{BOTH_FAILED_WAIT, NextStart, RESTART_WAIT, State};
 
 const AT_ONCE: Duration = Duration::ZERO;
 
@@ -30,7 +30,7 @@ impl Keeper {
     }
 
     fn next_start(&self) -> NextStart {
-        self.change(|state| state.next_start(&self.0))
+        self.change(|state| state.next_start(&self.0, false))
     }
 
     #[track_caller]
@@ -43,11 +43,14 @@ impl Keeper {
         assert_eq!(self.next_start(), expected);
     }
 
-    /// Starts `expected` at once, without switching, and it crashes.
+    /// Starts `expected` without switching, and it crashes. Waits only if it crashed before.
     #[track_caller]
     fn crashes(&self, expected: &str, times: u32) {
         for _ in 0..times {
-            self.starts(expected, AT_ONCE, false);
+            let last = self.state().last_failure;
+            let again = last.is_some_and(|failure| failure.version == version(expected));
+            let wait = if again { RESTART_WAIT } else { AT_ONCE };
+            self.starts(expected, wait, false);
             self.fail(expected);
         }
     }
@@ -199,7 +202,7 @@ fn a_clean_stop_clears_the_attempts_but_proves_nothing() {
     keeper.update("1.1.0").unwrap();
     for _ in 0..10 {
         keeper.crashes("1.1.0", 1);
-        keeper.starts("1.1.0", AT_ONCE, false);
+        keeper.starts("1.1.0", RESTART_WAIT, false);
         let before = keeper.state();
         keeper.change(|state| state.stopped(version("1.1.0")));
         let after = keeper.state();
@@ -215,6 +218,47 @@ fn a_clean_stop_clears_the_attempts_but_proves_nothing() {
     keeper.is("1.1.0", "1.0.0", "1.0.0", "");
     keeper.update("1.2.0").unwrap();
     keeper.is("1.2.0", "1.0.0", "1.0.0", "");
+}
+
+#[test]
+fn a_version_that_failed_waits_a_little_before_it_starts_again() {
+    let keeper = Keeper::new(&["1.0.0"]);
+    keeper.starts("1.0.0", AT_ONCE, false);
+    keeper.fail("1.0.0");
+    keeper.starts("1.0.0", RESTART_WAIT, false);
+    // Healthy for a while and then crashing, again and again: the same wait, and no slow phase.
+    for _ in 0..10 {
+        keeper.change(|state| state.healthy(version("1.0.0")));
+        keeper.fail("1.0.0");
+        keeper.starts("1.0.0", RESTART_WAIT, false);
+    }
+    // Nothing failed since it was healthy.
+    keeper.change(|state| state.healthy(version("1.0.0")));
+    keeper.starts("1.0.0", AT_ONCE, false);
+}
+
+#[test]
+fn the_first_start_after_the_keeper_starts_never_waits() {
+    let first = |keeper: &Keeper, expected: &str| {
+        let next = keeper.change(|state| state.next_start(&keeper.0, true));
+        assert_eq!((next.version, next.wait), (version(expected), AT_ONCE));
+    };
+    let keeper = Keeper::new(&["1.0.0"]);
+    keeper.crashes("1.0.0", 1);
+    first(&keeper, "1.0.0");
+    keeper.crashes("1.0.0", 1);
+    // A PC that restarts every few minutes, with every version failed.
+    for _ in 0..3 {
+        first(&keeper, "1.0.0");
+    }
+    let keeper = after_rollback();
+    keeper.fail("1.0.0");
+    keeper.crashes("1.0.0", MAX_FAILURES - 1);
+    for _ in 0..3 {
+        first(&keeper, "1.1.0");
+        first(&keeper, "1.0.0");
+    }
+    keeper.starts("1.1.0", BOTH_FAILED_WAIT, true);
 }
 
 #[test]
@@ -351,39 +395,55 @@ fn random_histories_keep_the_rules() {
         seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         (seed >> 16) % below
     };
-    let mut state = State::recover(&install).unwrap();
-    let mut quick_starts = 0;
+    let mut state = install.restart();
+    // Current, previous and each older installed version get three quick starts, and no more until
+    // something new happens: one worked or was stopped, an update arrived or a retry was allowed.
+    // With only the three installed versions that is 9. Updates here are not written to disk, so
+    // they come on top.
+    let limit = |state: &State| {
+        let oldest = state.previous.unwrap_or(state.current).min(state.current);
+        let older = ["1.0.0", "1.1.0", "1.2.0"].map(version);
+        let older = older.iter().filter(|v| **v < oldest).count();
+        MAX_FAILURES * (1 + u32::from(state.previous.is_some()) + older as u32)
+    };
+    let (mut quick_starts, mut most) = (0, limit(&state));
+    assert_eq!(most, 9);
+    let mut reached = 0;
     for step in 0..2_000 {
         let any = version(&format!("1.{}.0", random(8)));
         match random(20) {
             0 => state.healthy(any),
             1 => state.stopped(any),
             2 => state.failed(any, "It stopped."),
-            3 if random(10) == 0 => state.allow_retry(),
+            3 if random(10) == 0 => {
+                state.allow_retry();
+                (quick_starts, most) = (0, limit(&state));
+            }
             4 if random(10) == 0 => {
                 let given_up = state.rolled_back.clone();
                 let allowed = any > state.current && given_up.is_none_or(|f| any > f.version);
                 assert_eq!(state.installed(any).is_ok(), allowed);
-                quick_starts = 0;
             }
             5.. => {
                 let before = state.clone();
-                let next = state.next_start(&install);
+                let next = state.next_start(&install, false);
                 assert_eq!(next.version, state.current);
                 assert_eq!(next.switched, state.current != before.current);
-                quick_starts = if next.wait.is_zero() {
-                    quick_starts + 1
-                } else {
-                    0
-                };
+                if next.wait < BOTH_FAILED_WAIT {
+                    quick_starts += 1;
+                }
             }
             _ => {}
         }
-        if state.attempts == 0 || state.rolled_back.is_none() {
-            quick_starts = 0;
+        if state.attempts == 0 {
+            (quick_starts, most) = (0, limit(&state));
         }
-        // At most each of the installed versions gets its three quick starts.
-        assert!(quick_starts <= 5 * MAX_FAILURES, "step {step}: {state:?}");
+        assert!(
+            quick_starts <= most,
+            "step {step}: {quick_starts} {state:?}"
+        );
+        reached += u32::from(quick_starts == most);
         state.save(&install).expect("the fields no longer agree");
     }
+    assert!(reached > 0, "the limit was never reached");
 }

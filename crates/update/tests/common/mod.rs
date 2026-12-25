@@ -6,9 +6,10 @@ use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use wr_connect_update::Version;
+use wr_connect_update::installed::Problem;
 use wr_connect_update::layout::Layout;
 use wr_connect_update::manifest::sha256;
-use wr_connect_update::state::{STATE_FORMAT, State};
+use wr_connect_update::state::{Loaded, STATE_FORMAT, State};
 
 pub fn version(text: &str) -> Version {
     text.parse().unwrap()
@@ -68,12 +69,20 @@ impl TestInstall {
         fs::write(self.state_file(), content).unwrap();
     }
 
-    /// What the keeper does at service start.
+    /// What the keeper does at service start, when nothing is locked.
     pub fn restart(&self) -> State {
-        match State::load(self) {
-            Ok(Some(state)) => state,
-            _ => State::recover(self).unwrap(),
+        State::load(self).unwrap().state
+    }
+
+    /// The state after losing `state.json`, which is put back afterwards.
+    pub fn rebuilt(&self) -> Result<Loaded, Problem> {
+        let saved = fs::read(self.state_file()).ok();
+        let _ = fs::remove_file(self.state_file());
+        let result = State::load(self);
+        if let Some(saved) = saved {
+            self.write_state(saved);
         }
+        result
     }
 }
 

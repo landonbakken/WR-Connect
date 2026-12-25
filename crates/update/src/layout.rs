@@ -29,7 +29,7 @@
 //! # Installer (part of the host program)
 //!
 //! It never writes `state.json`. With none, the keeper scans the version folders and runs the
-//! newest usable one (see [`crate::state::State::recover`]). The order matters, because a power
+//! newest usable one (see [`crate::state::State::load`]). The order matters, because a power
 //! cut must not force another visit. Each step says what runs after a power cut during or just
 //! after it, when there was an earlier install:
 //! 1. Stop the service if it exists, and wait for the keeper and host processes to end. If they

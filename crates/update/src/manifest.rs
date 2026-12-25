@@ -4,7 +4,8 @@ use crate::keys::{PUBLIC_KEYS, PublicKeys};
 use crate::source::{MAX_MANIFEST_BYTES, MAX_PACKAGE_BYTES, MAX_SIGNATURE_BYTES};
 use crate::{Outcome, PRODUCT, Version};
 use minisign_verify::{Error, PublicKey, Signature};
-use serde::{Deserialize, Serialize};
+use serde::de::{Error as _, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -22,7 +23,8 @@ pub const MAX_FILE_NAME_BYTES: usize = 100;
 ///
 /// Unknown fields and unknown package names are ignored, so later releases can add to it. But
 /// every package, known or not, must have the three fields of [`Package`] and pass the checks in
-/// [`verify_manifest`], or installed keepers refuse the whole release.
+/// [`verify_manifest`], or installed keepers refuse the whole release. So does a package name
+/// that is listed twice.
 /// An unknown `format` is refused. Changing the meaning of a field needs a new format, which
 /// installed keepers will refuse, so avoid it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,6 +35,7 @@ pub struct Manifest {
     pub product: String,
     pub version: Version,
     /// Package name, such as [`HOST_PACKAGE`], to its file.
+    #[serde(deserialize_with = "unique_packages")]
     pub packages: BTreeMap<String, Package>,
 }
 
@@ -46,6 +49,34 @@ pub struct Package {
     pub size: u64,
     /// 64 lowercase hex digits, as made by [`sha256`].
     pub sha256: String,
+}
+
+/// Without this, the last of two packages with the same name would silently win.
+fn unique_packages<'de, D: Deserializer<'de>>(
+    input: D,
+) -> Result<BTreeMap<String, Package>, D::Error> {
+    struct Packages;
+    impl<'de> Visitor<'de> for Packages {
+        type Value = BTreeMap<String, Package>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("packages by name")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut packages = BTreeMap::new();
+            while let Some((name, package)) = map.next_entry::<String, Package>()? {
+                if packages.contains_key(&name) {
+                    return Err(A::Error::custom(format!(
+                        "the {name:?} package is listed twice"
+                    )));
+                }
+                packages.insert(name, package);
+            }
+            Ok(packages)
+        }
+    }
+    input.deserialize_map(Packages)
 }
 
 impl Manifest {
@@ -100,7 +131,8 @@ impl Package {
 }
 
 /// A manifest whose signature and contents have been checked against [`PUBLIC_KEYS`]. Only
-/// [`verify_manifest`] makes one, so code that installs updates should ask for this type.
+/// [`verify_manifest`] makes one. Code that installs updates must take this type, never a plain
+/// [`Manifest`], which anyone can make.
 #[derive(Debug, Clone)]
 pub struct VerifiedManifest(Manifest);
 
