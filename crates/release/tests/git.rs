@@ -14,6 +14,8 @@ fn git(folder: &Path, args: &[&str]) -> String {
         .arg(folder)
         .args(["-c", "user.name=t", "-c", "user.email=t@t.invalid"])
         .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
+        // Some terminals set this to "explicit", which refuses the stand-in for GitHub.
+        .args(["-c", "safe.bareRepository=all"])
         .args(args)
         .output()
         .unwrap();
