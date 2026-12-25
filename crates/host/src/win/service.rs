@@ -15,6 +15,10 @@ use wr_connect_update::layout::{KEEPER_SERVICE_ARGUMENT, SERVICE_NAME};
 const WAIT: Duration = Duration::from_secs(30);
 /// A service that is still running this long after starting did not fail at once.
 const SETTLE: Duration = Duration::from_secs(5);
+/// Seconds before Windows restarts a keeper that failed once, twice, and every time after that.
+const RESTART_DELAYS: [u32; 3] = [5, 10, 30];
+/// A restart that was already waiting has happened by now: the longest delay and some spare.
+const RESTART_OVER: Duration = Duration::from_secs(35);
 
 struct Handle(SC_HANDLE);
 
@@ -79,6 +83,62 @@ pub fn describe() -> Outcome<String> {
         _ => "The service is installed, and changing state.",
     }
     .into())
+}
+
+/// Stops the service so that it stays stopped until [`restore_restarts`] or [`set_up`]. Does
+/// nothing if there is no service.
+///
+/// Windows cannot cancel a restart that is already waiting (see `ChangeServiceConfig2W`) unless
+/// the service is disabled, and a power cut would leave it disabled. So this turns off further
+/// restarts, then lets a waiting one happen before it stops the service.
+pub fn stop_for_changes() -> Outcome<()> {
+    let access = SERVICE_QUERY_STATUS | SERVICE_CHANGE_CONFIG;
+    let Some(service) = open(SERVICE_NAME, access)? else {
+        return Ok(());
+    };
+    match set_restarts(&service, false) {
+        // Already being removed, so its settings no longer matter.
+        Err(e) if e.code() == ERROR_SERVICE_MARKED_FOR_DELETE.to_hresult() => {}
+        result => {
+            result.map_err(explain("turning off the service's restarts"))?;
+            // Only a service that is not running can have a restart waiting.
+            let end = Instant::now() + RESTART_OVER;
+            while state(&service)? == SERVICE_STOPPED && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+    }
+    stop()
+}
+
+/// Makes Windows restart the service after a failure again.
+pub fn restore_restarts() -> Outcome<()> {
+    // Restart actions need the right to start the service.
+    let access = SERVICE_CHANGE_CONFIG | SERVICE_START;
+    let service = open(SERVICE_NAME, access)?.ok_or("The service is not installed.")?;
+    set_restarts(&service, true).map_err(explain("turning the service's restarts back on"))
+}
+
+fn set_restarts(service: &Handle, on: bool) -> windows::core::Result<()> {
+    // The last action repeats for every later failure, so it is restarted every time.
+    let mut actions = RESTART_DELAYS.map(|seconds| SC_ACTION {
+        Type: SC_ACTION_RESTART,
+        Delay: seconds * 1000,
+    });
+    // Empty, not null, so that any message or command set earlier is removed.
+    let mut empty = [0u16];
+    change(
+        service,
+        SERVICE_CONFIG_FAILURE_ACTIONS,
+        &SERVICE_FAILURE_ACTIONSW {
+            dwResetPeriod: 24 * 60 * 60,
+            lpRebootMsg: PWSTR(empty.as_mut_ptr()),
+            lpCommand: PWSTR(empty.as_mut_ptr()),
+            // None, with a list that is not null, deletes the actions.
+            cActions: if on { actions.len() as u32 } else { 0 },
+            lpsaActions: actions.as_mut_ptr(),
+        },
+    )
 }
 
 /// Does nothing if there is no service.
@@ -193,6 +253,7 @@ pub fn set_up(keeper: &Path) -> Outcome<()> {
         }
     };
 
+    let what = "setting up the service";
     let mut text: Vec<u16> = "Keeps WR-Connect running and up to date.\0"
         .encode_utf16()
         .collect();
@@ -202,7 +263,8 @@ pub fn set_up(keeper: &Path) -> Outcome<()> {
         &SERVICE_DESCRIPTIONW {
             lpDescription: PWSTR(text.as_mut_ptr()),
         },
-    )?;
+    )
+    .map_err(explain(what))?;
     // At boot, not some minutes after it.
     change(
         &service,
@@ -210,26 +272,10 @@ pub fn set_up(keeper: &Path) -> Outcome<()> {
         &SERVICE_DELAYED_AUTO_START_INFO {
             fDelayedAutostart: false.into(),
         },
-    )?;
+    )
+    .map_err(explain(what))?;
 
-    // The last action repeats for every later failure, so it is restarted every time.
-    let mut actions = [5, 10, 30].map(|seconds| SC_ACTION {
-        Type: SC_ACTION_RESTART,
-        Delay: seconds * 1000,
-    });
-    // Empty, not null, so that any message or command set earlier is removed.
-    let mut empty = [0u16];
-    change(
-        &service,
-        SERVICE_CONFIG_FAILURE_ACTIONS,
-        &SERVICE_FAILURE_ACTIONSW {
-            dwResetPeriod: 24 * 60 * 60,
-            lpRebootMsg: PWSTR(empty.as_mut_ptr()),
-            lpCommand: PWSTR(empty.as_mut_ptr()),
-            cActions: actions.len() as u32,
-            lpsaActions: actions.as_mut_ptr(),
-        },
-    )?;
+    set_restarts(&service, true).map_err(explain(what))?;
     // Also restart it if it stops itself and reports an error, not only if it crashes.
     change(
         &service,
@@ -238,14 +284,14 @@ pub fn set_up(keeper: &Path) -> Outcome<()> {
             fFailureActionsOnNonCrashFailures: true.into(),
         },
     )
+    .map_err(explain(what))
 }
 
 /// `value` must be the structure that `level` asks for.
-fn change<T>(service: &Handle, level: SERVICE_CONFIG, value: &T) -> Outcome<()> {
+fn change<T>(service: &Handle, level: SERVICE_CONFIG, value: &T) -> windows::core::Result<()> {
     // SAFETY: every caller passes the structure for its level, and what it points to lives
     // until the call returns.
     unsafe { ChangeServiceConfig2W(service.0, level, Some(value as *const T as *const _)) }
-        .map_err(explain("setting up the service"))
 }
 
 /// Deletes a stopped service and waits until Windows has really removed it.

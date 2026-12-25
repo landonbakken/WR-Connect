@@ -5,11 +5,7 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::PathBuf;
 use std::time::Duration;
-use windows::Win32::Storage::FileSystem::{
-    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-};
 use windows::Win32::UI::Shell::{FOLDERID_ProgramData, FOLDERID_ProgramFiles};
-use windows::core::PCWSTR;
 use wr_connect_host::install::{Existing, Machine};
 use wr_connect_host::{embedded, files, security};
 use wr_connect_update::layout::{Layout, SERVICE_NAME};
@@ -20,6 +16,9 @@ use wr_connect_update::{Outcome, VERSION, Version};
 /// The screen proof's own service and folder names.
 pub const PROOF_SERVICE: &str = "WR-Connect-Proof";
 pub const PROOF_NAME: &str = "WR-Connect Proof";
+/// Where the new host is written, in its version folder, before it replaces the old one. The
+/// keeper ignores it, and a leftover one is overwritten.
+const HOST_NEW_FILE: &str = "wr-connect-host.exe.new";
 
 pub fn layout() -> Outcome<Layout> {
     Ok(Layout::new(
@@ -33,6 +32,8 @@ pub struct Windows {
     keeper: &'static [u8],
     /// This program, which installs itself. Empty when uninstalling.
     host: Vec<u8>,
+    /// The hash of the host being replaced, if that one was usable.
+    old_hash: Option<String>,
 }
 
 fn own_path() -> Outcome<PathBuf> {
@@ -40,6 +41,10 @@ fn own_path() -> Outcome<PathBuf> {
 }
 
 impl Windows {
+    fn new_host_exe(&self) -> PathBuf {
+        self.layout.version_folder(VERSION).join(HOST_NEW_FILE)
+    }
+
     pub fn for_install() -> Outcome<Self> {
         let keeper = embedded::keeper_exe()?;
         embedded::proof_exe()?;
@@ -50,6 +55,7 @@ impl Windows {
             layout: layout()?,
             keeper,
             host,
+            old_hash: None,
         })
     }
 
@@ -67,6 +73,7 @@ impl Windows {
             layout,
             keeper: &[],
             host: Vec::new(),
+            old_hash: None,
         })
     }
 }
@@ -88,8 +95,18 @@ impl Machine for Windows {
     }
 
     fn stop_and_wait(&mut self) -> Outcome<()> {
+        service::stop_for_changes()?;
+        processes::wait_until_none_in(&self.layout.program_folder, Duration::from_secs(30))?;
+        self.stop_again()
+    }
+
+    fn stop_again(&mut self) -> Outcome<()> {
         service::stop()?;
         processes::wait_until_none_in(&self.layout.program_folder, Duration::from_secs(30))
+    }
+
+    fn restore_restarts(&mut self) -> Outcome<()> {
+        service::restore_restarts()
     }
 
     fn start_service(&mut self) -> Outcome<()> {
@@ -119,28 +136,7 @@ impl Machine for Windows {
     }
 
     fn replace_keeper(&mut self) -> Outcome<()> {
-        let from = system::wide(&self.layout.new_keeper_exe());
-        let to = system::wide(&self.layout.keeper_exe());
-        let rename = || {
-            // SAFETY: both strings end in zero and outlive the call.
-            unsafe {
-                MoveFileExW(
-                    PCWSTR(from.as_ptr()),
-                    PCWSTR(to.as_ptr()),
-                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-                )
-            }
-        };
-        let mut renamed = rename();
-        // A virus scanner can hold a program for a moment.
-        for _ in 0..20 {
-            if renamed.is_ok() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(250));
-            renamed = rename();
-        }
-        renamed.map_err(|e| format!("Could not replace the keeper: {e}"))
+        files::replace(&self.layout.new_keeper_exe(), &self.layout.keeper_exe())
     }
 
     fn host_is_current(&mut self) -> Outcome<bool> {
@@ -149,20 +145,35 @@ impl Machine for Windows {
             && files::holds(&self.layout.host_exe(VERSION), &self.host))
     }
 
+    fn write_new_host(&mut self) -> Outcome<()> {
+        // Already right when repairing from the installed copy, which cannot replace itself.
+        if files::holds(&self.layout.host_exe(VERSION), &self.host) {
+            return Ok(());
+        }
+        files::write_flushed(&self.new_host_exe(), &self.host)
+    }
+
     fn delete_host_hash(&mut self) -> Outcome<()> {
+        self.old_hash = files::usable(&self.layout.version_folder(VERSION));
         files::remove_file_if_there(&self.layout.host_hash(VERSION))
     }
 
-    fn write_host(&mut self) -> Outcome<()> {
+    fn replace_host(&mut self) -> Outcome<()> {
         let to = self.layout.host_exe(VERSION);
-        // Already right when repairing from the installed copy, which cannot write itself.
         if files::holds(&to, &self.host) {
             if let Ok(file) = File::options().write(true).open(&to) {
                 let _ = file.sync_all();
             }
             return Ok(());
         }
-        files::write_flushed(&to, &self.host)
+        files::replace(&self.new_host_exe(), &to)
+    }
+
+    fn restore_host_hash(&mut self) -> Outcome<()> {
+        let Some(hash) = self.old_hash.take() else {
+            return Ok(());
+        };
+        files::write_flushed(&self.layout.host_hash(VERSION), hash.as_bytes())
     }
 
     fn write_host_hash(&mut self) -> Outcome<()> {

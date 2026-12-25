@@ -128,7 +128,7 @@ fn install(silent: bool) -> Outcome<()> {
             return Err("Not installed. Nothing was changed.".into());
         }
     }
-    println!("Installing. This takes up to a minute.");
+    println!("Installing. This takes up to two minutes.");
     let version = wr_connect_update::VERSION;
     let installed = wr_connect_host::install::install(&mut machine, version)?;
     match installed.not_running {
@@ -150,6 +150,7 @@ fn uninstall(silent: bool) -> Outcome<()> {
     if !silent && !agreed("Remove WR-Connect, its settings and its logs from this PC?") {
         return Err("Nothing was removed.".into());
     }
+    println!("Removing. This takes up to two minutes.");
     wr_connect_host::install::uninstall(&mut machine)?;
     println!("Removed: the service, the program folder and the data folder.");
     machine::print_what_remains();
@@ -161,7 +162,7 @@ fn menu() -> u8 {
         ("Install or repair", Command::Install),
         ("Status", Command::Status),
         ("Run the screen proof", Command::Proof),
-        ("Show proof report", Command::ProofReport),
+        ("Show proof report and the steps left", Command::ProofReport),
         ("Remove the proof", Command::ProofRemove),
         ("Uninstall", Command::Uninstall),
     ];

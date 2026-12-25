@@ -156,6 +156,54 @@ fn only_the_newest_text_results_are_copied_and_nothing_is_overwritten() {
     );
 }
 
+#[test]
+fn only_an_empty_folder_is_removed() {
+    let temporary = Temporary::new("empty");
+    let folder = temporary.folder("a");
+    fs::write(folder.join("file"), "x").unwrap();
+    remove_if_empty(&folder).unwrap();
+    assert!(folder.join("file").exists());
+    fs::remove_file(folder.join("file")).unwrap();
+    remove_if_empty(&folder).unwrap();
+    assert!(!folder.exists());
+    remove_if_empty(&folder).unwrap();
+}
+
+/// Holds files open as a virus scanner might.
+#[cfg(windows)]
+#[test]
+fn a_held_program_is_replaced_once_released_and_survives_if_not() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let temporary = Temporary::new("held");
+    let (new, old) = (temporary.0.join("new"), temporary.0.join("old"));
+    // Others may read, but not write, rename or delete.
+    let hold = |path: &Path| {
+        let held = fs::OpenOptions::new().read(true).share_mode(1).open(path);
+        held.unwrap()
+    };
+    let release_soon = |file: fs::File| {
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            drop(file);
+        })
+    };
+    fs::write(&old, "old").unwrap();
+    fs::write(&new, "half").unwrap();
+
+    let releasing = release_soon(hold(&new));
+    write_flushed(&new, b"new").unwrap();
+    releasing.join().unwrap();
+
+    let held = hold(&old);
+    replace(&new, &old).unwrap_err();
+    assert_eq!(fs::read_to_string(&old).unwrap(), "old");
+    let releasing = release_soon(held);
+    replace(&new, &old).unwrap();
+    releasing.join().unwrap();
+    assert_eq!(fs::read_to_string(&old).unwrap(), "new");
+    assert!(!new.exists());
+}
+
 /// The real permission code, without an owner, which would need administrator rights.
 #[cfg(windows)]
 #[test]

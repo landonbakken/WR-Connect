@@ -5,6 +5,7 @@ pub mod args;
 pub mod embedded;
 pub mod files;
 pub mod install;
+pub mod proof_steps;
 pub mod run;
 pub mod security;
 pub mod smart_app_control;

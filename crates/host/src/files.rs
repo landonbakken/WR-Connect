@@ -66,14 +66,52 @@ pub fn check_tree(path: &Path) -> Outcome<()> {
     Ok(())
 }
 
+/// Tries for about 5 seconds, because Windows or a virus scanner can hold a program for a moment.
+fn retry<T, E>(mut action: impl FnMut() -> Result<T, E>) -> Result<T, E> {
+    let mut result = action();
+    for _ in 0..20 {
+        if result.is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+        result = action();
+    }
+    result
+}
+
 /// Writes a whole file and waits until it is on the disk.
 pub fn write_flushed(path: &Path, bytes: &[u8]) -> Outcome<()> {
-    File::create(path)
-        .and_then(|mut file| {
-            file.write_all(bytes)?;
-            file.sync_all()
-        })
-        .map_err(|e| format!("Could not write {}: {e}", path.display()))
+    retry(|| {
+        let mut file = File::create(path)?;
+        file.write_all(bytes)?;
+        file.sync_all()
+    })
+    .map_err(|e: io::Error| format!("Could not write {}: {e}", path.display()))
+}
+
+/// Renames a flushed file over another in the same folder, and waits until that is on the disk.
+/// The old one is untouched if this fails.
+#[cfg(windows)]
+pub fn replace(from: &Path, to: &Path) -> Outcome<()> {
+    use windows::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+    use windows::core::HSTRING;
+    let (old, new) = (
+        HSTRING::from(from.as_os_str()),
+        HSTRING::from(to.as_os_str()),
+    );
+    retry(|| {
+        // SAFETY: both strings outlive the call.
+        unsafe {
+            MoveFileExW(
+                &old,
+                &new,
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        }
+    })
+    .map_err(|e| format!("Could not replace {}: {e}", to.display()))
 }
 
 /// True if the file holds exactly these bytes.
@@ -98,16 +136,17 @@ pub fn remove_tree(path: &Path) -> Outcome<()> {
     if !check_folder(path)? {
         return Ok(());
     }
-    // Windows can hold a program for a moment after its last process ends.
-    let mut deleted = fs::remove_dir_all(path);
-    for _ in 0..20 {
-        if deleted.is_ok() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(250));
-        deleted = fs::remove_dir_all(path);
+    retry(|| fs::remove_dir_all(path))
+        .map_err(|e| format!("Could not delete {}: {e}", path.display()))
+}
+
+/// Deletes a folder only if nothing is in it.
+pub fn remove_if_empty(path: &Path) -> Outcome<()> {
+    let what = |e| format!("Could not delete {}: {e}", path.display());
+    if check_folder(path)? && fs::read_dir(path).map_err(what)?.next().is_none() {
+        fs::remove_dir(path).map_err(what)?;
     }
-    deleted.map_err(|e| format!("Could not delete {}: {e}", path.display()))
+    Ok(())
 }
 
 /// The hash recorded for a version folder, if the program there matches it.
