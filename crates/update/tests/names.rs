@@ -28,6 +28,10 @@ fn install_folders() {
     let ours = programs.join("WR-Connect");
     assert_eq!(layout.keeper_exe(), ours.join("wr-connect-keeper.exe"));
     assert_eq!(
+        layout.new_keeper_exe(),
+        ours.join("wr-connect-keeper.exe.new")
+    );
+    assert_eq!(
         layout.host_exe(VERSION),
         ours.join("versions")
             .join(env!("CARGO_PKG_VERSION"))

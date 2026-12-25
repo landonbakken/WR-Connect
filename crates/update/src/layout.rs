@@ -10,15 +10,51 @@
 //!   logs\
 //! ```
 //!
-//! **Windows service:** named [`SERVICE_NAME`], runs as LocalSystem, starts automatically, and
-//! Windows restarts it if it crashes. Its command line is the quoted keeper path, then
-//! [`KEEPER_SERVICE_ARGUMENT`].
+//! # Windows service
 //!
-//! **Installer (part of the host program):** stops the service if it exists, writes the keeper
-//! and its own version folder, removes any version folder newer than itself, deletes
-//! `state.json`, then creates or corrects the service and starts it. It never writes
-//! `state.json`: with none, the keeper scans the version folders and runs the newest one whose
-//! hash matches. Write `host.sha256` last, so a half-finished folder is never used.
+//! Named [`SERVICE_NAME`], runs as LocalSystem, starts automatically, and Windows restarts it if
+//! it crashes. Its command line is the quoted keeper path, then [`KEEPER_SERVICE_ARGUMENT`].
+//!
+//! # Writing a version folder
+//!
+//! The same for the keeper and the installer. Power can fail after any step:
+//! 1. Delete `host.sha256` if it exists. From here the folder is not usable.
+//! 2. Write the program as [`HOST_FILE`], whatever the manifest calls it, and flush it. The
+//!    keeper then checks this saved copy with [`crate::manifest::verify_package`].
+//! 3. Write `host.sha256` last and flush it. Only now is the folder usable.
+//!
+//! A folder is usable only if its hash file matches its program, so a half-written one is never
+//! run and is simply written again. Delete a folder in the same order, hash file first.
+//!
+//! # Installer (part of the host program)
+//!
+//! It never writes `state.json`. With none, the keeper scans the version folders and runs the
+//! newest usable one (see [`crate::state::State::recover`]). The order matters, because a power
+//! cut must not force another visit. Each step says what runs after a power cut during or just
+//! after it, when there was an earlier install:
+//! 1. Stop the service if it exists, and wait for the keeper and host processes to end. If they
+//!    do not, start the service again and give up. *The old install runs, unchanged.*
+//! 2. Delete `state.json`, before anything it describes changes. *The keeper scans, and runs the
+//!    newest version already there.*
+//! 3. Create the folders and set their permissions. Write the keeper to [`KEEPER_NEW_FILE`],
+//!    flush it, then rename it over [`KEEPER_FILE`] with `MOVEFILE_REPLACE_EXISTING` and
+//!    `MOVEFILE_WRITE_THROUGH`. *The old or the new keeper runs, never half of one. Either works
+//!    with every host version.*
+//! 4. Write its own version folder as above. If that folder is already usable and holds the same
+//!    program, leave it alone. *Another version runs if there is one. If this was the only one,
+//!    the keeper runs without a host, and downloads the latest release.*
+//! 5. Delete every version folder newer than itself, so that the scan picks this one. *This
+//!    version runs, or a newer one that was not deleted yet.*
+//! 6. Create the service, or correct the existing one without deleting it, and start it.
+//!
+//! After a power cut the owner can always run the installer again from the start.
+//!
+//! - **First install:** there is no service until step 6, so after a power cut nothing runs until
+//!   the installer is run again. The owner is still there. There is no `previous` version until
+//!   the first update.
+//! - **Installing an older version:** it runs at first, but the keeper's next check installs the
+//!   latest release again. Folders older than it stay, and the newest of them is `previous`.
+//! - **Installing the same version:** replaces a damaged copy, and clears any rollback.
 
 use crate::source::HOST_FILE;
 use crate::{PRODUCT, Version};
@@ -27,6 +63,9 @@ use std::path::{Path, PathBuf};
 /// Both the internal and the displayed name.
 pub const SERVICE_NAME: &str = PRODUCT;
 pub const KEEPER_FILE: &str = "wr-connect-keeper.exe";
+/// Where a new keeper is written, in the same folder, before it is renamed to [`KEEPER_FILE`].
+/// A leftover one is overwritten.
+pub const KEEPER_NEW_FILE: &str = "wr-connect-keeper.exe.new";
 /// Tells the keeper that Windows started it as a service.
 pub const KEEPER_SERVICE_ARGUMENT: &str = "service";
 /// Holds the SHA-256 of the host program beside it.
@@ -50,6 +89,10 @@ impl Layout {
 
     pub fn keeper_exe(&self) -> PathBuf {
         self.program_folder.join(KEEPER_FILE)
+    }
+
+    pub fn new_keeper_exe(&self) -> PathBuf {
+        self.program_folder.join(KEEPER_NEW_FILE)
     }
 
     pub fn versions_folder(&self) -> PathBuf {

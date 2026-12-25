@@ -13,9 +13,14 @@ pub const MANIFEST_FORMAT: u32 = 1;
 /// Name of the package holding the host's single `.exe`.
 pub const HOST_PACKAGE: &str = "host-windows-x64";
 
+/// Longest [`Package::file`] in bytes.
+pub const MAX_FILE_NAME_BYTES: usize = 100;
+
 /// Contents of `release-manifest.json`, written by the release command.
 ///
-/// Unknown fields and unknown package names are ignored, so later releases can add to it.
+/// Unknown fields and unknown package names are ignored, so later releases can add to it. But
+/// every package, known or not, must have the three fields of [`Package`] and pass the checks in
+/// [`verify_manifest`], or installed keepers refuse the whole release.
 /// An unknown `format` is refused. Changing the meaning of a field needs a new format, which
 /// installed keepers will refuse, so avoid it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,7 +36,9 @@ pub struct Manifest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Package {
-    /// A plain file name with no folder.
+    /// The name of the release file, used only in its download address: 1 to
+    /// [`MAX_FILE_NAME_BYTES`] of `A-Z a-z 0-9 . _ -`, not starting with a dot. Never used as a
+    /// name on disk: the host package is always saved as [`crate::source::HOST_FILE`].
     pub file: String,
     /// Exact size in bytes.
     pub size: u64,
@@ -58,9 +65,15 @@ impl VerifiedManifest {
 
 /// Checks a downloaded manifest against its signature file, using either key.
 ///
-/// The signature is checked over the exact bytes before they are parsed. Then the format,
-/// product, sizes (at most [`crate::source::MAX_PACKAGE_BYTES`]), hashes and file names are
-/// checked. It does not compare versions: [`crate::state::State::check_newer`] does.
+/// In this order:
+/// 1. Refuses everything unless [`PublicKeys::check`] passes, so both keys must be valid even
+///    though one signature is enough.
+/// 2. Checks the signature over the exact bytes, before they are parsed. Legacy (not prehashed)
+///    minisign signatures are refused. The trusted comment is never used for any decision.
+/// 3. Checks the format and product, and for every package the size (at most
+///    [`crate::source::MAX_PACKAGE_BYTES`]), the form of the hash, and the file name.
+///
+/// It does not compare versions: [`crate::state::State::check_newer`] does.
 ///
 /// NOT BUILT YET: always fails.
 pub fn verify_manifest(

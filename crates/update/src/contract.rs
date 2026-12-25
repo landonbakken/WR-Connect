@@ -26,24 +26,62 @@
 //!
 //! # Rules for the host
 //!
+//! - Before starting any child process, clear inheritance on the standard input and output
+//!   handles (`SetHandleInformation` with `HANDLE_FLAG_INHERIT`). They arrive inheritable, and a
+//!   child that got them would hold the pipes open.
 //! - Send `READY` once, within [`READY_WITHIN`] of starting, when it is able to do its job.
 //! - From then on send `ALIVE` every [`ALIVE_EVERY`], or `BUSY` instead while a client is
 //!   connected. Send them from the main loop, not a separate timer thread, so that a hang shows.
+//! - A client whose version does not match never counts as connected, so it never causes `BUSY`.
+//!   Otherwise a client waiting for the host to update would itself hold the update back.
 //! - On `STOP`, or when standard input closes (the keeper is gone), release everything and exit
 //!   within [`STOP_WITHIN`].
-//! - Do not let child processes inherit standard input or output, or the keeper cannot see the
-//!   pipes close.
 //!
 //! # Rules for the keeper
 //!
-//! - Read the host's messages all the time, or the host blocks when the pipe is full.
-//! - Any exit it did not ask for is a failure, whatever the exit code. So is no `READY` in time,
-//!   or no `ALIVE` or `BUSY` for [`SILENT_FOR`].
-//! - To stop the host, send `STOP`, wait [`STOP_WITHIN`], then end it by force. Either way the
-//!   stop is clean and does not count as a failure.
-//! - Keep the host in a job object that ends it when the keeper dies, so there are never two.
+//! - Read the host's messages all the time on their own thread, or the host blocks when the pipe
+//!   is full. Ignore messages left over from an earlier start.
+//! - Detect that the host has ended by waiting on its process handle, not by the end of a pipe,
+//!   which a leftover child can hold open. Never wait for the reader thread to finish.
+//! - **Failed:** any exit the keeper did not ask for, whatever the exit code; no `READY` in time;
+//!   no `ALIVE` or `BUSY` for [`SILENT_FOR`]. End a host that hangs or is not ready in time by
+//!   force. That kill counts as failed, never as a clean stop.
+//! - **Clean stop:** the keeper stops a host that has not failed, because the service is stopping
+//!   or for an update. Send `STOP`, wait [`STOP_WITHIN`], then end it by force. It is clean either
+//!   way. A clean stop clears the attempts, but does not prove the version.
+//! - **Healthy:** still running [`HEALTHY_AFTER`] after `READY`. Only this proves a version.
 //! - `BUSY` puts off update checks and installs, but never for more than [`BUSY_LIMIT`] on end.
+//!   The host is busy from a `BUSY` until its next `ALIVE` or its end.
+//! - `CHECK` and `RETRY` are acted on at once, or if the host is busy or a check is running,
+//!   remembered until neither is so (or [`BUSY_LIMIT`] has passed). Remember only one, in memory:
+//!   `RETRY` replaces `CHECK`, never the other way round.
 //! - A message is only a hint about timing. It never carries a file, address or version.
+//!
+//! # The job object
+//!
+//! Each host start gets a new job object with both `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` and
+//! `JOB_OBJECT_LIMIT_BREAKAWAY_OK`, set through `JOBOBJECT_EXTENDED_LIMIT_INFORMATION`. The keeper
+//! holds the only handle, not inheritable, and assigns the host right after starting it.
+//! - Kill on close ends the host and its children when the keeper dies, so there are never two.
+//!   The keeper also closes the job once the host has ended, before the next start, so that no
+//!   child outlives its host.
+//! - Breakaway lets a child leave the job, but only if it is started with
+//!   `CREATE_BREAKAWAY_FROM_JOB`. Do not use `JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK`, which would
+//!   let every child leave.
+//!
+//! # How a later release can replace the keeper
+//!
+//! Not built yet, and needs nothing more from an installed keeper. Test it before it is needed.
+//! 1. The host starts its own program as a helper, with a new argument and
+//!    `CREATE_BREAKAWAY_FROM_JOB`. The helper is SYSTEM too, and outlives the service. If the host
+//!    puts itself in a job of its own, that job must allow breakaway as well.
+//! 2. The helper writes and flushes the new keeper to [`crate::layout::KEEPER_NEW_FILE`], and
+//!    keeps a copy of the old one.
+//! 3. It stops the service, which is a clean stop, waits for the keeper process to end, renames
+//!    the new file over the old one, and starts the service. `state.json` stays as it is.
+//! 4. If the new keeper does not start and stay running, it puts the old one back the same way.
+//!
+//! The service starts at boot, so a power cut at any point leaves one whole keeper that runs.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::marker::PhantomData;
@@ -61,11 +99,12 @@ pub const READY_WITHIN: Duration = Duration::from_secs(2 * 60);
 pub const ALIVE_EVERY: Duration = Duration::from_secs(10);
 /// A ready host that sends neither for this long has hung.
 pub const SILENT_FOR: Duration = Duration::from_secs(60);
-/// A host that keeps running this long after `READY` is healthy, which clears its failures.
+/// A host that keeps running this long after `READY` is healthy, which clears its failures and
+/// proves its version.
 pub const HEALTHY_AFTER: Duration = Duration::from_secs(5 * 60);
 /// How long the host has to exit after `STOP`.
 pub const STOP_WITHIN: Duration = Duration::from_secs(10);
-/// Failed starts in a row before the keeper goes back to the previous version.
+/// Failed starts in a row before the keeper goes back to the previous version, if there is one.
 pub const MAX_FAILURES: u32 = 3;
 /// Time between update checks. There is also one when the service starts.
 pub const CHECK_EVERY: Duration = Duration::from_secs(15 * 60);
@@ -101,7 +140,13 @@ pub enum ToKeeper {
     Busy,
     /// Check for an update now, because a client with the host key asked.
     Check,
-    /// Like `Check`, but also allow the version that was rolled back. For *Try again*.
+    /// For *Try again*: forget which version was rolled back
+    /// ([`crate::state::State::allow_retry`]), save, then do the same as `Check`.
+    ///
+    /// So the latest release is downloaded and installed again even if it is the one that
+    /// failed. It must still be newer than the running version, and a newer release than the
+    /// failed one is taken instead. If it fails again it is rolled back again, and needs another
+    /// `Retry`. With nothing rolled back it is just `Check`.
     Retry,
 }
 

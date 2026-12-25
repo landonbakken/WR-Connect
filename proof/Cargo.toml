@@ -48,5 +48,5 @@ features = [
     "Win32_UI_WindowsAndMessaging",
 ]
 
-# Standalone on purpose: the real workspace is created in M1.
+# Standalone on purpose: a throwaway program, kept out of the main workspace in the root folder.
 [workspace]

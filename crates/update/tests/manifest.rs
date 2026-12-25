@@ -36,19 +36,37 @@ fn unknown_fields_are_ignored() {
     assert_eq!(serde_json::from_value::<Manifest>(json).unwrap(), example());
 }
 
+#[test]
+fn unknown_packages_still_need_all_three_fields() {
+    let mut json = serde_json::to_value(example()).unwrap();
+    json["packages"]["later"] = json["packages"][HOST_PACKAGE].clone();
+    assert!(serde_json::from_value::<Manifest>(json.clone()).is_ok());
+    for field in ["file", "size", "sha256"] {
+        let mut json = json.clone();
+        let package = json["packages"]["later"].as_object_mut().unwrap();
+        package.remove(field).unwrap();
+        assert!(serde_json::from_value::<Manifest>(json).is_err(), "{field}");
+    }
+}
+
 /// Until the checks are built, even a properly signed release must be refused.
 #[test]
 fn nothing_is_accepted_yet() {
     let pair = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::Ed25519).unwrap();
     let key = pair.pk.to_base64();
+    let backup = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::Ed25519)
+        .unwrap()
+        .pk
+        .to_base64();
     let bytes = serde_json::to_vec(&example()).unwrap();
     let signature = minisign::sign(None, &pair.sk, &bytes[..], None, None)
         .unwrap()
         .into_string();
     let keys = PublicKeys {
         main: &key,
-        backup: "",
+        backup: &backup,
     };
+    keys.check().unwrap();
     // The signature itself is good, so the two minisign crates work together.
     minisign_verify::PublicKey::from_base64(&key)
         .unwrap()
