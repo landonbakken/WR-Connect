@@ -78,13 +78,15 @@ The installed service holds its own copy of both public keys. **An ordinary upda
 
 Everything must be committed on `main` and pushed.
 
-**Before each release,** make sure every commit is yours. Somebody in your GitHub account could add one, and you would sign it:
+**Before each release,** make sure every commit is yours. Somebody in your GitHub account could add one, and you would sign it. `check` and `publish` list the commits since the last release, before they ask for a passphrase. If one is not yours, press **Ctrl+C** and find out why. Anyone can put your name on a commit, so check what each one says too.
+
+The first release has nothing to compare with, so look yourself:
 
 ```powershell
-git log --oneline -20
+git log --format="%h %an: %s"
 ```
 
-Later, `git log --oneline v0.1.1..` shows only what is new since 0.1.1. On GitHub, under **Actions**, the newest **Host install test** must be green.
+On GitHub, under **Actions**, the newest **Host install test** must be green.
 
 ### Publish 0.1.0
 

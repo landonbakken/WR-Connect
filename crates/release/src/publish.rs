@@ -3,6 +3,7 @@
 use crate::programs::{self, Private};
 use crate::{Cmd, Output, World, keys};
 use minisign::{PublicKey, SecretKey};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -22,6 +23,8 @@ const TARGET: &str = "x86_64-pc-windows-msvc";
 /// the downloads take.
 const DOWNLOAD_TRIES: u32 = 21;
 const DOWNLOAD_PAUSE: Duration = Duration::from_secs(15);
+/// The most new commits that are listed before a release.
+const LISTED_COMMITS: usize = 50;
 pub const VERIFY_COMMAND: &str = "cargo run -p wr-connect-release -- verify";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,7 +178,8 @@ impl<W: World> Run<'_, W> {
         self.step("Checking the source: all committed, on main, same as GitHub");
         let commit = self.source()?;
         self.step("Checking that this version is new");
-        self.version_is_new()?;
+        let released = self.version_is_new()?;
+        self.new_commits(released)?;
         self.step("Checking the signing keys");
         let config = self.config;
         config.keys.check()?;
@@ -286,7 +290,8 @@ impl<W: World> Run<'_, W> {
         Ok(commit)
     }
 
-    fn version_is_new(&mut self) -> Outcome<()> {
+    /// Also returns what each published release was tagged on, as GitHub has it.
+    fn version_is_new(&mut self) -> Outcome<BTreeMap<Version, String>> {
         let version = self.config.version;
         let tag = release_tag(version);
         let listed = self.gh(&[
@@ -316,10 +321,24 @@ impl<W: World> Run<'_, W> {
         let local = self.git(&["tag", "--list"])?;
         used.extend(local.lines().map(str::to_string));
         let remote = self.git(&["ls-remote", "--tags", "origin"])?;
-        used.extend(remote.lines().filter_map(|line| {
-            let name = line.split_once("\trefs/tags/")?.1;
-            Some(name.trim_end_matches("^{}").to_string())
-        }));
+        let mut released = BTreeMap::new();
+        for line in remote.lines() {
+            let Some((object, name)) = line.split_once("\trefs/tags/") else {
+                continue;
+            };
+            let name = name.trim_end_matches("^{}");
+            used.push(name.to_string());
+            // Not a tag left over from a failed try.
+            let published = listed
+                .iter()
+                .any(|release| release["tagName"] == name && release["isDraft"] == false);
+            let version = name
+                .strip_prefix('v')
+                .and_then(|v| v.parse::<Version>().ok());
+            if let Some(version) = version.filter(|_| published) {
+                released.insert(version, object.to_string());
+            }
+        }
         let newest = used
             .iter()
             .filter_map(|name| name.strip_prefix('v')?.parse::<Version>().ok())
@@ -340,6 +359,43 @@ impl<W: World> Run<'_, W> {
             return Err(format!(
                 "github.com/{UPDATE_REPO} is not public, so programs could not download updates."
             ));
+        }
+        Ok(released)
+    }
+
+    /// Lists what this release adds, so that the owner sees a commit that is not theirs.
+    fn new_commits(&mut self, released: BTreeMap<Version, String>) -> Outcome<()> {
+        if released.is_empty() {
+            self.world
+                .say("This is the first release, so there is none to list new commits since.");
+            return Ok(());
+        }
+        let repo = self.config.repo.display().to_string();
+        let mut since = "All commits, as no earlier release is in this history".to_string();
+        let mut range = "HEAD".to_string();
+        for (version, object) in released.into_iter().rev() {
+            let args = ["-C", &repo, "merge-base", "--is-ancestor", &object, "HEAD"];
+            // Fails for a release that is not part of what is being released.
+            if self.world.run(&Cmd::new("git", &args))?.ok {
+                since = format!("Commits since {}", release_tag(version));
+                range = format!("{object}..HEAD");
+                break;
+            }
+        }
+        let log = self.git(&["log", "--no-show-signature", "--format=%h %an: %s", &range])?;
+        self.world.say(&format!(
+            "{since}, newest first. If one is not yours, press Ctrl+C."
+        ));
+        // Not `lines`, which would hide a carriage return from the filter below.
+        for commit in log.split('\n').take(LISTED_COMMITS) {
+            // A commit's text could hold codes that change what the terminal shows.
+            let commit: String = commit.chars().filter(|c| !c.is_control()).collect();
+            self.world.say(&format!("  {commit}"));
+        }
+        let more = log.split('\n').count().saturating_sub(LISTED_COMMITS);
+        if more > 0 {
+            self.world
+                .say(&format!("  and {more} more. To see all: git log {range}"));
         }
         Ok(())
     }

@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
@@ -475,6 +476,7 @@ impl World for Fake {
 
     fn secret(&mut self, _: &str) -> Outcome<String> {
         self.log.push("passphrase".into());
+        self.said += "(passphrase asked)\n";
         if self.typos > 0 {
             self.typos -= 1;
             return Ok("a typing mistake".into());
@@ -485,4 +487,44 @@ impl World for Fake {
     fn wait(&mut self, _: Duration) {
         self.waits += 1;
     }
+}
+
+pub fn git(folder: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(folder)
+        .args(["-c", "user.name=t", "-c", "user.email=t@t.invalid"])
+        .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
+        // Some terminals set this to "explicit", which refuses the stand-in for GitHub.
+        .args(["-c", "safe.bareRepository=all"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{args:?}: {output:?}");
+    String::from_utf8(output.stdout).unwrap().trim().to_string()
+}
+
+/// A repo with one commit, pushed to a bare repo beside it.
+pub fn repos() -> Fake {
+    let mut fake = Fake::new();
+    fake.real_git = true;
+    let (repo, origin) = (fake.repo(), fake.dir.join("origin.git"));
+    git(&fake.dir, &["init", "--bare", "origin.git"]);
+    git(&repo, &["init", "--initial-branch=main"]);
+    for (name, value) in [
+        ("user.name", "t"),
+        ("user.email", "t@t.invalid"),
+        ("tag.gpgsign", "false"),
+    ] {
+        git(&repo, &["config", name, value]);
+    }
+    fs::write(repo.join(".gitignore"), "target/\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "start"]);
+    git(
+        &repo,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    git(&repo, &["push", "origin", "main"]);
+    fake
 }
