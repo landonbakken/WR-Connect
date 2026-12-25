@@ -565,7 +565,7 @@ dependencies = [
 
 [[package]]
 name = "wr-connect-host"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "windows",
  "wr-connect-update",
@@ -573,7 +573,7 @@ dependencies = [
 
 [[package]]
 name = "wr-connect-keeper"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "minisign",
  "serde_json",
@@ -583,7 +583,7 @@ dependencies = [
 
 [[package]]
 name = "wr-connect-release"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "minisign",
  "rpassword",
@@ -593,7 +593,7 @@ dependencies = [
 
 [[package]]
 name = "wr-connect-update"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "minisign",
  "minisign-verify",
