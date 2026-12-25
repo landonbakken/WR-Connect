@@ -34,8 +34,7 @@ These are standing rules, not tasks.
 
 The owner approved this design on 2026-12-24 (§3, §10): a small keeper service updates and rolls back a separate host program. The repo becomes public, and updates are signed on the owner's laptop.
 
-- Build the keeper in `crates/keeper`: Windows service, low-privilege fetch mode, installing updates, health checks and rollback.
-- Test the real service on a disposable GitHub Actions Windows runner: install, update, crash, hang, rollback, killing the keeper during an update, and uninstall, with test keys and a local server. after: Build the keeper
+- Test the real service on a disposable GitHub Actions Windows runner: install, update, crash, hang, rollback, killing the keeper during an update, and uninstall, with test keys and a local server.
   Needs the owner's go-ahead to create the GitHub repo and push, which makes the source and its history public.
 - Review the security of the updating host and write `docs/HOST.md` for the owner: two-factor authentication, making and backing up the signing keys, publishing a release, and the install visit. `[alone]` after: Test the real service
 - Owner test, then stop: publish 0.1.0 and 0.1.1, install 0.1.0 on the host in one visit, and run the proof there. The proof's own steps are in [proof/README.md](proof/README.md).
