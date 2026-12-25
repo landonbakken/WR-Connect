@@ -30,32 +30,44 @@ These are standing rules, not tasks.
 - The name is WR-Connect, kept in one constant.
 - The host key and the update signing key are different things, and neither is ever committed.
 
-## M0: UAC and login screen proof
+## M0: Updating host, and UAC and login screen proof
 
-- Owner test, then stop: hand over exact steps to run the proof on the host. The steps are in [proof/README.md](proof/README.md).
-  Done when the results are clear for both screens.
+The owner approved this design on 2026-12-24 (§3, §10): a small keeper service updates and rolls back a separate host program. The repo becomes public, and updates are signed on the owner's laptop.
+
+- Create the Cargo workspace with skeletons for `crates/update`, `crates/keeper`, `crates/host` and `crates/release`, one shared version number, one name constant, `UPDATE_REPO`, and the keeper-host message types. Done when it builds. `[alone]`
+  Add all dependencies now, so later items do not conflict in the lockfile. Keep `proof/` outside the workspace.
+- Write the shared update checks in `crates/update`: manifest, signature against two keys, version, size, hash and saved state. Tests cover every rejection case, damaged state, and the rollback decisions. after: Create the Cargo workspace
+- Build the first host program in `crates/host`: health messages to the keeper, installer, uninstaller, a small menu, and the M0 proof embedded and started only from the menu. after: Create the Cargo workspace
+  Updates never start the proof, and its results stay on the host. The installer says so if Smart App Control is on.
+- Build the keeper in `crates/keeper`: Windows service, low-privilege fetch mode, installing updates, health checks and rollback. after: Write the shared update checks
+- Build the release command in `crates/release`: make keys, build, test, sign, draft, publish as latest, then check the public download. after: Write the shared update checks
+  It refuses test keys and keeps the laptop's local paths out of the programs.
+- Test the real service on a disposable GitHub Actions Windows runner: install, update, crash, hang, rollback, killing the keeper during an update, and uninstall, with test keys and a local server. after: Build the keeper
+  Needs the owner's go-ahead to create the GitHub repo and push, which makes the source and its history public.
+- Review the security of the updating host and write `docs/HOST.md` for the owner: two-factor authentication, making and backing up the signing keys, publishing a release, and the install visit. `[alone]` after: Test the real service
+- Owner test, then stop: publish 0.1.0 and 0.1.1, install 0.1.0 on the host in one visit, and run the proof there. The proof's own steps are in [proof/README.md](proof/README.md).
+  Done when the host updated itself, a check succeeded before sign-in after a restart, and the proof's results are clear for both screens.
 
 ## M1: Video and basic input
 
 - Set up building on Ubuntu, and install what SDL3 and FFmpeg need on both OSes, after the owner agrees. Done when an empty project builds on Ubuntu.
   Moved here from M0 by the owner. WSL on the laptop has no Linux distribution; the other choice is the owner's Ubuntu computer.
-- Create the Cargo workspace with `crates/protocol`, `crates/host` (Windows only) and `crates/client`, one shared version number and one name constant. Done when all three build. `[alone]` after: Set up building on Ubuntu
-- Define the message types and handshake in `crates/protocol`, with round-trip and malformed-message tests. `[design]` after: Create the Cargo workspace
+- Add `crates/protocol` and `crates/client` to the workspace. Done when the client builds on Windows and Ubuntu. `[alone]` after: Set up building on Ubuntu
+- Define the message types and handshake in `crates/protocol`, with round-trip and malformed-message tests. `[design]` after: Add `crates/protocol`
   Control: reliable stream (handshake, settings, keyframe requests, stats). Input: reliable stream, highest priority, queued absolute mouse moves coalesced. Video and sound: datagrams. Cursor shape and state: reliable stream. Clipboard: reliable stream, lowest priority, never delays input. The version check comes right after the host key check, in a fixed format that never changes.
 - Add video packetizing to `crates/protocol`, with tests for lost, duplicated and reordered packets. after: Define the message types
   Header: frame ID, packet index, packet count, flags, capture timestamp. Read the maximum datagram size from QUIC at runtime (Tailscale normally has a 1280-byte MTU) and never rely on IP fragmentation. Drop late frames, never queue them. Discard incomplete frames once newer ones arrive, then send a rate-limited keyframe request.
 - Add fuzz targets for every network parser in `crates/protocol`. Done when a short fuzz run finds no panic. after: Add video packetizing
-- Add a CI workflow: host on Windows, client on Windows and Ubuntu, with formatting, lints and tests, plus one local script that runs the same checks. after: Create the Cargo workspace
-  There is no GitHub remote yet, so only the local script runs for now.
-- Write the host process design for the four roles and their named pipes, for M1 to follow even while it runs from an elevated console. `[design]` after: Create the Cargo workspace
-  Service: SYSTEM, starts at boot, manages the other roles and installs updates, no network code. Network: low-privilege service account, QUIC, host key check, parsing. Session agent: SYSTEM in the active console session, capture, encoding, input. User helper: signed-in user, tray, clipboard, sound; video and input must work without it.
+- Add a CI workflow: host on Windows, client on Windows and Ubuntu, with formatting, lints and tests, plus one local script that runs the same checks. after: Add `crates/protocol`
+- Write the host process design for the roles and their named pipes, building on the keeper, for M1 to follow even while it runs from an elevated console. `[design]` after: Add `crates/protocol`
+  Host main: SYSTEM, started by the keeper, manages the roles below. Network: low-privilege service account, QUIC, host key check, parsing. Session agent: SYSTEM in the active console session, capture, encoding, input. User helper: signed-in user, tray, clipboard, sound; video and input must work without it.
 - Add the QUIC connection with `quinn` between host and client. after: Define the message types
   Make sure congestion control does not build up a queue of old video.
 - Add the host key check, with tests for the right key, a wrong key, and a replayed or relayed proof. after: Add the QUIC connection
   The host creates one long random key on first run. Each side sends an HMAC, labelled with its own side, made with the key over exported keying material from the TLS session, so the key itself is never sent. Its format never changes, because it runs before the version check. Reject all input, video and clipboard messages until it passes. A wrong key gives a clear message, and repeated failures are slowed down. Until the tray exists, both sides read the key from a file outside the repo.
 - Bind the host to one configurable UDP port on the Tailscale interface only, found with `tailscale ip -4` or by interface address, with LAN access as an explicit setting. after: Add the QUIC connection
   If Tailscale is not running, wait, retry and report why. The client accepts an IP address or a MagicDNS name.
-- Capture the primary monitor in `crates/host` with DXGI Desktop Duplication. Done when capture recovers by itself from each interruption below. after: Create the Cargo workspace
+- Capture the primary monitor in `crates/host` with DXGI Desktop Duplication. Done when capture recovers by itself from each interruption below. after: Add `crates/protocol`
   Recreate capture on `DXGI_ERROR_ACCESS_LOST`, resolution changes, HDR being on and display sleep. Get the cursor shape separately from the image.
 - Convert BGRA to NV12 on the GPU (BT.709 limited range, signalled in the stream) at 1080p, without copying frames to the CPU. Scale down only if the desktop is larger, keeping its aspect ratio. after: Capture the primary monitor
 - Encode H.264 with Media Foundation hardware encoding behind an encoder trait, so a vendor encoder can replace it. Done when it sustains 1080p60. after: Convert BGRA to NV12
@@ -99,16 +111,16 @@ These are standing rules, not tasks.
 ## M3: Service, restart, lock screen and UAC
 
 - Give the owner a short summary of the security design before writing the full service. `[design]`
-- Build the Windows service and split the host into its four roles, talking over named pipes restricted to the expected accounts. `[alone]` after: Give the owner a short summary
+- Build the Windows service roles into the host, started by its main process and talking over named pipes restricted to the expected accounts. `[alone]` after: Give the owner a short summary
   Validate every message, since the network role handles untrusted data. Tests cover malformed messages between roles and restarting each role.
-- Follow the active input desktop (normal, UAC, lock, login) in the session agent, reattaching capture and input when it changes. after: Build the Windows service
-- Follow sign-in, sign-out, lock and user switching in the service, and move the session agent to the active console session. after: Build the Windows service
-- Restart any role that dies, including the service itself. Done when killing any of them recovers within 10 seconds. after: Build the Windows service
-- Send Ctrl+Alt+Del with `SendSAS` and add locking the host, both from the session menu. after: Build the Windows service
+- Follow the active input desktop (normal, UAC, lock, login) in the session agent, reattaching capture and input when it changes. after: Build the Windows service roles
+- Follow sign-in, sign-out, lock and user switching in the service, and move the session agent to the active console session. after: Build the Windows service roles
+- Restart any role that dies, including the service itself. Done when killing any of them recovers within 10 seconds. after: Build the Windows service roles
+- Send Ctrl+Alt+Del with `SendSAS` and add locking the host, both from the session menu. after: Build the Windows service roles
   The installer sets the Windows policy that lets services simulate Ctrl+Alt+Del, after telling the owner.
-- Build a simple host installer and uninstaller into the host `.exe` itself, able to run silently and adding only the one firewall rule. after: Build the Windows service
-  The service always starts at boot. Setup tells the owner to turn on Tailscale's *Run unattended* option and checks that it is on. It also explains how to disable Tailscale key expiry for the host.
-- Write the owner's host setup guide covering the known risks in §13. after: Build a simple host installer
+- Extend the host installer: add the one firewall rule, and check Tailscale setup. after: Build the Windows service roles
+  Setup tells the owner to turn on Tailscale's *Run unattended* option and checks that it is on. It also explains how to disable Tailscale key expiry for the host.
+- Write the owner's host setup guide covering the known risks in §13. after: Extend the host installer
   Powered-off monitor (leave it on or use an HDMI dummy plug). BitLocker PIN, BIOS password and boot menu cannot be controlled; BitLocker may ask for a recovery key after firmware changes. The program cannot wake a sleeping or powered-off host: disable sleep on AC power and enable power-on after an outage in the BIOS. Check that the network connects before sign-in; Ethernet is preferred. Keep another way in until M5 has passed and several real updates have succeeded.
 - Owner test, then stop. Do the first restart test while physically near the host.
   Done when, with nobody touching the host: the owner restarts it from the client, reconnects at the login screen and signs in; locks and unlocks it; approves a UAC prompt and controls an administrator app without the session dropping; Ctrl+Alt+Del works; killing any role recovers within 10 seconds; and reinstalling through a remote session comes back by itself. Until this passes, tell the owner not to rely on this as their only way in.
@@ -128,21 +140,17 @@ These are standing rules, not tasks.
 
 ## M5: Automatic updates and releases
 
-- Add the shared `UPDATE_REPO` constant ("owner/repo"), where an empty value disables update checks without an error. No GitHub token may be in either program.
-- Write the shared updater checks: fetch the manifest, then verify its Ed25519 signature against two compiled-in public keys (main and offline backup), then the file size and SHA-256. Tests cover every rejection case. `[design]` after: Add the shared `UPDATE_REPO`
-  Manifest URL: `https://github.com/OWNER/REPO/releases/latest/download/release-manifest.json`. It lists the version, and each package's file name, size and SHA-256; the signature is `release-manifest.json.sig`. Install only newer versions. Ignore drafts and prereleases. Never check, download or install during a session. Explain why an update was rejected.
-- Package the Windows x64 host installer, the portable Windows x64 client with its libraries, and the Ubuntu x64 client as a self-contained folder in the user's home.
-- Update the client before connecting, at launch and on *Connect*, with no skip option. Done when it restarts and continues the connection by itself. after: Write the shared updater checks
+- Package the portable Windows x64 client with its libraries, and the Ubuntu x64 client as a self-contained folder in the user's home.
+- Update the client before connecting, at launch and on *Connect*, with no skip option. Done when it restarts and continues the connection by itself.
   Show a simple progress screen. Install per user without administrator or root rights. If GitHub cannot be reached within 5 seconds, try to connect anyway; the exact version check still applies.
-- Update the host at service start, every 15 minutes while no client is connected, and when a client with the host key asks. after: Write the shared updater checks
-  The network role downloads. The service copies the files to a folder only SYSTEM and administrators can write to, then does its own checks on that copy. A client request only means "check now" and can never supply a file, URL or version. Install silently with nobody signed in and accept connections again, normally within 60 seconds.
-- Keep the previous version on both sides and restore it if the new one does not start correctly. Done when a deliberately broken build rolls back on each side. after: Update the host
-  The host logs the reason, does not retry that version automatically and reports it to the client.
+- Finish host updates: do not check during a session, and check at once when a client with the host key asks.
+  A client request only means "check now" and can never supply a file, URL or version. Report a rollback to the client.
+- Keep the client's previous version and restore it if the new one does not start correctly. Done when a deliberately broken build rolls back. after: Update the client
 - Handle version mismatches, with tests in both directions and with GitHub unreachable. after: Update the client
   Older client: update, then reconnect. Older host: show "Updating the host", ask it to update, and retry for up to 3 minutes. If the host failed or rolled back, show the reason and a *Try again* button. Only the version check and "update now" are allowed between mismatched versions, and only after the host key check.
-- Add a GitHub Actions release workflow on version tags that builds everything, runs tests, signs the manifest, uploads to a draft and publishes in one step. If any build fails, publish nothing. after: Package the Windows x64 host
-  Keep the signing key in Actions secrets, never in the repo. Run the signing job only for tags pushed by the owner, never for pull requests. Pin third-party actions to exact commits. The repo, including its source, becomes public at this point.
-- Write short owner instructions for generating and backing up the signing key, turning on two-factor authentication and setting `UPDATE_REPO`. Say that the backup key stays offline, and that losing both keys ends automatic updates for existing installs. Cover SmartScreen warnings, since releases have no Windows certificate, and checking whether Smart App Control is on. after: Add a GitHub Actions release workflow
+- Add the client packages to the release command, with the Ubuntu build from GitHub Actions if the laptop cannot build it. after: Package the portable
+  Signing stays on the laptop. Pin third-party actions to exact commits. If any build fails, publish nothing.
+- Update the owner's guide for client installs, including SmartScreen and Smart App Control on each PC. after: Add the client packages
 - Owner test, then stop.
   Done when one release updates the host and the clients on both OSes, and *Connect* needs no extra click whether the client, the host or both were out of date, including with nobody signed in to the host. Tests prove both programs reject a bad signature, a bad hash and an older version, and a broken release rolls back on each side.
 

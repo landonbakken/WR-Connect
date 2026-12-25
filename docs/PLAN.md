@@ -64,7 +64,8 @@ Do not build these unless the owner asks:
 | Host sound | WASAPI loopback, encoded with Opus | Captures what the PC is playing, with low delay |
 | Client window, input and sound | SDL3 | Audio playback, fullscreen, keyboard grab and relative mouse on Windows and Wayland |
 | Client menus and settings | `egui`, drawn inside the SDL3 window | One small Rust library that looks the same on every OS |
-| Host installer | The host `.exe` installs itself | No separate installer tool to learn or maintain |
+| Host installer | The host `.exe` installs itself and the keeper | No separate installer tool to learn or maintain |
+| Update signing | Ed25519 in minisign format | Passphrase-protected keys with little custom code |
 | Client decode | FFmpeg (LGPL build, dynamically linked) | Software and hardware decoding on both OSes |
 | Host input | `SendInput` with scancodes | Standard Windows API |
 
@@ -73,17 +74,21 @@ Put the encoder and decoder behind traits. If Media Foundation latency is poor o
 ```text
 crates/
   protocol/   message types, shared version number, packetizing, host key check, shared tests
-  host/       Windows only: service, capture, encode, inject, audio, clipboard, tray
+  update/     manifest, signature, version and state checks, shared by host and client
+  keeper/     Windows only: the service that updates, starts and rolls back the host
+  host/       Windows only: capture, encode, inject, audio, clipboard, tray, installer
+  release/    owner's command that builds, signs and publishes a release
   client/     Windows + Ubuntu: decode, render, input, audio, clipboard, updater
 ```
 
 ### Host processes
 
-An ordinary app cannot see or control UAC prompts, the lock screen, or the login screen. The host is therefore one executable that runs in four roles:
+An ordinary app cannot see or control UAC prompts, the lock screen, or the login screen. The host is therefore split into roles. The service role is its own small program, the **keeper**, so that a broken release cannot break its own updater. The other roles are one executable, the **host**, which every update replaces:
 
 | Role | Runs as | Job |
 |---|---|---|
-| Service | SYSTEM, starts at boot | Starts, watches and restarts the other roles. Verifies and installs host updates. No network code. |
+| Service (keeper) | SYSTEM, starts at boot | Downloads through a low-privilege helper, verifies and installs host updates, starts the host, rolls back. Rarely changes. |
+| Host main | SYSTEM, started by the keeper | Reports health to the keeper. Starts, watches and restarts the roles below. |
 | Network | Low-privilege service account | QUIC, host key check, message parsing |
 | Session agent | SYSTEM, in the active console session | Screen capture, encoding, keyboard and mouse |
 | User helper | The signed-in user | Tray icon, clipboard, sound |
@@ -91,7 +96,7 @@ An ordinary app cannot see or control UAC prompts, the lock screen, or the login
 - Roles communicate over named pipes restricted to the expected accounts. Validate every message, since the network role handles untrusted data.
 - The user helper is absent before sign-in. Video and input must work without it.
 - The session agent follows the active input desktop (normal, UAC, lock, login) and reattaches capture and input when it changes.
-- The service follows sign-in, sign-out, lock and user-switch events and moves the session agent to the active console session.
+- The host main process follows sign-in, sign-out, lock and user-switch events and moves the session agent to the active console session.
 - Design for these roles from M1, even though M1 may run them from an elevated console.
 
 ## 4. Connection and security
@@ -232,11 +237,11 @@ While a client is connected, the host prevents sleep and display-off. Store clie
 
 One GitHub release contains the host and all clients, with the same version number. Publishing it is the only step the owner takes.
 
-**Source:** the latest stable release of a public GitHub repository. The owner will supply the name later, so use one constant shared by the host and client:
+**Source:** the latest stable release of a public GitHub repository. The name is one constant shared by the host and client:
 
 ```rust
 /// "owner/repo". Leave empty to disable updates.
-pub const UPDATE_REPO: &str = "";
+pub const UPDATE_REPO: &str = "landonbakken/WR-Connect";
 ```
 
 An empty value disables update checks without an error. No GitHub token may be included in either program.
@@ -255,7 +260,7 @@ Fetch the manifest from `https://github.com/OWNER/REPO/releases/latest/download/
 
 - Verify the signature against two public keys compiled into the program (a main key and an offline backup), then check the size and SHA-256. Reject the update if anything fails, and explain why.
 - Install only versions newer than the current one. Ignore drafts and prereleases.
-- Never check, download or install during a session.
+- Never check, download or install during a session. On the host, a restart or 12 hours overrides this, so a faulty host cannot block its own fix.
 - Keep the previous version and restore it if the new one does not start correctly.
 
 **Client**
@@ -267,27 +272,34 @@ Fetch the manifest from `https://github.com/OWNER/REPO/releases/latest/download/
 
 **Host**
 
-1. Check at service start, every 15 minutes while no client is connected, and immediately when a client with the host key asks.
-2. The network role downloads the files. The service copies them to a folder only SYSTEM and administrators can write to, then does the signature and hash checks itself on that copy. It must not trust the network role's result.
+The first release has only the keeper and a host that reports it is healthy, offers a small menu and contains the M0 proof. Everything later arrives by update.
+
+1. The keeper checks at service start, every 15 minutes while no client is connected, and immediately when a client with the host key asks. After a failed check it retries in 1 minute.
+2. The keeper never touches the network as SYSTEM. It starts its own `.exe` in *fetch* mode as LocalService, which uses WinHTTP and only streams bytes back through a pipe. The keeper caps the size, writes to a folder only SYSTEM and administrators can write to, and does the signature and hash checks on that copy.
 3. A client's request only means "check now". The client can never supply a file, URL or version.
-4. Install silently with nobody signed in, restart all roles, and accept connections again, normally within 60 seconds.
-5. If the new version does not start correctly, restore the old one, log the reason, and do not retry that version automatically. Report this to the client.
+4. Each version has its own folder. The keeper writes and flushes the new one, then replaces `state.json`, then stops the old host and starts the new one, normally within 60 seconds and with nobody signed in. If `state.json` is damaged, it scans the version folders and their recorded hashes.
+5. The host must send `READY` within 2 minutes and then regular `ALIVE` messages. The keeper saves an attempt count before each start and clears it after 5 healthy minutes or a clean shutdown. After 3 failures it returns to the previous version, logs the reason, and accepts only something newer. If both versions fail, it alternates them slowly and keeps checking for updates. Report a rollback to the client.
+6. If the keeper crashes, Windows service recovery restarts it, repeatedly if needed.
+
+**Hard to change after the first install:** the service name `WR-Connect`; `C:\Program Files\WR-Connect\versions\<version>\` and the admin-only `C:\ProgramData\WR-Connect\`; the keeper-host messages (`READY`, `ALIVE`, `BUSY`) and start arguments; the manifest (`format`, `product`, `version`, named packages; ignore unknown fields, refuse an unknown `format`); the host package being one `.exe`; both public keys and the repo name. A later host release can still replace the keeper, but build and test that before it is needed.
 
 **When versions differ:** whichever side is older updates. If the client is newer, it shows "Updating the host", asks the host to update, and retries for up to 3 minutes. If the host failed or rolled back, show the reason and a *Try again* button that tells the host to retry that version.
 
-**Releases:** add a GitHub Actions workflow that runs on version tags, builds the host and both clients, runs tests, and creates and signs the manifest. Upload everything to a draft, then publish it in one step so no one sees a partial release. If any build fails, publish nothing.
+**Releases:** the owner runs one release command on their laptop. It builds, runs the tests, signs the manifest, uploads to a draft, publishes in one step marked as latest, then downloads the result anonymously to check it. If anything fails, publish nothing. It refuses test keys. Ubuntu packages may later be built by GitHub Actions, but signing stays on the laptop.
 
-Keep the signing key in GitHub Actions secrets, never in the repo. Because the host installs updates with SYSTEM rights, anyone with this key and access to the repo could control the host. Limit the signing job to tags pushed by the owner, never run it for pull requests, and pin third-party actions to exact commits. Give the owner short instructions for generating and backing up the key, turning on two-factor authentication, and setting `UPDATE_REPO`. The backup key is kept offline and is used only if the main one is lost. Losing both means existing installs cannot auto-update.
+The signing key stays on the owner's laptop, protected by a passphrase they type for each release, and never goes into the repo or GitHub. Because the host installs updates with SYSTEM rights, anyone with this key and access to the repo could control the host. Give the owner short instructions for generating and backing up the key and turning on two-factor authentication. The backup key is kept offline and is used only if the main one is lost. Losing both means existing installs cannot auto-update.
 
-The update signing key is separate from the host key in section 4. The repository, including the source, becomes public at M5. The releases are not signed with a Windows certificate, so tell the owner about SmartScreen warnings, and check whether Smart App Control is on for each PC because it can block unsigned programs.
+The update signing key is separate from the host key in section 4. The repository, including the source, becomes public with the first release, in M0. The releases are not signed with a Windows certificate, so tell the owner about SmartScreen warnings, and check whether Smart App Control is on for each PC because it can block unsigned programs.
 
 ## 11. Milestones
 
-### M0: UAC and login screen proof
+### M0: Updating host, and UAC and login screen proof
 
-A small test program showing that capture, hardware encoding and input all work on the UAC and login screens of the owner's PC. If hardware encoding fails there, use a software encoder on those screens only.
+The keeper and a minimal host come first, so the owner installs on the host PC once and later work arrives by update (owner's decision, 2026-12-24). The same visit runs the proof, which is built into the host. Test install, update and rollback on a disposable GitHub Actions Windows runner first, never on the owner's laptop.
 
-**Done when:** the owner has run it on the host and the results are clear for both screens.
+The proof is a small test program showing that capture, hardware encoding and input all work on the UAC and login screens of the owner's PC. If hardware encoding fails there, use a software encoder on those screens only.
+
+**Done when:** the owner has installed it on the host, it has updated itself, a check succeeded before sign-in after a restart, and the proof's results are clear for both screens.
 
 ### M1: Video and basic input
 
@@ -303,7 +315,7 @@ Entering and showing the host key, immersive mode, game mouse, session menu, cli
 
 ### M3: Service, restart, lock screen and UAC
 
-Using what M0 showed, build the full service, roles, installer and uninstaller. Give the owner a short summary of the security design before writing the full version.
+Using what M0 showed, build the remaining roles on top of the keeper. Give the owner a short summary of the security design before writing the full version.
 
 **Done when**, with nobody touching the host:
 
@@ -357,7 +369,7 @@ CI must build the host on Windows, build the client on Windows and Ubuntu, and r
 - **Powered-off monitor:** Windows may have no display to capture. The owner may need to leave the monitor on or use an HDMI dummy plug.
 - **Before Windows starts:** a BitLocker PIN, BIOS password or boot menu cannot be controlled by any Windows program. BitLocker without a PIN normally starts by itself, but can ask for a recovery key after firmware changes.
 - **Host powered off or asleep:** the program cannot wake it. Suggest disabling sleep on AC power and enabling the BIOS option to power on after an outage.
-- **Wi-Fi before sign-in:** the host's network must connect without a user signed in. Check this in M3. Ethernet is preferred.
+- **Wi-Fi before sign-in:** the host's network must connect without a user signed in. Check this in M0. Ethernet is preferred.
 - **Broken host:** recommend keeping another way to reach the PC until M5 has passed and several real updates have succeeded.
 - **Do not weaken Windows:** full rights are approved for the service, but do not disable UAC, the lock screen, Defender or the firewall, and do not store the Windows password. Add only the one firewall rule needed.
 - **Anti-cheat:** some games ignore or flag simulated input. Do not attempt to bypass this.
@@ -367,6 +379,6 @@ CI must build the host on Windows, build the client on Windows and Ubuntu, and r
 ## 14. First task
 
 1. Done: the plan was reviewed and the owner answered the open questions.
-2. Build the M0 proof, then stop for the owner to run it.
-3. Create the workspace, the protocol crate with tests, and CI.
+2. Done: the M0 proof is built. The owner runs it during the install visit.
+3. Build the updating host, test it, then stop for the owner's one install visit.
 4. Build M1, then stop with exact build, run and test instructions.
