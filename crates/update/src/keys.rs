@@ -3,8 +3,8 @@
 use crate::Outcome;
 use minisign_verify::PublicKey;
 
-/// PLACEHOLDER: empty until the owner makes the real keys. While either key is empty, a release
-/// build does not compile and no update is ever accepted.
+/// The owner's public keys. If either were empty, a release build would not compile and no update
+/// would ever be accepted.
 ///
 /// Each is the one-line base64 text of an Ed25519 minisign public key, which starts with `RW`.
 /// Public keys are safe to commit; private keys never are.
@@ -14,8 +14,8 @@ use minisign_verify::PublicKey;
 /// newer installer there, or once a host release can replace the keeper (see
 /// [`crate::contract`]), signed with a key the old keeper knows.
 pub const PUBLIC_KEYS: PublicKeys = PublicKeys {
-    main: "",
-    backup: "",
+    main: "RWTTS2k7NHqJE6dAgSasLqx4ZuFg1YdZskFDTNoHKxJy1ZicbhD2hsep",
+    backup: "RWTEZYPwoS+hqSPOFswhYvlaBoBdUTjOOJrsSEJztDt8c33HeO+1vP4Q",
 };
 
 const _: () = assert!(
