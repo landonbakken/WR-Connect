@@ -3,12 +3,22 @@
 //! ```text
 //! C:\Program Files\WR-Connect\
 //!   wr-connect-keeper.exe
+//!   wr-connect-host.exe.new             the keeper's download, until it is checked and moved
+//!   data\                               the keeper's spare data folder, see below
 //!   versions\0.1.0\wr-connect-host.exe
+//!   versions\0.1.0\wr-connect-host.exe.new  only while the installer replaces that program
 //!   versions\0.1.0\host.sha256          64 lowercase hex digits and nothing else
 //! C:\ProgramData\WR-Connect\            only SYSTEM and administrators
 //!   state.json                          written by the keeper only
 //!   logs\
 //! ```
+//!
+//! Both `.new` files are leftovers after a power cut. They are never run, and are overwritten.
+//!
+//! **Spare data folder:** when the data folder does not belong to an administrator or SYSTEM and
+//! cannot be moved aside, the keeper uses `data\` in the program folder in its place until its
+//! next start, with the same `state.json` and `logs\`. If only the logs folder is unusable, only
+//! the logs go there. So look there too when `state.json` or the log seems to be missing.
 //!
 //! # Windows service
 //!
@@ -32,8 +42,10 @@
 //! newest usable one (see [`crate::state::State::load`]). The order matters, because a power
 //! cut must not force another visit. Each step says what runs after a power cut during or just
 //! after it, when there was an earlier install:
-//! 1. Stop the service if it exists, and wait for the keeper and host processes to end. If they
-//!    do not, start the service again and give up. *The old install runs, unchanged.*
+//! 1. Turn off Windows' restarts of the service if it exists. If it is stopped, wait up to 35
+//!    seconds for a restart that is already due, which cannot be cancelled. Stop the service,
+//!    and wait for the keeper and host processes to end. If they do not, start the service again
+//!    and give up. *The old install runs, unchanged, and turns its restarts on again.*
 //! 2. Delete `state.json`, before anything it describes changes. *The keeper scans, and runs the
 //!    newest version already there.*
 //! 3. Create the folders and set their permissions. Write the keeper to [`KEEPER_NEW_FILE`],

@@ -121,6 +121,8 @@ pub enum Found {
     Nothing(String),
     /// Downloaded to [`temporary_file`], flushed and checked.
     Ready(Release),
+    /// Downloaded, but its size or hash is wrong, and why. It was deleted.
+    Refused(Version, String),
 }
 
 /// Where a download is written. In the admin-only program folder, so nobody can swap it, and on
@@ -154,16 +156,20 @@ pub fn check(
     {
         return Ok(Found::Nothing(why));
     }
-    let result = download(layout, fetch, &release);
-    if result.is_err() {
+    let result = download(layout, fetch, &release).map(|()| {
+        match verify_saved(&release.package, &temporary_file(layout)) {
+            Ok(()) => Found::Ready(release),
+            Err(why) => Found::Refused(release.version, why),
+        }
+    });
+    if !matches!(result, Ok(Found::Ready(_))) {
         delete_temporary_file(layout);
     }
-    result.map(|()| Found::Ready(release))
+    result
 }
 
 fn download(layout: &Layout, fetch: &dyn Fetch, release: &Release) -> Outcome<()> {
-    let path = temporary_file(layout);
-    let mut file = File::create(&path).map_err(could_not_write)?;
+    let mut file = File::create(temporary_file(layout)).map_err(could_not_write)?;
     // Takes the space now, so that a full disk is noticed before anything is downloaded.
     file.set_len(release.package.size)
         .map_err(could_not_write)?;
@@ -178,9 +184,7 @@ fn download(layout: &Layout, fetch: &dyn Fetch, release: &Release) -> Outcome<()
     fetch.fetch(&what, &mut counted)?;
     let written = counted.written;
     file.set_len(written).map_err(could_not_write)?;
-    file.sync_all().map_err(could_not_write)?;
-    drop(file);
-    verify_saved(&release.package, &path)
+    file.sync_all().map_err(could_not_write)
 }
 
 struct Counted<'a> {

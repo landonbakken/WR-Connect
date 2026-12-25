@@ -26,7 +26,7 @@ const LOOK_AGAIN: Duration = Duration::from_secs(60);
 /// are well below this.
 const CHECK_LIMIT: Duration = Duration::from_secs(60 * 60);
 /// After this many failed installs of one version in a row, the next try, which downloads it all
-/// again, waits for the next regular check.
+/// again, waits for the next regular check. A download with a wrong size or hash counts too.
 const INSTALL_TRIES: u32 = 3;
 /// At most this many events are handled before the clock is looked at again, so that a host that
 /// never stops talking cannot hold everything up.
@@ -117,7 +117,8 @@ pub struct Supervisor<W> {
     asked: Option<ToKeeper>,
     /// Downloaded and checked, but not installed yet.
     downloaded: Option<Release>,
-    /// The version that could not be installed last, and how often in a row.
+    /// The version that could not be installed last, and how often in a row. A failed connection
+    /// in between changes nothing.
     failed_installs: Option<(Version, u32)>,
     /// True until the first update check since the keeper started has worked. Until then a busy
     /// host does not hold back updates. So *Restart* in Windows always lets one in, even if a
@@ -242,6 +243,7 @@ impl<W: World> Supervisor<W> {
                         self.note(&format!("Downloaded version {}.", release.version));
                         self.downloaded = Some(release);
                     }
+                    Ok(Found::Refused(version, why)) => self.install_failed(version, &why),
                     Err(why) => self.check_failed(now, &why),
                 }
             }
@@ -542,22 +544,11 @@ impl<W: World> Supervisor<W> {
         let version = release.version;
         let result = self.write_and_save(release);
         update::delete_temporary_file(&self.layout);
-        let now = self.world.now();
         if let Err(why) = result {
-            let tries = match self.failed_installs {
-                Some((failed, count)) if failed == version => count.saturating_add(1),
-                _ => 1,
-            };
-            self.failed_installs = Some((version, tries));
-            let wait = if tries < INSTALL_TRIES {
-                CHECK_RETRY
-            } else {
-                CHECK_EVERY
-            };
-            self.next_check = now + wait;
-            self.note(&format!("Version {version} was not installed. {why}"));
+            self.install_failed(version, &why);
             return;
         }
+        let now = self.world.now();
         self.failed_installs = None;
         self.fresh = false;
         self.next_check = now + CHECK_EVERY;
@@ -571,6 +562,22 @@ impl<W: World> Supervisor<W> {
         } else {
             self.load(now);
         }
+    }
+
+    /// Plans the next try, later if this version has already failed several times.
+    fn install_failed(&mut self, version: Version, why: &str) {
+        let tries = match self.failed_installs {
+            Some((failed, count)) if failed == version => count.saturating_add(1),
+            _ => 1,
+        };
+        self.failed_installs = Some((version, tries));
+        let wait = if tries < INSTALL_TRIES {
+            CHECK_RETRY
+        } else {
+            CHECK_EVERY
+        };
+        self.next_check = self.world.now() + wait;
+        self.note(&format!("Version {version} was not installed. {why}"));
     }
 
     /// Writes the version folder, then makes it the current version, in memory only if that

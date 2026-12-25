@@ -412,6 +412,54 @@ fn failed_installs_of_one_version_are_soon_tried_less_often() {
 }
 
 #[test]
+fn damaged_package_is_soon_downloaded_less_often() {
+    let damages: [fn(&mut common::Published); 3] = [
+        |p| p.package[0] ^= 1,
+        |p| p.package.truncate(2),
+        |p| p.package.extend(b"more"),
+    ];
+    for damage in damages {
+        let install = TestInstall::new(&["1.0.0"]);
+        let server = publishing("1.1.0");
+        damage(&mut server.0.lock().unwrap());
+        let later = server.clone();
+        let story = Sim::new(&install, &server, |_, _| good())
+            .at(minutes(20), move || {
+                later.publish("1.2.0", b"new");
+                damage(&mut later.0.lock().unwrap());
+            })
+            .run_for(minutes(40));
+        let checks = story.times("check");
+        let gaps: Vec<u64> = checks.windows(2).map(|two| two[1] - two[0]).collect();
+        // The second version starts counting afresh.
+        let long: Vec<bool> = gaps.iter().map(|gap| *gap >= 900).collect();
+        assert_eq!(long, [false, false, true, true, false, false], "{gaps:?}");
+        assert_eq!(story.starts().len(), 1);
+        assert_eq!(install.folders(), ["1.0.0"]);
+    }
+}
+
+#[test]
+fn repaired_package_is_installed_after_all() {
+    let install = TestInstall::new(&["1.0.0"]);
+    let server = publishing("1.1.0");
+    server.0.lock().unwrap().package[0] ^= 1;
+    let later = server.clone();
+    let story = Sim::new(&install, &server, |_, _| good())
+        .at(minutes(5), move || {
+            later.0.lock().unwrap().package[0] ^= 1;
+        })
+        .run_for(minutes(30));
+    let starts = story.starts();
+    assert_eq!(starts.last().unwrap().1, "1.1.0");
+    // At the first regular check after it was repaired.
+    assert!(
+        (900..1200).contains(&starts.last().unwrap().0),
+        "{starts:?}"
+    );
+}
+
+#[test]
 fn state_that_cannot_be_saved_keeps_the_old_version_running() {
     let install = TestInstall::new(&["1.0.0"]);
     state("1.0.0", None, None).save(&install).unwrap();
