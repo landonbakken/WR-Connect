@@ -34,8 +34,6 @@ These are standing rules, not tasks.
 
 The owner approved this design on 2026-12-24 (§3, §10): a small keeper service updates and rolls back a separate host program. The repo becomes public, and updates are signed on the owner's laptop.
 
-- Build the first host program in `crates/host`: health messages to the keeper, installer, uninstaller, a small menu, and the M0 proof embedded and started only from the menu.
-  Updates never start the proof, and its results stay on the host. The installer says so if Smart App Control is on.
 - Build the keeper in `crates/keeper`: Windows service, low-privilege fetch mode, installing updates, health checks and rollback.
 - Build the release command in `crates/release`: make keys, build, test, sign, draft, publish as latest, then check the public download.
   It refuses test keys and keeps the laptop's local paths out of the programs.
