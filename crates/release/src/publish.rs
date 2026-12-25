@@ -18,7 +18,11 @@ use wr_connect_update::source::{
 use wr_connect_update::{Outcome, PRODUCT, Version};
 
 const TARGET: &str = "x86_64-pc-windows-msvc";
-const DOWNLOAD_TRIES: u32 = 5;
+/// Tries of the public download, and the pause between them: 5 minutes in all, plus the time
+/// the downloads take.
+const DOWNLOAD_TRIES: u32 = 21;
+const DOWNLOAD_PAUSE: Duration = Duration::from_secs(15);
+pub const VERIFY_COMMAND: &str = "cargo run -p wr-connect-release -- verify";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -55,6 +59,47 @@ struct Ready {
     package: Package,
     /// Manifest, signature and host program, in that order.
     files: [PathBuf; 3],
+}
+
+/// Why a public download did not pass.
+enum Bad {
+    /// The files of this version were downloaded, and they are wrong.
+    Wrong(String),
+    /// Nothing is known to be wrong: GitHub was not reached, or does not show the version yet.
+    NotYet(String),
+}
+
+/// The `verify` command: downloads the version in Cargo.toml as anyone would, and checks it.
+/// Changes nothing on GitHub.
+pub fn verify_public(world: &mut impl World, config: &Config) -> Outcome<()> {
+    let version = config.version;
+    config.keys.check()?;
+    let mut run = Run {
+        world,
+        config,
+        step: 0,
+        steps: 1,
+    };
+    run.step(&format!(
+        "Downloading {version} as anyone would, and checking it"
+    ));
+    match run.check_files(None).and_then(|()| run.check_latest()) {
+        Ok(()) => {
+            run.world.say(&format!(
+                "\n{PRODUCT} {version} is published, and its public download is correct."
+            ));
+            Ok(())
+        }
+        Err(Bad::NotYet(why)) => Err(format!(
+            "{why}\n{PRODUCT} {version} could not be checked. That does not mean it is wrong. Try \
+             again later."
+        )),
+        Err(Bad::Wrong(why)) => Err(format!(
+            "{why}\nThe public download of {PRODUCT} {version} IS WRONG. Remove it now:\n  {}\n{}",
+            delete_release(&release_tag(version)),
+            next_version(version)
+        )),
+    }
 }
 
 pub fn release(world: &mut impl World, config: &Config, mode: Mode) -> Outcome<()> {
@@ -135,14 +180,13 @@ impl<W: World> Run<'_, W> {
         let config = self.config;
         config.keys.check()?;
         keys::refuse_test_keys(&config.keys)?;
-        let key = match mode {
-            Mode::Check => None,
-            Mode::Publish => Some(keys::open_signing_key(
-                self.world,
-                &config.key_file,
-                &config.keys,
-            )?),
-        };
+        if mode == Mode::Publish {
+            // Finds a wrong key or passphrase before the long build. The key itself is dropped
+            // at once, so it is not in memory while other programs are built and run.
+            keys::open_signing_key(self.world, &config.key_file, &config.keys)?;
+            self.world
+                .say("The key and passphrase are right. You will type it once more, to sign.");
+        }
         self.step("Formatting, lint and tests (this takes a while)");
         self.tests()?;
         self.step("Building the proof, the keeper and the host");
@@ -166,10 +210,12 @@ impl<W: World> Run<'_, W> {
             packages: [(HOST_PACKAGE.to_string(), package.clone())].into(),
         }
         .to_bytes()?;
-        let Some((secret, public)) = key else {
+        if mode == Mode::Check {
             return Ok(None);
-        };
+        }
+        let (secret, public) = keys::open_signing_key(self.world, &config.key_file, &config.keys)?;
         let signature = self.sign(&manifest, &secret, &public)?;
+        drop(secret);
         let folder = config.repo.join("target/publish/release-files");
         fs::create_dir_all(&folder)
             .map_err(|e| format!("Could not create {}: {e}.", folder.display()))?;
@@ -184,7 +230,7 @@ impl<W: World> Run<'_, W> {
             &read(&files[0])?,
             &read(&files[1])?,
         )
-        .and_then(|()| verify_package(&package, read(&files[2])?.as_slice()))?;
+        .and_then(|_| verify_package(&package, read(&files[2])?.as_slice()))?;
         Ok(Some(Ready {
             commit,
             manifest,
@@ -253,38 +299,38 @@ impl<W: World> Run<'_, W> {
         ])?;
         let listed: Vec<serde_json::Value> = serde_json::from_str(&listed)
             .map_err(|_| "Could not understand gh's list of releases.")?;
-        let mut newest = None;
+        let mut used = Vec::new();
         for release in &listed {
             let name = release["tagName"].as_str().unwrap_or("");
-            let draft = release["isDraft"].as_bool().unwrap_or(false);
-            if name == tag && draft {
+            if name == tag && release["isDraft"].as_bool().unwrap_or(false) {
                 return Err(format!(
-                    "A draft of {tag} is left over from an earlier try. Delete it with:\n  {}",
-                    delete_commands(&tag)
+                    "A draft of {tag} is left over from an earlier try. Delete it with:\n  {}\n{}",
+                    delete_release(&tag),
+                    next_version(version)
                 ));
             }
-            if name == tag {
-                return Err(already_released(version));
-            }
-            if !draft {
-                let found = name
-                    .strip_prefix('v')
-                    .and_then(|v| v.parse::<Version>().ok());
-                newest = newest.max(found);
-            }
+            used.push(name.to_string());
         }
+        // A tag without a release is from a try that failed, or a release that was taken back.
+        // A host may have that version, and would ignore other contents with the same number.
+        let local = self.git(&["tag", "--list"])?;
+        used.extend(local.lines().map(str::to_string));
+        let remote = self.git(&["ls-remote", "--tags", "origin"])?;
+        used.extend(remote.lines().filter_map(|line| {
+            let name = line.split_once("\trefs/tags/")?.1;
+            Some(name.trim_end_matches("^{}").to_string())
+        }));
+        let newest = used
+            .iter()
+            .filter_map(|name| name.strip_prefix('v')?.parse::<Version>().ok())
+            .max();
         if let Some(newest) = newest.filter(|newest| *newest >= version) {
-            return Err(format!(
-                "Version {version} is not newer than the latest release, {newest}. Raise the \
-                 version in Cargo.toml."
-            ));
-        }
-        let local = self.git(&["tag", "--list", &tag])?;
-        if !local.is_empty() || self.remote_ref(&format!("refs/tags/{tag}"))?.is_some() {
-            return Err(format!(
-                "The tag {tag} already exists but has no release. If an earlier try left it, \
-                 delete it with:\n  git push origin :refs/tags/{tag}\n  git tag -d {tag}"
-            ));
+            let why = if newest == version {
+                format!("Version {version} was already released or tried.")
+            } else {
+                format!("Version {version} is not newer than {newest}, which was already used.")
+            };
+            return Err(format!("{why}\n{}", next_version(version)));
         }
         let visibility = self.run(Cmd::new(
             "gh",
@@ -509,16 +555,28 @@ impl<W: World> Run<'_, W> {
                 Err(_) => {
                     return Err(format!(
                         "{why}\nIt is NOT KNOWN whether {tag} was published. Look at \
-                         github.com/{UPDATE_REPO}/releases. To remove it:\n  {}",
-                        delete_commands(&tag)
+                         github.com/{UPDATE_REPO}/releases.\n\
+                         If it is there as \"Latest\", it is published. Check it with:\n  \
+                         {VERIFY_COMMAND}\n\
+                         If it is there as \"Draft\", delete it with:\n  {}\n{}",
+                        delete_release(&tag),
+                        next_version(self.config.version)
                     ));
                 }
             }
         }
 
         self.step("Downloading it as anyone would, without signing in, and checking it");
-        if let Err(why) = self.check_download(ready) {
-            return Err(self.withdraw(&tag, why));
+        match self.check_download(ready) {
+            Ok(()) => {}
+            Err(Bad::Wrong(why)) => return Err(self.withdraw(&tag, why)),
+            Err(Bad::NotYet(why)) => {
+                return Err(format!(
+                    "{why}\n{tag} IS PUBLISHED, but its public download is not checked yet. \
+                     Nothing is known to be wrong, so it was left in place. Check it later \
+                     with:\n  {VERIFY_COMMAND}"
+                ));
+            }
         }
         self.world.say(&format!(
             "\n{PRODUCT} {} is published, and its public download is correct.",
@@ -541,26 +599,29 @@ impl<W: World> Run<'_, W> {
         self.git(&["tag", "-a", tag, "-m", &message, commit])
             .map_err(nothing)?;
         let name = format!("refs/tags/{tag}");
-        if let Err(why) = self.git(&["push", "origin", &name]) {
-            let ours = self.git(&["rev-parse", &name]).ok();
-            let there = self.remote_ref(&name);
-            let removed = match there {
-                // It arrived after all, and it is the one just made.
-                Ok(Some(object)) if Some(&object) == ours.as_ref() => {
-                    self.git(&["push", "origin", &format!(":{name}")]).is_ok()
-                }
-                Ok(_) => true,
-                Err(_) => false,
-            };
-            let _ = self.git(&["tag", "-d", tag]);
-            let left = if removed {
-                String::new()
-            } else {
-                format!("\nIf the tag {tag} is on GitHub, delete it:\n  git push origin :{name}")
-            };
-            return Err(format!("{why}\nNothing was published.{left}"));
+        let Err(why) = self.git(&["push", "origin", &name]) else {
+            return Ok(());
+        };
+        // It may have arrived even though git reported a failure.
+        let ours = self.git(&["rev-parse", &name]).map_err(nothing)?;
+        match self.remote_ref(&name) {
+            Ok(Some(object)) if object == ours => {
+                self.world.say("The tag did reach GitHub. Going on.");
+                Ok(())
+            }
+            Ok(None) => {
+                // Nobody has seen this version, so it can be tried again.
+                let left = match self.git(&["tag", "-d", tag]) {
+                    Ok(_) => "You can try again with the same version.".to_string(),
+                    Err(_) => next_version(self.config.version),
+                };
+                Err(format!("{why}\nNothing was published. {left}"))
+            }
+            _ => Err(format!(
+                "{why}\nNothing was published, but the tag {tag} may be on GitHub.\n{}",
+                next_version(self.config.version)
+            )),
         }
-        Ok(())
     }
 
     fn draft(&mut self, tag: &str, ready: &Ready) -> Outcome<()> {
@@ -611,105 +672,140 @@ impl<W: World> Run<'_, W> {
             .ok_or_else(|| "Could not understand gh.".into())
     }
 
-    /// Removes the draft and tag this run made. Never removes a published release.
+    /// Removes the draft this run made, never a published release. The tag stays, so that the
+    /// version is not used again with other contents.
     fn clean_up(&mut self, tag: &str, why: String) -> String {
-        self.world.say("Removing the unfinished draft and its tag.");
-        if self.remove(tag) {
-            format!("{why}\nNothing was published. The draft and tag were removed; try again.")
+        self.world.say("Removing the unfinished draft.");
+        let left = if self.remove_draft(tag) {
+            String::new()
         } else {
             format!(
-                "{why}\nNothing was published, but a draft or tag {tag} may be left. Remove it \
-                 before trying again:\n  {}",
-                delete_commands(tag)
+                "A draft may be left. Delete it with:\n  {}\n",
+                delete_release(tag)
             )
-        }
+        };
+        format!(
+            "{why}\nNothing was published.\n{left}{}",
+            next_version(self.config.version)
+        )
     }
 
-    /// Whether the draft and the tag are now gone.
-    fn remove(&mut self, tag: &str) -> bool {
-        let draft_gone = match self.is_draft(tag) {
+    /// Whether the draft is now gone.
+    fn remove_draft(&mut self, tag: &str) -> bool {
+        match self.is_draft(tag) {
             Ok(true) => self.gh(&["release", "delete", tag, "--yes"]).is_ok(),
             Ok(false) => false,
             // There may be no draft at all, if creating it failed.
             Err(_) => self
                 .gh(&["release", "list", "--limit", "200", "--json", "tagName"])
                 .is_ok_and(|listed| !listed.contains(&format!("\"{tag}\""))),
-        };
-        draft_gone
-            && self
-                .git(&["push", "origin", &format!(":refs/tags/{tag}")])
-                .is_ok()
-            && self.git(&["tag", "-d", tag]).is_ok()
+        }
     }
 
-    /// Takes back a release whose public download is wrong.
+    /// Takes back a release whose public download is wrong. The tag stays, as in `clean_up`.
     fn withdraw(&mut self, tag: &str, why: String) -> String {
-        self.world.say("The check failed. Taking the release back.");
-        if self.gh(&["release", "edit", tag, "--draft=true"]).is_err() {
+        self.world
+            .say("The public download is wrong. Taking the release back.");
+        let next = next_version(self.config.version);
+        if let Err(refused) = self.gh(&["release", "edit", tag, "--draft=true"])
+            && !matches!(self.is_draft(tag), Ok(true))
+        {
             return format!(
-                "{why}\n{tag} IS PUBLISHED but did not pass the check, and could not be taken \
-                 back. Do this now:\n  gh release edit {tag} --draft=true --repo {UPDATE_REPO}"
+                "{why}\n{tag} IS PUBLISHED with a wrong download, and could not be taken back.\n\
+                 {refused}\n\
+                 If the repo has \"immutable releases\" turned on, GitHub does not let a release \
+                 become a draft again, but it can still be deleted. Do this now, whatever the \
+                 reason was:\n  {}\n{next}",
+                delete_release(tag)
             );
         }
-        let left = if self.remove(tag) {
-            "It was removed, with its tag.".to_string()
+        let left = if self.remove_draft(tag) {
+            String::new()
         } else {
             format!(
-                "Nobody can download it now. Remove what is left:\n  {}",
-                delete_commands(tag)
+                "A draft that nobody else can see is left. Delete it with:\n  {}\n",
+                delete_release(tag)
             )
         };
-        format!(
-            "{why}\n{tag} was public for a moment and has been taken back. {left}\nIf a computer \
-             may have installed it, raise the version before releasing again."
-        )
+        format!("{why}\n{tag} was public for a moment and has been taken back.\n{left}{next}")
     }
 
-    fn check_download(&mut self, ready: &Ready) -> Outcome<()> {
+    /// Keeps trying for minutes, because GitHub can be slow to show a new release. Stops at once
+    /// if the files are wrong.
+    fn check_download(&mut self, ready: &Ready) -> Result<(), Bad> {
+        let mut files_checked = false;
         let mut tries = 1;
         loop {
-            let result = self.download_once(ready);
-            if result.is_ok() || tries == DOWNLOAD_TRIES {
-                return result;
+            let mut result = Ok(());
+            if !files_checked {
+                result = self.check_files(Some(ready));
+                files_checked = result.is_ok();
             }
-            // GitHub can take a moment to show a new release as the latest.
-            tries += 1;
-            self.world.say("Not there yet. Trying again shortly.");
-            self.world.wait(Duration::from_secs(5));
+            match result.and_then(|()| self.check_latest()) {
+                Err(Bad::NotYet(why)) if tries < DOWNLOAD_TRIES => {
+                    tries += 1;
+                    self.world.say(&format!(
+                        "Not there yet: {why}\nTry {tries} of {DOWNLOAD_TRIES} is in {} seconds.",
+                        DOWNLOAD_PAUSE.as_secs()
+                    ));
+                    self.world.wait(DOWNLOAD_PAUSE);
+                }
+                result => return result,
+            }
         }
     }
 
-    fn download_once(&mut self, ready: &Ready) -> Outcome<()> {
+    /// Downloads the files of exactly this version, and checks them as the keeper would. After
+    /// an upload, they must also be the files just made.
+    fn check_files(&mut self, made: Option<&Ready>) -> Result<(), Bad> {
         let config = self.config;
-        let folder = config.repo.join("target/publish/download");
-        fs::create_dir_all(&folder)
-            .map_err(|e| format!("Could not create {}: {e}.", folder.display()))?;
-        let manifest = self.fetch(
-            latest_url(MANIFEST_FILE),
-            &folder.join(MANIFEST_FILE),
-            MAX_MANIFEST_BYTES,
-        )?;
+        let address = |file: &str| package_url(config.version, file);
+        let manifest = self.fetch(address(MANIFEST_FILE), MANIFEST_FILE, MAX_MANIFEST_BYTES)?;
+        let signature = self.fetch(address(SIGNATURE_FILE), SIGNATURE_FILE, MAX_SIGNATURE_BYTES)?;
+        if made.is_some_and(|made| manifest != made.manifest || signature != made.signature) {
+            return Err(Bad::Wrong(
+                "The manifest or signature on GitHub is not the one just uploaded.".into(),
+            ));
+        }
+        let package =
+            verify(&config.keys, config.version, &manifest, &signature).map_err(Bad::Wrong)?;
+        let program = self.fetch(address(&package.file), HOST_FILE, MAX_PACKAGE_BYTES)?;
+        verify_package(&package, program.as_slice()).map_err(Bad::Wrong)
+    }
+
+    /// Checks that programs looking for the latest release get this one. An older one here is
+    /// only GitHub being slow, so nothing found here means the files are wrong.
+    fn check_latest(&mut self) -> Result<(), Bad> {
+        let config = self.config;
+        let manifest = self.fetch(latest_url(MANIFEST_FILE), MANIFEST_FILE, MAX_MANIFEST_BYTES)?;
         let signature = self.fetch(
             latest_url(SIGNATURE_FILE),
-            &folder.join(SIGNATURE_FILE),
+            SIGNATURE_FILE,
             MAX_SIGNATURE_BYTES,
         )?;
-        if manifest != ready.manifest || signature != ready.signature {
-            return Err("The latest release on GitHub is not the one just uploaded.".into());
-        }
-        verify(&config.keys, config.version, &manifest, &signature)?;
-        let program = self.fetch(
-            package_url(config.version, &ready.package.file),
-            &folder.join(HOST_FILE),
-            MAX_PACKAGE_BYTES,
-        )?;
-        verify_package(&ready.package, program.as_slice())
+        verify(&config.keys, config.version, &manifest, &signature)
+            .map(|_| ())
+            .map_err(|why| {
+                Bad::NotYet(format!(
+                    "GitHub does not show {} as the latest release. {why}",
+                    config.version
+                ))
+            })
+    }
+
+    /// Downloads into a folder only used here. A failure never means that the file is wrong.
+    fn fetch(&mut self, url: Option<String>, name: &str, limit: u64) -> Result<Vec<u8>, Bad> {
+        let folder = self.config.repo.join("target/publish/download");
+        fs::create_dir_all(&folder)
+            .map_err(|e| format!("Could not create {}: {e}.", folder.display()))
+            .and_then(|()| self.download(url, &folder.join(name), limit))
+            .map_err(Bad::NotYet)
     }
 
     /// An anonymous download with the curl that comes with Windows.
-    fn fetch(&mut self, url: Option<String>, to: &Path, limit: u64) -> Outcome<Vec<u8>> {
+    fn download(&mut self, url: Option<String>, to: &Path, limit: u64) -> Outcome<Vec<u8>> {
         let url = url.ok_or("Updates are turned off, so there is nothing to download.")?;
-        // An old file must not pass for a new download. This folder is only used here.
+        // An old file must not pass for a new download.
         let _ = fs::remove_file(to);
         let path = to.display().to_string();
         let limit_text = limit.to_string();
@@ -728,6 +824,11 @@ impl<W: World> Run<'_, W> {
                 "20",
                 "--max-time",
                 "600",
+                // Gives up on a dropped connection after 30 seconds.
+                "--speed-limit",
+                "1000",
+                "--speed-time",
+                "30",
                 "--max-filesize",
                 &limit_text,
                 "--output",
@@ -748,12 +849,17 @@ fn curl() -> String {
     }
 }
 
-fn verify(keys: &PublicKeys, version: Version, manifest: &[u8], signature: &[u8]) -> Outcome<()> {
+fn verify(
+    keys: &PublicKeys,
+    version: Version,
+    manifest: &[u8],
+    signature: &[u8],
+) -> Outcome<Package> {
     let manifest = verify_with_test_keys(manifest, signature, keys)?;
     if manifest.version != version {
         return Err(format!("The manifest is for version {}.", manifest.version));
     }
-    manifest.package(HOST_PACKAGE).map(|_| ())
+    manifest.package(HOST_PACKAGE).cloned()
 }
 
 fn is_update_repo(url: &str) -> bool {
@@ -769,15 +875,18 @@ fn is_update_repo(url: &str) -> bool {
     .any(|repo| !repo.is_empty() && repo.eq_ignore_ascii_case(UPDATE_REPO))
 }
 
-fn already_released(version: Version) -> String {
-    format!("Version {version} is already released. Raise the version in Cargo.toml.")
+/// What to do once a version number is used up.
+fn next_version(version: Version) -> String {
+    format!(
+        "Never use {version} again: a computer that has it would ignore a changed one. If its tag \
+         exists, leave it. Before the next release, raise the version in Cargo.toml, run \
+         \"cargo check\" (it updates Cargo.lock), then commit both files and push."
+    )
 }
 
-fn delete_commands(tag: &str) -> String {
-    format!(
-        "gh release delete {tag} --repo {UPDATE_REPO} --yes\n  \
-         git push origin :refs/tags/{tag}\n  git tag -d {tag}"
-    )
+/// Works for a draft, a published and an immutable release. It leaves the tag.
+fn delete_release(tag: &str) -> String {
+    format!("gh release delete {tag} --yes --repo {UPDATE_REPO}")
 }
 
 fn read(file: &Path) -> Outcome<Vec<u8>> {

@@ -11,12 +11,12 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
-use wr_connect_release::publish::{Config, Mode, release};
+use wr_connect_release::publish::{Config, Mode, release, verify_public};
 use wr_connect_release::{Cmd, Output, Real, World};
 use wr_connect_update::keys::PublicKeys;
 use wr_connect_update::{Outcome, Version};
 
-pub const PASSPHRASE: &str = "correct horse battery";
+pub const PASSPHRASE: &str = "correct horse battery staple";
 pub const COMMIT: &str = "1111111111111111111111111111111111111111";
 
 /// A folder deleted at the end of the test.
@@ -113,6 +113,17 @@ pub struct Fake {
     pub fail_text: Vec<&'static str>,
     /// The publishing command works but reports failure.
     pub publish_lies: bool,
+    /// The same for pushing the tag.
+    pub push_lies: bool,
+    /// What `dirty` and the current commit become while the tests run.
+    pub changed_by_build: Option<(&'static str, &'static str)>,
+    pub head: &'static str,
+    /// Pauses before downloads work, and before `latest` shows the new release.
+    pub offline_for: u32,
+    pub latest_after: u32,
+    pub waits: u32,
+    /// Wrong passphrases typed before the right one.
+    pub typos: u32,
     pub dirty: &'static str,
     pub branch: &'static str,
     pub remote: &'static str,
@@ -152,6 +163,13 @@ impl Fake {
             failing: Vec::new(),
             fail_text: Vec::new(),
             publish_lies: false,
+            push_lies: false,
+            changed_by_build: None,
+            head: COMMIT,
+            offline_for: 0,
+            latest_after: 0,
+            waits: 0,
+            typos: 0,
             dirty: "",
             branch: "main",
             remote: "https://github.com/landonbakken/WR-Connect.git",
@@ -202,6 +220,11 @@ impl Fake {
         release(self, &config, mode)
     }
 
+    pub fn verify(&mut self) -> Outcome<()> {
+        let config = self.config();
+        verify_public(self, &config)
+    }
+
     /// Whether anyone could download the release.
     pub fn public(&self) -> bool {
         self.releases
@@ -209,11 +232,14 @@ impl Fake {
             .any(|(tag, draft)| tag == "v0.1.0" && !draft)
     }
 
-    /// Whether anything of this run is left on GitHub or as a tag.
-    pub fn left_over(&self) -> bool {
+    /// Whether the release or its draft is on GitHub.
+    pub fn on_github(&self) -> bool {
         self.releases.iter().any(|(tag, _)| tag == "v0.1.0")
-            || !self.local_tags.is_empty()
-            || !self.remote_tags.is_empty()
+    }
+
+    /// Whether the version is marked as used, here or on GitHub.
+    pub fn tagged(&self) -> bool {
+        !self.local_tags.is_empty() || !self.remote_tags.is_empty()
     }
 
     pub fn ran(&self, text: &str) -> bool {
@@ -225,9 +251,15 @@ impl Fake {
         Some(match args {
             ["status", ..] => self.dirty.into(),
             ["rev-parse", "--abbrev-ref", ..] => self.branch.into(),
-            ["rev-parse", "HEAD"] => COMMIT.into(),
+            ["rev-parse", "HEAD"] => self.head.into(),
             ["rev-parse", _] => tag_object.into(),
             ["remote", "get-url", _] => self.remote.into(),
+            ["ls-remote", "--tags", _] => {
+                let line = |tag: &String| {
+                    format!("{tag_object}\trefs/tags/{tag}\n{COMMIT}\trefs/tags/{tag}^{{}}\n")
+                };
+                self.remote_tags.iter().map(line).collect()
+            }
             ["ls-remote", _, "refs/heads/main"] => {
                 format!("{}\trefs/heads/main", self.remote_main)
             }
@@ -239,14 +271,7 @@ impl Fake {
                     String::new()
                 }
             }
-            ["tag", "--list", name] => {
-                let found = self.local_tags.iter().any(|tag| tag == name);
-                if found {
-                    name.to_string()
-                } else {
-                    String::new()
-                }
-            }
+            ["tag", "--list"] => self.local_tags.join("\n"),
             ["tag", "-a", name, "-m", _, _] => {
                 self.local_tags.push(name.to_string());
                 String::new()
@@ -256,12 +281,9 @@ impl Fake {
                 String::new()
             }
             ["push", _, name] => {
-                if let Some(name) = name.strip_prefix(":refs/tags/") {
-                    self.remote_tags.retain(|tag| tag != name);
-                } else {
-                    let name = name.strip_prefix("refs/tags/")?;
-                    self.remote_tags.push(name.into());
-                }
+                // A tag that was pushed is never deleted.
+                let name = name.strip_prefix("refs/tags/")?;
+                self.remote_tags.push(name.into());
                 String::new()
             }
             _ => return None,
@@ -319,6 +341,11 @@ impl Fake {
     }
 
     fn cargo(&mut self, args: &[&str]) {
+        if let Some((dirty, head)) = self.changed_by_build
+            && args.first() == Some(&"test")
+        {
+            (self.dirty, self.head) = (dirty, head);
+        }
         if args.first() != Some(&"build") {
             return;
         }
@@ -351,6 +378,13 @@ impl Fake {
         let name = url.rsplit('/').next()?;
         if !self.public() {
             return None;
+        }
+        if self.waits < self.offline_for {
+            return None;
+        }
+        if url.contains("/latest/") && self.waits < self.latest_after {
+            fs::write(to, "an older release").unwrap();
+            return Some(String::new());
         }
         let mut bytes = self.assets.get(name)?.clone();
         if self.corrupt == Some(name) {
@@ -420,9 +454,10 @@ impl World for Fake {
             _ => None,
         };
         let ok = stdout.is_some();
-        let publishing = self.publish_lies && line.contains("--draft=false");
+        let lies = self.publish_lies && line.contains("--draft=false")
+            || self.push_lies && line.contains(" push ");
         Ok(Output {
-            ok: ok && !publishing,
+            ok: ok && !lies,
             stdout: stdout.unwrap_or_default(),
             stderr: String::new(),
         })
@@ -440,8 +475,14 @@ impl World for Fake {
 
     fn secret(&mut self, _: &str) -> Outcome<String> {
         self.log.push("passphrase".into());
+        if self.typos > 0 {
+            self.typos -= 1;
+            return Ok("a typing mistake".into());
+        }
         Ok(self.passphrase.into())
     }
 
-    fn wait(&mut self, _: Duration) {}
+    fn wait(&mut self, _: Duration) {
+        self.waits += 1;
+    }
 }

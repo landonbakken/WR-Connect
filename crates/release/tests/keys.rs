@@ -8,13 +8,13 @@ use std::collections::VecDeque;
 use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
-use wr_connect_release::keys::{TEST_KEY_MARKER, TEST_PUBLIC_KEYS, make_keys};
+use wr_connect_release::keys::{TEST_KEY_MARKER, TEST_PUBLIC_KEYS, default_key_folder, make_keys};
 use wr_connect_release::{Cmd, Output, World};
 use wr_connect_update::Outcome;
 use wr_connect_update::keys::PublicKeys;
 
-const MAIN: &str = "main passphrase";
-const BACKUP: &str = "backup passphrase";
+const MAIN: &str = "copper lantern orbit velvet";
+const BACKUP: &str = "walnut glacier pencil thunder";
 
 struct Owner {
     secrets: VecDeque<&'static str>,
@@ -22,12 +22,21 @@ struct Owner {
     said: String,
     commands: Vec<Cmd>,
     fail: &'static str,
+    /// Makes writing the backup key fail, after its empty file was created.
+    break_backup: bool,
+    lock: Option<fs::File>,
 }
 
 impl World for Owner {
     fn run(&mut self, cmd: &Cmd) -> Outcome<Output> {
         self.commands.push(cmd.clone());
         let line = format!("{} {}", cmd.program, cmd.args.join(" "));
+        if self.break_backup && line.contains("backup.key") {
+            // Windows refuses writes to a locked file.
+            let file = fs::File::options().write(true).open(&cmd.args[0]).unwrap();
+            file.lock().unwrap();
+            self.lock = Some(file);
+        }
         Ok(Output {
             ok: self.fail.is_empty() || !line.contains(self.fail),
             stdout: "\"pc\\owner\",\"S-1-5-21-1-2-3-1001\"\r\n".into(),
@@ -62,6 +71,8 @@ impl Setup {
             said: String::new(),
             commands: Vec::new(),
             fail: "",
+            break_backup: false,
+            lock: None,
         };
         Self { dir, owner }
     }
@@ -146,6 +157,12 @@ fn refuses_bad_passphrases() {
     for (secrets, because) in [
         (vec!["", ""], "too short"),
         (vec!["short", "short"], "too short"),
+        // One character less than allowed.
+        (vec!["walnut glacier penc"], "too short"),
+        (vec!["aaaaaaaaaaaaaaaaaaaaaaaa"], "repeats"),
+        (vec!["1212121 2121212 1212121"], "repeats"),
+        (vec!["password123password123"], "repeats"),
+        (vec!["Copper lantern copper lantern"], "repeats"),
         (vec![MAIN, "different one"], "not the same"),
         (vec![MAIN, MAIN, "", ""], "too short"),
     ] {
@@ -182,6 +199,62 @@ fn a_drive_without_permissions_still_gets_the_backup() {
     setup.owner.fail = "backup.key /inheritance";
     setup.make().unwrap();
     assert!(setup.owner.said.contains("only its passphrase"));
+}
+
+#[test]
+fn a_failed_backup_leaves_nothing_in_the_way() {
+    let mut setup = Setup::new(&[MAIN, MAIN, BACKUP, BACKUP]);
+    setup.owner.break_backup = true;
+    let why = setup.make().unwrap_err();
+    assert!(why.contains("Run \"keys\" again"), "{why}");
+    assert!(setup.nothing_written() && !setup.dir.join("keys").exists());
+
+    // The same command then works.
+    setup.owner.break_backup = false;
+    setup.owner.lock = None;
+    setup.owner.secrets = [MAIN, MAIN, BACKUP, BACKUP].into();
+    setup.make().unwrap();
+}
+
+#[test]
+fn cleaning_up_keeps_what_was_there_before() {
+    let mut setup = Setup::new(&[MAIN, MAIN, BACKUP, BACKUP]);
+    fs::create_dir(setup.dir.join("keys")).unwrap();
+    fs::write(setup.dir.join("keys/notes.txt"), "mine").unwrap();
+    setup.owner.break_backup = true;
+    setup.make().unwrap_err();
+    assert!(setup.nothing_written());
+    assert!(setup.dir.join("keys/notes.txt").exists());
+}
+
+#[test]
+fn warns_about_onedrive_and_git_repos() {
+    let mut setup = Setup::new(&[MAIN, MAIN, BACKUP, BACKUP]);
+    setup.make().unwrap();
+    assert!(!setup.owner.said.contains("WARNING"));
+
+    let mut setup = Setup::new(&[MAIN, MAIN, BACKUP, BACKUP]);
+    let drive = setup.dir.join("OneDrive - Someone");
+    fs::create_dir(&drive).unwrap();
+    make_keys(
+        &mut setup.owner,
+        &setup.dir.join("repo"),
+        &drive.join("keys"),
+    )
+    .unwrap();
+    assert!(setup.owner.said.contains("inside OneDrive"));
+
+    let mut setup = Setup::new(&[MAIN, MAIN, BACKUP, BACKUP]);
+    fs::create_dir(setup.dir.join("usb/.git")).unwrap();
+    setup.make().unwrap();
+    assert!(setup.owner.said.contains("inside a git repo"));
+}
+
+#[test]
+fn the_default_folder_is_not_in_appdata() {
+    let folder = default_key_folder().unwrap();
+    let user = PathBuf::from(std::env::var_os("USERPROFILE").unwrap());
+    assert_eq!(folder, user.join("WR-Connect-signing"));
 }
 
 #[test]

@@ -15,7 +15,8 @@ Run from the repo folder:
   cargo run -p wr-connect-release -- check     everything but signing and uploading
   cargo run -p wr-connect-release -- publish   release the version in Cargo.toml
   cargo run -p wr-connect-release -- publish --key E:\\backup.key
-                                               the same, signed with the backup key";
+                                               the same, signed with the backup key
+  cargo run -p wr-connect-release -- verify    download the published release and check it";
 
 fn main() -> ExitCode {
     let words: Vec<String> = std::env::args().skip(1).collect();
@@ -26,6 +27,7 @@ fn main() -> ExitCode {
         }
         ["check"] => release(Mode::Check, None),
         ["publish"] => release(Mode::Publish, None),
+        ["verify"] => config(None).and_then(|config| publish::verify_public(&mut Real, &config)),
         ["publish", "--key", file] => release(Mode::Publish, Some(file.into())),
         _ => {
             println!("{}\n\n{HELP}", wr_connect_update::title("release"));
@@ -51,13 +53,17 @@ fn repo() -> Outcome<PathBuf> {
 }
 
 fn release(mode: Mode, key_file: Option<PathBuf>) -> Outcome<()> {
+    publish::release(&mut Real, &config(key_file)?, mode)
+}
+
+fn config(key_file: Option<PathBuf>) -> Outcome<Config<'static>> {
     let key_file = match key_file {
         Some(file) => file,
         None => keys::default_key_folder()?.join(keys::MAIN_KEY_FILE),
     };
     let folder = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
     let user_folder = folder("USERPROFILE").ok_or("USERPROFILE is not set.")?;
-    let config = Config {
+    Ok(Config {
         repo: repo()?,
         keys: PUBLIC_KEYS,
         version: VERSION,
@@ -66,6 +72,5 @@ fn release(mode: Mode, key_file: Option<PathBuf>) -> Outcome<()> {
         cargo_home: folder("CARGO_HOME").unwrap_or_else(|| format!("{user_folder}\\.cargo")),
         user_name: folder("USERNAME").ok_or("USERNAME is not set.")?,
         user_folder,
-    };
-    publish::release(&mut Real, &config, mode)
+    })
 }

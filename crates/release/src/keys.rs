@@ -2,7 +2,8 @@
 
 use crate::{Cmd, World};
 use minisign::{KeyAlgorithm, KeyPair, PublicKey, SecretKey, SecretKeyBox};
-use std::fs::{self, OpenOptions};
+use std::collections::BTreeSet;
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use wr_connect_update::keys::PublicKeys;
@@ -10,8 +11,12 @@ use wr_connect_update::{Outcome, PRODUCT};
 
 pub const MAIN_KEY_FILE: &str = "main.key";
 pub const BACKUP_KEY_FILE: &str = "backup.key";
-/// Shortest passphrase accepted, in characters.
-pub const MIN_PASSPHRASE: usize = 10;
+/// Shortest passphrase accepted, in characters. The key file format slows down guessing only a
+/// little (scrypt with 32 MiB), so the passphrase itself must be strong if a drive is lost.
+pub const MIN_PASSPHRASE: usize = 20;
+/// Fewest different characters in a passphrase. Five random words have more.
+const MIN_DIFFERENT: usize = 8;
+const PASSPHRASE_TRIES: u32 = 3;
 
 // The one rule for test keys: a key is a test key if its public key is in TEST_PUBLIC_KEYS, or
 // its key file's comment line contains TEST_KEY_MARKER. Tests that need keys a release must
@@ -22,10 +27,11 @@ pub const TEST_PUBLIC_KEYS: [&str; 2] = [
     "RWTHP8YYRQ0CaWQjuiXPBGXz53rd+JATw+RMXmN9oklTYzi7DsmXGKjz",
 ];
 
-/// Where the main private key lives: a folder only this Windows user can read.
+/// Where the main private key lives. Not under AppData: a terminal inside a packaged app gets a
+/// private copy of that, which is deleted with the app.
 pub fn default_key_folder() -> Outcome<PathBuf> {
-    let local = std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is not set.")?;
-    Ok(PathBuf::from(local).join(format!("{PRODUCT}-signing")))
+    let user = std::env::var_os("USERPROFILE").ok_or("USERPROFILE is not set.")?;
+    Ok(PathBuf::from(user).join(format!("{PRODUCT}-signing")))
 }
 
 /// Refuses public keys that are only for tests.
@@ -52,10 +58,18 @@ pub fn open_signing_key(
     if text.lines().next().unwrap_or("").contains(TEST_KEY_MARKER) {
         return Err(format!("{shown} is a test key. It cannot sign a release."));
     }
-    let passphrase = world.secret(&format!("Passphrase for {shown}:"))?;
-    let secret = SecretKeyBox::from(text)
-        .into_secret_key(Some(passphrase))
-        .map_err(|_| format!("Wrong passphrase, or {shown} is damaged."))?;
+    let mut tries = 1;
+    let secret = loop {
+        let passphrase = world.secret(&format!("Passphrase for {shown}:"))?;
+        match SecretKeyBox::from(text.clone()).into_secret_key(Some(passphrase)) {
+            Ok(secret) => break secret,
+            Err(_) if tries < PASSPHRASE_TRIES => {
+                tries += 1;
+                world.say("That did not open the key. Try again.");
+            }
+            Err(_) => return Err(format!("Wrong passphrase, or {shown} is damaged.")),
+        }
+    };
     let public = PublicKey::from_secret_key(&secret).map_err(|_| format!("{shown} is damaged."))?;
     let encoded = public.to_base64();
     if TEST_PUBLIC_KEYS.contains(&encoded.as_str()) {
@@ -76,9 +90,12 @@ pub fn make_keys(world: &mut impl World, repo: &Path, folder: &Path) -> Outcome<
     let main_file = folder.join(MAIN_KEY_FILE);
     refuse_existing(&main_file)?;
     outside(repo, folder)?;
+    warn_about_place(world, folder);
 
     world.say(&format!(
         "Step 1: choose a passphrase for the MAIN key, at least {MIN_PASSPHRASE} characters.\n\
+         Use 5 or 6 words picked at random, such as by a password manager, not a sentence or \
+         names. Anyone who finds the file can try billions of guesses.\n\
          You will type it for every release. Nothing shows while you type."
     ));
     let main_passphrase = new_passphrase(world, "main")?;
@@ -90,39 +107,49 @@ pub fn make_keys(world: &mut impl World, repo: &Path, folder: &Path) -> Outcome<
         return Err("That is not an existing folder. Give a full path, such as E:\\.".into());
     }
     outside(repo, &backup_folder)?;
+    warn_about_place(world, &backup_folder);
     if folder.exists() && same_folder(folder, &backup_folder) {
         return Err("The backup key must not be kept in the same folder as the main key.".into());
     }
     let backup_file = backup_folder.join(BACKUP_KEY_FILE);
     refuse_existing(&backup_file)?;
 
-    world.say("Step 3: choose a passphrase for the BACKUP key.");
+    world.say("Step 3: choose a passphrase for the BACKUP key, in the same way.");
     let backup_passphrase = new_passphrase(world, "backup")?;
 
     world.say("Step 4: making and saving the keys. This takes a moment.");
     let main = generate(main_passphrase, "main")?;
     let backup = generate(backup_passphrase, "backup")?;
 
-    fs::create_dir_all(folder)
-        .map_err(|e| format!("Could not create {}: {e}.", folder.display()))?;
-    let user = user_id(world)?;
-    restrict(world, folder, &format!("*{user}:(OI)(CI)F"))?;
-    write_new(&main_file, &main.1)?;
-    // The file is restricted while still empty. A USB stick often cannot restrict anything.
-    let saved = write_new(&backup_file, "").and_then(|()| {
-        if let Err(why) = restrict(world, &backup_file, &format!("*{user}:F")) {
-            world.say(&format!(
-                "Note: the backup drive cannot limit who reads the file, so only its passphrase \
-                 protects it. Keep the drive somewhere safe. ({why})"
-            ));
-        }
-        fs::write(&backup_file, &backup.1)
-            .map_err(|e| format!("Could not write {}: {e}.", backup_file.display()))
-    });
+    let mut made = Vec::new();
+    let saved = save_keys(
+        world,
+        [(&main_file, &main.1), (&backup_file, &backup.1)],
+        &mut made,
+    );
     if let Err(why) = saved {
-        // Made moments ago, and useless without its backup. Removing it lets `keys` run again.
-        let _ = fs::remove_file(&main_file);
-        return Err(format!("{why}\nNo keys were kept. Run \"keys\" again."));
+        // Only what was made moments ago. Removing it lets `keys` run again.
+        let left: Vec<_> = made
+            .iter()
+            .rev()
+            .filter(|path| {
+                let removed = if path.is_dir() {
+                    fs::remove_dir(path)
+                } else {
+                    fs::remove_file(path)
+                };
+                removed.is_err()
+            })
+            .map(|path| format!("\n  {}", path.display()))
+            .collect();
+        return Err(if left.is_empty() {
+            format!("{why}\nNo keys were kept. Run \"keys\" again.")
+        } else {
+            format!(
+                "{why}\nThe new keys are not usable. Delete these, then run \"keys\" again:{}",
+                left.concat()
+            )
+        });
     }
     // Public copies, only so that they can be looked up later.
     for (file, key) in [(&main_file, &main.0), (&backup_file, &backup.0)] {
@@ -149,6 +176,33 @@ pub fn make_keys(world: &mut impl World, repo: &Path, folder: &Path) -> Outcome<
     Ok(())
 }
 
+/// Saves the main and backup key files. Everything it creates is added to `made`.
+fn save_keys(
+    world: &mut impl World,
+    [(main_file, main), (backup_file, backup)]: [(&PathBuf, &String); 2],
+    made: &mut Vec<PathBuf>,
+) -> Outcome<()> {
+    let user = user_id(world)?;
+    let folder = main_file.parent().ok_or("The key folder is missing.")?;
+    if !folder.exists() {
+        fs::create_dir_all(folder)
+            .map_err(|e| format!("Could not create {}: {e}.", folder.display()))?;
+        made.push(folder.into());
+    }
+    restrict(world, folder, &format!("*{user}:(OI)(CI)F"))?;
+    let file = create_new(main_file, made)?;
+    fill(file, main_file, main)?;
+    // The file is restricted while still empty. A USB stick often cannot restrict anything.
+    let file = create_new(backup_file, made)?;
+    if let Err(why) = restrict(world, backup_file, &format!("*{user}:F")) {
+        world.say(&format!(
+            "Note: the backup drive cannot limit who reads the file, so only its passphrase \
+             protects it. Keep the drive somewhere safe. ({why})"
+        ));
+    }
+    fill(file, backup_file, backup)
+}
+
 /// The public key, and the text of the encrypted private key file.
 fn generate(passphrase: String, name: &str) -> Outcome<(String, String)> {
     let failed = |_| format!("Could not make the {name} key.");
@@ -163,14 +217,29 @@ fn new_passphrase(world: &mut impl World, name: &str) -> Outcome<String> {
     let first = world.secret(&format!("New passphrase for the {name} key:"))?;
     if first.trim().chars().count() < MIN_PASSPHRASE {
         return Err(format!(
-            "That passphrase is too short. Use at least {MIN_PASSPHRASE} characters. No keys were \
-             made."
+            "That passphrase is too short. Use at least {MIN_PASSPHRASE} characters, such as 5 or \
+             6 random words. No keys were made."
         ));
+    }
+    if repeats(&first) {
+        return Err(
+            "That passphrase repeats itself, so it is easy to guess. Use 5 or 6 random words. No \
+             keys were made."
+                .into(),
+        );
     }
     if world.secret("The same passphrase again:")? != first {
         return Err("The two passphrases are not the same. No keys were made.".into());
     }
     Ok(first)
+}
+
+/// Whether it is one part over and over, or has very few different characters.
+fn repeats(passphrase: &str) -> bool {
+    let text: Vec<char> = passphrase.trim().to_lowercase().chars().collect();
+    let different: BTreeSet<_> = text.iter().collect();
+    different.len() < MIN_DIFFERENT
+        || (1..=text.len().div_ceil(2)).any(|part| text[part..] == text[..text.len() - part])
 }
 
 fn refuse_existing(file: &Path) -> Outcome<()> {
@@ -196,19 +265,50 @@ fn outside(repo: &Path, folder: &Path) -> Outcome<()> {
     Ok(())
 }
 
+/// Says so if the key would be copied to the cloud, or could be committed by mistake.
+fn warn_about_place(world: &mut impl World, folder: &Path) {
+    let real = folder.ancestors().find_map(|path| path.canonicalize().ok());
+    let real = real.unwrap_or_else(|| folder.into());
+    let in_onedrive = [folder, &real].iter().any(|path| {
+        path.components().any(|part| {
+            let part = part.as_os_str().to_string_lossy().to_lowercase();
+            part.starts_with("onedrive")
+        })
+    });
+    let shown = folder.display();
+    if in_onedrive {
+        world.say(&format!(
+            "WARNING: {shown} is inside OneDrive, so the private key would be copied to the \
+             cloud. Press Ctrl+C to stop, unless you want that."
+        ));
+    }
+    if real.ancestors().any(|path| path.join(".git").exists()) {
+        world.say(&format!(
+            "WARNING: {shown} is inside a git repo, so the private key could be committed by \
+             mistake. Press Ctrl+C to stop, unless you want that."
+        ));
+    }
+}
+
 fn same_folder(one: &Path, other: &Path) -> bool {
     matches!((one.canonicalize(), other.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
-fn write_new(file: &Path, text: &str) -> Outcome<()> {
-    OpenOptions::new()
+/// Fails if the file exists, and then does not add it to `made`.
+fn create_new(file: &Path, made: &mut Vec<PathBuf>) -> Outcome<File> {
+    let opened = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(file)
-        .and_then(|mut file| {
-            file.write_all(text.as_bytes())?;
-            file.sync_all()
-        })
+        .map_err(|e| format!("Could not create {}: {e}.", file.display()))?;
+    made.push(file.into());
+    Ok(opened)
+}
+
+/// Writes the text, and waits until it is on the drive. Closes the file.
+fn fill(mut to: File, file: &Path, text: &str) -> Outcome<()> {
+    to.write_all(text.as_bytes())
+        .and_then(|()| to.sync_all())
         .map_err(|e| format!("Could not write {}: {e}.", file.display()))
 }
 

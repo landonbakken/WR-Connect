@@ -56,11 +56,26 @@ fn tags_the_exact_commit_on_the_remote() {
 }
 
 #[test]
-fn a_failed_draft_leaves_no_tag() {
+fn a_failed_draft_uses_up_the_version() {
     let mut fake = repos();
     fake.fail_text = vec!["release create"];
     fake.release(Mode::Publish).unwrap_err();
-    assert_eq!(git(&fake.dir.join("origin.git"), &["tag", "--list"]), "");
+    let origin = fake.dir.join("origin.git");
+    assert_eq!(git(&origin, &["tag", "--list"]), "v0.1.0");
+
+    // Known from GitHub alone, such as on another computer.
+    git(&fake.repo(), &["tag", "-d", "v0.1.0"]);
+    fake.fail_text.clear();
+    let why = fake.release(Mode::Publish).unwrap_err();
+    assert!(why.contains("already released or tried"), "{why}");
+}
+
+#[test]
+fn a_tag_that_cannot_be_pushed_is_removed() {
+    let mut fake = repos();
+    fake.fail_text = vec!["push origin refs/tags"];
+    let why = fake.release(Mode::Publish).unwrap_err();
+    assert!(why.contains("same version"), "{why}");
     assert_eq!(git(&fake.repo(), &["tag", "--list"]), "");
 }
 
