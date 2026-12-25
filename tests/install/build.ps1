@@ -28,9 +28,12 @@ $Target = "$Work\target"
 # once, so a change in the source shows up here and not as a strange test result.
 $TestSource = @(
     ,@('crates\update\src\source.rs', '"https://github.com"', '"https://localhost:47443"')
-    ,@('crates\update\src\keys.rs', 'main: ""', 'main: "RWQc4a7RjZaaPM4k6v4Yx8QowrNTX8k3DvXKYmYvlSspcwLDAs3hXBtA"')
-    ,@('crates\update\src\keys.rs', 'backup: ""', 'backup: "RWTHP8YYRQ0CaWQjuiXPBGXz53rd+JATw+RMXmN9oklTYzi7DsmXGKjz"')
 )
+# Separate, because the text they replace changes once the owner has made the real keys.
+$TestKeys = @{
+    main = 'RWQc4a7RjZaaPM4k6v4Yx8QowrNTX8k3DvXKYmYvlSspcwLDAs3hXBtA'
+    backup = 'RWTHP8YYRQ0CaWQjuiXPBGXz53rd+JATw+RMXmN9oklTYzi7DsmXGKjz'
+}
 # cases.ps1 and the other scripts rely on these.
 $ShortTimes = @(
     ,@('crates\update\src\contract.rs', 'READY_WITHIN: Duration = Duration::from_secs(2 * 60)', 'READY_WITHIN: Duration = Duration::from_secs(15)')
@@ -71,6 +74,13 @@ function New-Checkout([string]$Name, [object[]]$Edits) {
         $Count = ($Text.Length - $Text.Replace($Edit[1], '').Length) / $Edit[1].Length
         if ($Count -ne 1) { throw "$($Edit[0]) has $Count times, not once: $($Edit[1])" }
         Write-Text $Path $Text.Replace($Edit[1], $Edit[2])
+    }
+    $Path = "$Copy\crates\update\src\keys.rs"
+    foreach ($Name in $TestKeys.Keys) {
+        $Text = [IO.File]::ReadAllText($Path)
+        $Line = [regex]"(?m)^    ${Name}: `"[^`"]*`""
+        if ($Line.Matches($Text).Count -ne 1) { throw "keys.rs does not have one $Name key." }
+        Write-Text $Path $Line.Replace($Text, "    ${Name}: `"$($TestKeys[$Name])`"")
     }
     $Copy
 }

@@ -254,7 +254,7 @@ An empty value disables update checks without an error. No GitHub token may be i
 - `release-manifest.json`: version, and for each package the file name, size and SHA-256
 - `release-manifest.json.sig`: Ed25519 signature of the manifest
 
-Fetch the manifest from `https://github.com/OWNER/REPO/releases/latest/download/release-manifest.json`, which avoids needing the GitHub API.
+Fetch the manifest from `https://github.com/OWNER/REPO/releases/latest/download/release-manifest.json`, which avoids needing the GitHub API. Download each package from the release of the exact version in the manifest (`releases/download/v<version>/<file>`), so files of two releases are never mixed.
 
 **Rules for both**
 
@@ -277,17 +277,17 @@ The first release has only the keeper and a host that reports it is healthy, off
 1. The keeper checks at service start, every 15 minutes while no client is connected, and immediately when a client with the host key asks. After a failed check it retries in 1 minute.
 2. The keeper never touches the network as SYSTEM. It starts its own `.exe` in *fetch* mode as LocalService, which uses WinHTTP and only streams bytes back through a pipe. The keeper caps the size, writes to a folder only SYSTEM and administrators can write to, and does the signature and hash checks on that copy.
 3. A client's request only means "check now". The client can never supply a file, URL or version.
-4. Each version has its own folder. The keeper writes and flushes the new one, then replaces `state.json`, then stops the old host and starts the new one, normally within 60 seconds and with nobody signed in. If `state.json` is damaged, it scans the version folders and their recorded hashes.
+4. Each version has its own folder. The keeper writes and flushes the new one, then replaces `state.json`, then stops the old host and starts the new one, normally within 60 seconds and with nobody signed in. If `state.json` is damaged, it scans the version folders and their recorded hashes. If the data folder cannot be trusted or moved aside, it uses the spare `C:\Program Files\WR-Connect\data\` until its next start.
 5. The host must send `READY` within 2 minutes and then regular `ALIVE` messages. The keeper saves an attempt count before each start and clears it after 5 healthy minutes or a clean shutdown. After 3 failures it returns to the previous version, logs the reason, and accepts only something newer. If both versions fail, it alternates them slowly and keeps checking for updates. Report a rollback to the client.
 6. If the keeper crashes, Windows service recovery restarts it, repeatedly if needed.
 
-**Hard to change after the first install:** the service name `WR-Connect`; `C:\Program Files\WR-Connect\versions\<version>\` and the admin-only `C:\ProgramData\WR-Connect\`; the keeper-host messages (`READY`, `ALIVE`, `BUSY`) and start arguments; the manifest (`format`, `product`, `version`, named packages; ignore unknown fields, refuse an unknown `format`); the host package being one `.exe`; both public keys and the repo name. A later host release can still replace the keeper, but build and test that before it is needed.
+**Hard to change after the first install:** the service name `WR-Connect`; `C:\Program Files\WR-Connect\versions\<version>\` and the admin-only `C:\ProgramData\WR-Connect\`; the keeper-host messages (`READY`, `ALIVE`, `BUSY`, `CHECK`, `RETRY`, and `STOP` to the host) and start arguments; the manifest (`format`, `product`, `version`, named packages; ignore unknown fields, refuse an unknown `format`); the host package being one `.exe`; both public keys and the repo name, which are in the keeper, so an ordinary update does not change them. `CHECK` asks for an update check now, and `RETRY` also allows the version that was rolled back. A later host release can still replace the keeper, but build and test that before it is needed.
 
 **When versions differ:** whichever side is older updates. If the client is newer, it shows "Updating the host", asks the host to update, and retries for up to 3 minutes. If the host failed or rolled back, show the reason and a *Try again* button that tells the host to retry that version.
 
 **Releases:** the owner runs one release command on their laptop. It builds, runs the tests, signs the manifest, uploads to a draft, publishes in one step marked as latest, then downloads the result anonymously to check it. If anything fails, publish nothing. It refuses test keys. Ubuntu packages may later be built by GitHub Actions, but signing stays on the laptop.
 
-The signing key stays on the owner's laptop, protected by a passphrase they type for each release, and never goes into the repo or GitHub. Because the host installs updates with SYSTEM rights, anyone with this key and access to the repo could control the host. Give the owner short instructions for generating and backing up the key and turning on two-factor authentication. The backup key is kept offline and is used only if the main one is lost. Losing both means existing installs cannot auto-update.
+The signing key stays on the owner's laptop, protected by a passphrase they type for each release, and never goes into the repo or GitHub. Because the host installs updates with SYSTEM rights, anyone with this key and access to the repo could control the host. The owner's instructions are in [HOST.md](HOST.md). The backup key is kept offline and is used only if the main one is lost. Losing both means existing installs cannot auto-update.
 
 The update signing key is separate from the host key in section 4. The repository, including the source, becomes public with the first release, in M0. The releases are not signed with a Windows certificate, so tell the owner about SmartScreen warnings, and check whether Smart App Control is on for each PC because it can block unsigned programs.
 

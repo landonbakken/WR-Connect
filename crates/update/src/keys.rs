@@ -7,8 +7,12 @@ use minisign_verify::PublicKey;
 /// build does not compile and no update is ever accepted.
 ///
 /// Each is the one-line base64 text of an Ed25519 minisign public key, which starts with `RW`.
-/// Public keys are safe to commit; private keys never are. Neither can be changed after the
-/// first install except by an update signed with one of them.
+/// Public keys are safe to commit; private keys never are.
+///
+/// **Hard to change after the first install:** the copy that counts is the one in the installed
+/// keeper, and an ordinary update replaces only the host. New keys reach a PC only by running a
+/// newer installer there, or once a host release can replace the keeper (see
+/// [`crate::contract`]), signed with a key the old keeper knows.
 pub const PUBLIC_KEYS: PublicKeys = PublicKeys {
     main: "",
     backup: "",
