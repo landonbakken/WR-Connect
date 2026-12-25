@@ -1,7 +1,11 @@
-//! The parts of the host program that tests can reach.
+//! The parts of the host program that tests can reach. The parts that need Windows services,
+//! rights and prompts are in the program's own `win` module.
 
-// Used once the installer is written. Remove this line then.
-#[cfg(windows)]
-use windows as _;
-
+pub mod args;
 pub mod embedded;
+pub mod files;
+pub mod install;
+pub mod proof_steps;
+pub mod run;
+pub mod security;
+pub mod smart_app_control;
