@@ -17,6 +17,7 @@ use wr_connect_protocol::sound::{CHANNELS, PACKET_US, PACKET_VALUES, Packet, RAT
 use wr_connect_sound::{Decoder, Samples};
 
 const PACKET: i64 = PACKET_US as i64;
+const HOUR: i64 = 3_600_000_000;
 /// How much sound should wait when the speakers ask for more, in microseconds.
 const LEAST: i64 = 30_000;
 const MOST: i64 = 60_000;
@@ -84,9 +85,9 @@ fn after(number: u32, other: u32) -> i32 {
     number.wrapping_sub(other) as i32
 }
 
-/// From one time of the host to another.
+/// From one time of the host to another, at most an hour, so that no sum of these overflows.
 fn between(from_us: u64, to_us: u64) -> i64 {
-    to_us.wrapping_sub(from_us) as i64
+    (to_us.wrapping_sub(from_us) as i64).clamp(-HOUR, HOUR)
 }
 
 impl Buffer {

@@ -292,3 +292,37 @@ fn damaged_packets_do_no_harm() {
     assert!(most <= 45.0, "{most}");
     assert!(test.played.iter().all(|value| value.abs() < 0.5));
 }
+
+/// Plays six seconds of tone, of which `captured` changes the host's times.
+fn with_times(captured: impl Fn(usize, u64) -> u64) -> Simulation {
+    let mut test = Simulation::new();
+    test.send(&tone(600), 0, 0, |_| Some(0));
+    for (at, (_, packet)) in test.coming.iter_mut().enumerate() {
+        packet.captured_us = captured(at, packet.captured_us);
+    }
+    test.run_until(5_900_000);
+    test
+}
+
+#[test]
+fn impossible_times_do_no_harm() {
+    let odd = [0, i64::MAX as u64, u64::MAX];
+    // Before anything plays, and in the middle of playing.
+    for wrong in [0..3, 200..230] {
+        let test = with_times(|at, us| if wrong.contains(&at) { odd[at % 3] } else { us });
+        assert!(test.loudness()[300..].iter().all(|loud| *loud > 0.2));
+    }
+}
+
+#[test]
+fn it_recovers_after_the_hosts_time_jumps() {
+    const HOUR_US: u64 = 3_600_000_000;
+    for jumped in [2 * HOUR_US, 0] {
+        let test = with_times(|at, us| us + if at < 200 { HOUR_US } else { jumped });
+        assert!(test.loudness()[300..].iter().all(|loud| *loud > 0.2));
+        let (least, most) = test.waited(300..589);
+        // A jump forward leaves only the newest packet, and the speed makes up for that slowly.
+        assert!(least >= 10.0 && most <= 75.0, "{least} to {most}");
+        test.assert_no_click();
+    }
+}
