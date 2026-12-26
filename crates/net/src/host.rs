@@ -14,6 +14,7 @@ use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::sync::{Mutex as Seat, Notify, OwnedMutexGuard, mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
+use wr_connect_protocol::clipboard::Clip;
 use wr_connect_protocol::framing::encode;
 use wr_connect_protocol::handshake::{
     Asked, HostCheck, HostKey, Mismatch, Proved, RESULT_TRY_LATER, Ready, Request, SlowDown,
@@ -25,6 +26,7 @@ use wr_connect_protocol::video::{Frame, FrameInfo, KeyframeLimit};
 use wr_connect_update::state::Failure;
 use wr_connect_update::{VERSION, Version};
 
+use crate::clipboard;
 use crate::rate;
 use crate::tls::{allow_streams, endpoint, exported, server_config};
 use crate::wire::{STEP, close, cut, ended, last_words, read, read_bytes, write, write_bytes};
@@ -49,6 +51,8 @@ const EVENTS: usize = 256;
 /// How many packets of sound may wait for this thread, which is hardly ever busy. A new one takes
 /// the place of the oldest.
 const SOUNDS: usize = 4;
+/// One for the client that is connected, and one that was left over from the last.
+const CLIPS: usize = 2;
 
 /// What happened. No `Debug`, because it can hold keystrokes.
 pub enum HostEvent {
@@ -72,6 +76,10 @@ pub enum HostEvent {
     FrameSent {
         id: u32,
     },
+    /// The client copied something. No more comes before [`Host::clip_taken`].
+    Clip(Clip),
+    /// There is room for the next [`Host::send_clip`]. After `Disconnected` it never comes.
+    ClipSent,
     /// A client asked for an update, or to try the failed one again.
     Check,
     Retry,
@@ -120,6 +128,9 @@ pub(crate) struct Told {
     pub(crate) place: watch::Sender<Option<Cursor>>,
     encode_us: watch::Sender<u32>,
     pub(crate) sound: broadcast::Sender<Packet>,
+    /// With how many clients the caller knew of when it gave it.
+    pub(crate) clip: broadcast::Sender<(u32, Clip)>,
+    pub(crate) clip_taken: Notify,
     /// How many times the caller was told `Connected`.
     pub(crate) clients: AtomicU32,
 }
@@ -210,6 +221,18 @@ impl Host {
         let _ = self.told.sound.send(packet);
     }
 
+    /// Give the next one only after [`HostEvent::ClipSent`]. One that is given before
+    /// [`HostEvents::wait`] returns `Connected` is never sent to that client.
+    pub fn send_clip(&self, clip: Clip) {
+        // An error means that no client is connected.
+        let _ = self.told.clip.send((self.told.clients.load(Relaxed), clip));
+    }
+
+    /// The caller is done with the last [`HostEvent::Clip`].
+    pub fn clip_taken(&self) {
+        self.told.clip_taken.notify_one();
+    }
+
     /// The version that was rolled back, if any, to tell clients about.
     pub fn set_update_status(&self, rolled_back: Option<Failure>) {
         *lock(&self.told.rolled_back) = rolled_back;
@@ -234,6 +257,8 @@ pub(crate) fn parts(
         place: watch::Sender::new(None),
         encode_us: watch::Sender::new(0),
         sound: broadcast::Sender::new(SOUNDS),
+        clip: broadcast::Sender::new(CLIPS),
+        clip_taken: Notify::new(),
         clients: AtomicU32::new(0),
     });
     let shared = Arc::new(Shared {
@@ -528,13 +553,14 @@ impl Seated {
             place: shared.told.place.subscribe(),
             encode_us: shared.told.encode_us.subscribe(),
             sound: shared.told.sound.subscribe(),
+            clip: shared.told.clip.subscribe(),
         };
         // Every connection has one, because `server_config` says so.
         let Some(rate) = rate::Shared::of(&client.connection) else {
             return;
         };
         // Dropping a stream ends it for the client too, which must not happen before it was told why.
-        let (mut cursor, mut input) = (None, None);
+        let mut streams = Streams::default();
         let session = Session {
             shared,
             connection: &client.connection,
@@ -545,8 +571,8 @@ impl Seated {
         };
         shared.emit(HostEvent::Connected).await;
         let problem = {
-            let streams = (&mut client.send, &mut client.receive);
-            let work = session.run(streams, &mut cursor, &mut input, &mut frames, news);
+            let control = (&mut client.send, &mut client.receive);
+            let work = session.run(control, &mut streams, &mut frames, news);
             tokio::select! {
                 // The client must get its `Welcome` first, even if it has to leave at once.
                 biased;
@@ -575,6 +601,16 @@ struct News {
     place: watch::Receiver<Option<Cursor>>,
     encode_us: watch::Receiver<u32>,
     sound: broadcast::Receiver<Packet>,
+    clip: broadcast::Receiver<(u32, Clip)>,
+}
+
+/// Those that are there for the whole session, next to the control stream.
+#[derive(Default)]
+struct Streams {
+    cursor: Option<SendStream>,
+    clip_out: Option<SendStream>,
+    input: Option<RecvStream>,
+    clip_in: Option<RecvStream>,
 }
 
 struct Session<'a> {
@@ -595,24 +631,34 @@ impl Session<'_> {
     async fn run(
         &self,
         (send, receive): (&mut SendStream, &mut RecvStream),
-        cursor: &mut Option<SendStream>,
-        input: &mut Option<RecvStream>,
+        streams: &mut Streams,
         frames: &mut mpsc::UnboundedReceiver<Given>,
         news: News,
     ) -> Broken {
-        allow_streams(self.connection, 1);
+        // Input and what was copied.
+        allow_streams(self.connection, 2);
         write(send, &Welcome::Started).await?;
+        let Streams {
+            cursor,
+            clip_out,
+            input,
+            clip_in,
+        } = streams;
         let cursor = cursor.insert(self.connection.open_uni().await.map_err(ended)?);
         cursor.set_priority(1).map_err(cut)?;
+        // Before the first picture, so that it is always the second one.
+        let clip_out = clip_out.insert(self.connection.open_uni().await.map_err(ended)?);
+        clip_out.set_priority(clipboard::PRIORITY).map_err(cut)?;
         let (tell, target) = watch::channel(0);
         tokio::try_join!(
             self.control_in(receive),
-            self.input_in(input),
+            self.streams_in(input, clip_in),
             self.control_out(send, news.encode_us, target),
             self.follow_rate(tell),
             self.cursor_out(cursor, news.shape, news.place),
             self.video_out(frames),
             self.sound_out(news.sound),
+            self.clip_out(clip_out, news.clip),
         )
         .map(|(never, ..)| never)
     }
@@ -631,11 +677,50 @@ impl Session<'_> {
         }
     }
 
-    async fn input_in(&self, stream: &mut Option<RecvStream>) -> Broken {
-        let stream = stream.insert(self.connection.accept_uni().await.map_err(ended)?);
+    async fn streams_in(
+        &self,
+        input: &mut Option<RecvStream>,
+        clip: &mut Option<RecvStream>,
+    ) -> Broken {
+        let input = input.insert(self.connection.accept_uni().await.map_err(ended)?);
+        tokio::try_join!(self.input_in(input), self.clip_in(clip)).map(|(never, _)| never)
+    }
+
+    async fn input_in(&self, stream: &mut RecvStream) -> Broken {
         loop {
             let input = read(stream).await?;
             self.shared.emit(HostEvent::Input(input)).await;
+        }
+    }
+
+    async fn clip_in(&self, stream: &mut Option<RecvStream>) -> Broken {
+        let stream = stream.insert(self.connection.accept_uni().await.map_err(ended)?);
+        loop {
+            let clip = read(stream).await?;
+            let taken = &self.shared.told.clip_taken;
+            // This was for the last one of an earlier client.
+            let _ = timeout(Duration::ZERO, taken.notified()).await;
+            self.shared.emit(HostEvent::Clip(clip)).await;
+            taken.notified().await;
+        }
+    }
+
+    async fn clip_out(
+        &self,
+        stream: &mut SendStream,
+        mut clips: broadcast::Receiver<(u32, Clip)>,
+    ) -> Broken {
+        loop {
+            match clips.recv().await {
+                Ok((client, clip)) if client == self.number => {
+                    let has_room = |bytes| self.rate.lock().has_room(now(), bytes);
+                    clipboard::send(stream, &clip, has_room).await?;
+                    self.shared.emit(HostEvent::ClipSent).await;
+                }
+                // Left over from an earlier client.
+                Ok(_) | Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => return Err("The host is stopping.".into()),
+            }
         }
     }
 

@@ -68,6 +68,7 @@ fn every_kind_of_message() {
                 heartbeats += 1;
             }
             ClientEvent::Target { kbps } => target = Some(kbps),
+            ClientEvent::Clip(_) | ClientEvent::ClipSent => panic!("nothing was copied"),
             ClientEvent::Ended(ended) => panic!("{ended:?}"),
         }
     }

@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use quinn::{Connection, SendStream};
 use tokio::time::timeout;
+use wr_connect_protocol::clipboard::Clip;
 use wr_connect_protocol::framing::{Message, encode};
 use wr_connect_protocol::handshake::{
     HostCheck, RESULT_OK, SlowDown, VERSION_BYTES, check_client, start_client,
@@ -120,7 +121,7 @@ fn silent_host() {
     assert!(error.contains("stopped answering"), "{error}");
 }
 
-/// Before the checks a client can open nothing but its first stream, and after them only one more.
+/// Before the checks a client can open nothing but its first stream, and after them only two more.
 #[test]
 fn too_many_streams() {
     let (host, mut events) = listen();
@@ -140,6 +141,7 @@ fn too_many_streams() {
 
         let (_endpoint, (connection, _send, _receive)) = joined(host.address()).await;
         let _input = connection.open_uni().await.unwrap();
+        let _clip = connection.open_uni().await.unwrap();
         assert!(timeout(ms(200), connection.open_uni()).await.is_err());
         assert!(timeout(ms(200), connection.open_bi()).await.is_err());
     });
@@ -166,17 +168,19 @@ fn garbage<M: Message>(random: &mut Random, round: usize) -> Vec<u8> {
 fn garbage_for_the_host() {
     let (host, mut events) = listen();
     let mut random = Random(1);
-    for round in 0..12 {
+    for round in 0..18 {
+        let kind = round % 3;
         play(async {
             let (_endpoint, (connection, mut control, _receive)) = joined(host.address()).await;
-            if round % 2 == 0 {
-                let bytes = garbage::<ClientControl>(&mut random, round / 2);
-                control.write_all(&bytes).await.unwrap();
-            } else {
-                let mut input = connection.open_uni().await.unwrap();
-                let bytes = garbage::<Input>(&mut random, round / 2);
-                input.write_all(&bytes).await.unwrap();
-            }
+            let mut input = connection.open_uni().await.unwrap();
+            let mut clip = connection.open_uni().await.unwrap();
+            let round = round / 3;
+            let (stream, bytes) = match kind {
+                0 => (&mut control, garbage::<ClientControl>(&mut random, round)),
+                1 => (&mut input, garbage::<Input>(&mut random, round)),
+                _ => (&mut clip, garbage::<Clip>(&mut random, round)),
+            };
+            stream.write_all(&bytes).await.unwrap();
             timeout(ms(2000), connection.closed()).await.unwrap();
         });
         wait_connected(&mut events);
@@ -232,7 +236,7 @@ fn with_faulty_host<F: Future<Output = ()>>(
         let _: Opening = read(&mut receive).await.unwrap();
         let welcome = encode(&Welcome::Started).unwrap();
         send.write_all(&welcome).await.unwrap();
-        allow_streams(&connection, 1);
+        allow_streams(&connection, 2);
         act(connection.clone(), send).await;
         timeout(ms(3000), connection.closed()).await.unwrap();
     });
@@ -255,11 +259,19 @@ fn garbage_for_the_client() {
             connection.closed().await;
         }));
     }
+    let bytes = garbage::<Clip>(&mut random, 0);
+    ends.push(with_faulty_host(async |connection, _send| {
+        let _cursor = connection.open_uni().await.unwrap();
+        let mut clip = connection.open_uni().await.unwrap();
+        clip.write_all(&bytes).await.unwrap();
+        connection.closed().await;
+    }));
     // Part of a header, flags that do not exist, no frame after the header, and one too long.
     let too_long = HEADER_LEN + MAX_FRAME_LEN + 1;
     for (length, flags) in [(5, 1), (HEADER_LEN + 9, 2), (HEADER_LEN, 1), (too_long, 1)] {
         ends.push(with_faulty_host(async |connection, _send| {
             let _cursor = connection.open_uni().await.unwrap();
+            let _clip = connection.open_uni().await.unwrap();
             let mut video = connection.open_uni().await.unwrap();
             let mut bytes = vec![0; length];
             bytes[4] = flags;

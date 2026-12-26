@@ -103,7 +103,7 @@ fn a_tone_is_captured() {
         let packet = match message {
             HelperToMain::Sound(packet) => packet,
             HelperToMain::Problem(why) => panic!("{why}"),
-            HelperToMain::Alive => continue,
+            _ => continue,
         };
         let Some(data) = packet.data else {
             silent += 1;

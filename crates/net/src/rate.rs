@@ -13,7 +13,8 @@
 //! Lost packets are sent again and are no sign of a slow network, unless there are very many.
 //!
 //! The rate is for everything together. Sound takes its part first and never waits for its share, so
-//! the video gets the rest, from the first packet of sound to a little after the last one.
+//! the video gets the rest, from the first packet of sound to a little after the last one. While
+//! something copied is sent, that gets a small part too, and all that the video leaves over.
 
 use std::any::Any;
 use std::collections::VecDeque;
@@ -91,6 +92,12 @@ const AROUND_SOUND: usize = 32;
 /// Without sound for this long, the video gets its part.
 const SOUND_ENDS: Duration = Duration::from_millis(500);
 
+/// The part of the rate that something copied gets next to video that uses all it can. More would
+/// spoil the picture, and less would take minutes on a slow network.
+const COPIED: f64 = 0.25;
+/// Without any of it for this long, the video gets its part.
+const COPIED_ENDS: Duration = Duration::from_millis(200);
+
 pub struct Rate {
     /// The most video, in bits a second.
     limit: f64,
@@ -109,7 +116,7 @@ pub struct Rate {
     /// When the network was last found full. `None` before the first time.
     full_at: Option<Instant>,
     in_flight: u64,
-    /// Video that QUIC has not sent yet.
+    /// What was handed to QUIC, but not sent yet, without sound.
     waiting: u64,
     window: Window,
     /// What arrived in the window before, in bits a second, and which part of it was lost.
@@ -120,6 +127,9 @@ pub struct Rate {
     /// Bytes of video that were sent but, at this rate, cannot have left yet.
     owed: f64,
     owed_at: Instant,
+    /// The same for something copied, and when the last of it was sent.
+    copied: f64,
+    copied_at: Option<Instant>,
     /// The frames newer than the newest that arrived, when they were sent, and their bytes.
     unanswered: VecDeque<(u32, Instant, usize)>,
 }
@@ -186,6 +196,8 @@ impl Rate {
             ticked: now,
             owed: 0.0,
             owed_at: now,
+            copied: 0.0,
+            copied_at: None,
             unanswered: VecDeque::new(),
         }
     }
@@ -200,9 +212,13 @@ impl Rate {
         (self.video() / 1000.0) as u32
     }
 
-    /// What sound leaves to the video, in bits a second. Never less than the least video.
+    /// What the others leave to the video, in bits a second. Never less than the least video.
     fn video(&self) -> f64 {
-        (self.target - self.sound).max(LEAST)
+        let copied = match self.copied_at {
+            Some(_) => self.target * COPIED,
+            None => 0.0,
+        };
+        (self.target - self.sound - copied).max(LEAST)
     }
 
     /// Video at the limit, and sound.
@@ -371,6 +387,8 @@ impl Rate {
         if self.sound > 0.0 && now.saturating_duration_since(self.sound_at) >= SOUND_ENDS {
             self.set_sound(0.0);
         }
+        self.copied_at
+            .take_if(|at| now.saturating_duration_since(*at) >= COPIED_ENDS);
         if self.late.is_some() || self.draining.is_some() {
             return;
         }
@@ -420,9 +438,30 @@ impl Rate {
     }
 
     fn settle(&mut self, now: Instant) {
-        let time = now.saturating_duration_since(self.owed_at);
-        self.owed = (self.owed - self.video() / 8.0 * time.as_secs_f64()).max(0.0);
+        let time = now.saturating_duration_since(self.owed_at).as_secs_f64();
+        let video = self.video() / 8.0;
+        let busy = time.min(self.owed / video);
+        self.owed = (self.owed - video * time).max(0.0);
+        // Its own part while there was video, and everything afterwards.
+        let copied = self.target * COPIED * busy + (self.target - self.sound) * (time - busy);
+        self.copied = (self.copied - copied.max(0.0) / 8.0).max(0.0);
         self.owed_at = now;
+    }
+
+    /// Whether this many bytes of something copied may follow now, which are then counted.
+    pub fn has_room(&mut self, now: Instant, bytes: usize) -> bool {
+        self.settle(now);
+        // From the first try on, so that it cannot wait for ever for the video to make room.
+        self.copied_at = Some(now);
+        // The same limit as for a new picture, so that each of them gets its turn.
+        let has_room = self.draining.is_none()
+            && self.copied <= self.target / 8.0 * SOON.as_secs_f64()
+            && (self.in_flight + self.waiting) as f64 <= self.carries(self.usual() + AHEAD);
+        if has_room {
+            self.copied += bytes as f64;
+            self.waiting += bytes as u64;
+        }
+        has_room
     }
 
     /// Bytes in this time, of everything. With sound that is never less than the least video and the

@@ -142,7 +142,7 @@ fn a_device_that_hangs_does_not_hold_up_the_helper() {
     let (mut to_helper, from_main) = pair().unwrap();
     let (to_main, mut from_helper) = pair().unwrap();
     let work = spawn(move || {
-        helper::serve(from_main, to_main, |orders, mut say, _pulse| {
+        let sound = |orders: mpsc::Receiver<_>, mut say: helper::Say, _| {
             assert!(matches!(
                 orders.recv(),
                 Ok(MainToHelper::Begin { sound_kbps: 128 })
@@ -154,7 +154,8 @@ fn a_device_that_hangs_does_not_hold_up_the_helper() {
             loop {
                 park();
             }
-        })
+        };
+        helper::serve(from_main, to_main, sound, |_, _, _| {})
     });
     let sound_kbps = FULL_KBPS;
     to_helper.send(&MainToHelper::Begin { sound_kbps }).unwrap();
@@ -164,6 +165,7 @@ fn a_device_that_hangs_does_not_hold_up_the_helper() {
             HelperToMain::Alive => alive += 1,
             HelperToMain::Sound(_) => sounds += 1,
             HelperToMain::Problem(why) => panic!("{why}"),
+            HelperToMain::Clip { .. } | HelperToMain::ClipTaken => panic!("nothing was copied"),
         }
     }
     assert!(sounds > 0);

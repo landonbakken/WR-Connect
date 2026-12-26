@@ -1,0 +1,212 @@
+//! The Windows clipboard. Any call here can wait for a program that hangs, because a program may
+//! promise text and make it only when somebody asks. So use it on a thread of its own.
+
+use std::ptr::copy_nonoverlapping;
+
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardOwner,
+    GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
+    RegisterClipboardFormatW, SetClipboardData,
+};
+use windows::Win32::System::Memory::{
+    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+};
+use windows::Win32::System::Ole::CF_UNICODETEXT;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DestroyWindow, HWND_MESSAGE, IsHungAppWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
+};
+use windows::core::{Error, PCWSTR, w};
+
+use crate::{Busy, Clipboard, Found, from_utf16};
+
+const TEXT: u32 = CF_UNICODETEXT.0 as u32;
+
+/// The numbers of the formats that Windows knows by name.
+pub struct SystemClipboard {
+    /// Our own mark.
+    ours: u32,
+    /// Whoever adds one of these does not want other programs to look, whatever is in it. Windows
+    /// documents the first. The second is an older agreement between programs.
+    private: [u32; 2],
+    /// The same if there is a zero in it. Strictly, the first is only about the history on this PC,
+    /// but password managers use it as a sign for a secret.
+    allowed: [u32; 2],
+}
+
+impl SystemClipboard {
+    pub fn new() -> Self {
+        // SAFETY: the names are constants that end in zero.
+        let format = |name: PCWSTR| unsafe { RegisterClipboardFormatW(name) };
+        Self {
+            ours: format(w!("WR-Connect")),
+            private: [
+                format(w!("ExcludeClipboardContentFromMonitorProcessing")),
+                format(w!("Clipboard Viewer Ignore")),
+            ],
+            allowed: [
+                format(w!("CanIncludeInClipboardHistory")),
+                format(w!("CanUploadToCloudClipboard")),
+            ],
+        }
+    }
+
+    fn is_private(&self, open: &Open) -> bool {
+        self.private.iter().any(|format| has(*format))
+            || self.allowed.iter().any(|format| {
+                has(*format)
+                    // One that cannot be read is no permission.
+                    && open.read(*format, |bytes: &[u8]| {
+                        bytes.iter().take(4).all(|byte| *byte == 0)
+                    }).unwrap_or(true)
+            })
+    }
+}
+
+impl Default for SystemClipboard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn has(format: u32) -> bool {
+    // SAFETY: it only takes a number.
+    unsafe { IsClipboardFormatAvailable(format) }.is_ok()
+}
+
+fn number() -> u32 {
+    // SAFETY: it takes nothing.
+    unsafe { GetClipboardSequenceNumber() }
+}
+
+/// While it exists, no other program can use the clipboard.
+struct Open;
+
+impl Open {
+    fn new(window: Option<HWND>) -> Result<Self, Busy> {
+        // A program that hangs would make us wait with the clipboard open, so that nobody could copy
+        // anything.
+        // SAFETY: a window that is gone is no problem for either call.
+        if unsafe { GetClipboardOwner().is_ok_and(|owner| IsHungAppWindow(owner).as_bool()) } {
+            return Err(Busy);
+        }
+        // SAFETY: the window is alive, and `drop` closes the clipboard.
+        unsafe { OpenClipboard(window) }.map_err(|_| Busy)?;
+        Ok(Self)
+    }
+
+    /// Calls `look` with the contents in this format. `None` if there are none after all. `T` must be
+    /// a plain number.
+    fn read<T: Copy, R>(&self, format: u32, look: impl FnOnce(&[T]) -> R) -> Option<R> {
+        // SAFETY: the memory belongs to the clipboard, which stays open. It is locked while it is
+        // used and as large as Windows says, and any bytes are a number.
+        unsafe {
+            let memory = HGLOBAL(GetClipboardData(format).ok()?.0);
+            let start = GlobalLock(memory).cast::<T>();
+            if start.is_null() {
+                return None;
+            }
+            let count = GlobalSize(memory) / size_of::<T>();
+            let result = look(std::slice::from_raw_parts(start, count));
+            // It says "no error" as an error when nobody else has it locked.
+            let _ = GlobalUnlock(memory);
+            Some(result)
+        }
+    }
+
+    fn write<T: Copy>(&self, format: u32, contents: &[T]) -> Result<(), Error> {
+        let bytes = size_of_val(contents);
+        // SAFETY: the new memory has this size. The clipboard takes it, unless that fails.
+        unsafe {
+            let memory = GlobalAlloc(GMEM_MOVEABLE, bytes)?;
+            let start = GlobalLock(memory).cast::<T>();
+            if !start.is_null() {
+                copy_nonoverlapping(contents.as_ptr(), start, contents.len());
+                let _ = GlobalUnlock(memory);
+                if SetClipboardData(format, Some(HANDLE(memory.0))).is_ok() {
+                    return Ok(());
+                }
+            }
+            let error = Error::from_thread();
+            let _ = GlobalFree(Some(memory));
+            Err(error)
+        }
+    }
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        // SAFETY: it was opened by this thread.
+        let _ = unsafe { CloseClipboard() };
+    }
+}
+
+/// A window that nobody sees, because only a window can put something on the clipboard. It exists only
+/// for that moment: Windows would send it messages, and other programs would wait for the answers.
+struct Owner(HWND);
+
+impl Owner {
+    fn new() -> Result<Self, Error> {
+        // SAFETY: the class is one of Windows' own.
+        unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                PCWSTR::null(),
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+        }
+        .map(Self)
+    }
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        // SAFETY: this thread made it. What it put on the clipboard stays there.
+        let _ = unsafe { DestroyWindow(self.0) };
+    }
+}
+
+impl Clipboard for SystemClipboard {
+    fn number(&mut self) -> u32 {
+        number()
+    }
+
+    fn read(&mut self) -> Result<(Found, u32), Busy> {
+        let open = Open::new(None)?;
+        let found = if has(self.ours) {
+            Found::Ours
+        } else if self.is_private(&open) || !has(TEXT) {
+            Found::Nothing
+        } else {
+            open.read(TEXT, from_utf16).unwrap_or(Found::Nothing)
+        };
+        // Only now, because text that is made on demand changes it.
+        Ok((found, number()))
+    }
+
+    fn write(&mut self, text: &str, seen: u32) -> Result<u32, Busy> {
+        let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
+        let owner = Owner::new().map_err(|_| Busy)?;
+        let open = Open::new(Some(owner.0))?;
+        if number() != seen {
+            return Err(Busy);
+        }
+        // SAFETY: the clipboard is open.
+        unsafe { EmptyClipboard() }.map_err(|_| Busy)?;
+        // The mark first, so that the text is never there without it.
+        open.write(self.ours, &[1u8])
+            .and_then(|()| open.write(TEXT, &text))
+            .map_err(|_| Busy)?;
+        // Before it is closed, so that whatever somebody copies right after this is noticed.
+        Ok(number())
+    }
+}

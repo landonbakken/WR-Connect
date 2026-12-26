@@ -13,6 +13,7 @@ use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until, timeout};
+use wr_connect_protocol::clipboard::Clip;
 use wr_connect_protocol::handshake::{
     Answer, HostKey, Mismatch, Refused, Request, Versions, start_client,
 };
@@ -24,11 +25,14 @@ use wr_connect_protocol::sound::Packet;
 use wr_connect_protocol::video::{Frame, FrameInfo, MAX_FRAME_LEN, Ordered};
 use wr_connect_update::{VERSION, Version};
 
-use crate::tls::{SERVER_NAME, allow_streams, client_config, endpoint, exported};
+use crate::clipboard::{self, Uplink};
+use crate::tls::{
+    CLIENT_UNANSWERED, SERVER_NAME, allow_streams, client_config, endpoint, exported,
+};
 use crate::wire::{STEP, close, cut, ended, read, read_bytes, write, write_bytes};
 use crate::worker::{PreciseTimers, Worker, runtime};
 
-/// The most frames on their way at once, plus the cursor's stream. The host skips captures long
+/// The most frames on their way at once, plus the streams of the cursor and the clipboard. The host skips captures long
 /// before that.
 const STREAMS: u32 = 64;
 /// How many frames may wait for the decoder, half a second. If it is slower than that, everything
@@ -37,6 +41,8 @@ const FRAMES: usize = 30;
 /// How many packets of sound may wait for the player, a third of a second.
 const SOUNDS: usize = 32;
 const EVENTS: usize = 256;
+/// So long after the last of something copied, all of it has arrived.
+const CLIP_ARRIVED: Duration = Duration::from_secs(1);
 /// How often an unanswered keyframe request is repeated.
 const ASK_AGAIN: Duration = Duration::from_millis(250);
 /// How long the goodbye may take. Without it the host takes this computer for connected for 10
@@ -139,6 +145,10 @@ pub enum ClientEvent {
     Target {
         kbps: u32,
     },
+    /// Something was copied on the host. No more comes before [`Clips::taken`].
+    Clip(Clip),
+    /// There is room for the next [`Clips::send`].
+    ClipSent,
     /// Always the last one.
     Ended(Ended),
 }
@@ -163,6 +173,25 @@ struct Shared {
     input_waits: Notify,
     bitrate_kbps: watch::Sender<u32>,
     wants_keyframe: watch::Sender<bool>,
+    clips: mpsc::UnboundedSender<Clip>,
+    clip_taken: Notify,
+}
+
+/// For whoever takes care of the clipboard. It does not keep the connection open.
+#[derive(Clone)]
+pub struct Clips(Arc<Shared>);
+
+impl Clips {
+    /// Give the next one only after [`ClientEvent::ClipSent`]: nothing else limits how many wait.
+    pub fn send(&self, clip: Clip) {
+        // An error means that the connection is over.
+        let _ = self.0.clips.send(clip);
+    }
+
+    /// The last [`ClientEvent::Clip`] is done with.
+    pub fn taken(&self) {
+        self.0.clip_taken.notify_one();
+    }
 }
 
 impl Client {
@@ -180,6 +209,10 @@ impl Client {
     pub fn set_bitrate(&self, kbps: u32) {
         let kbps = kbps.clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS);
         self.shared.bitrate_kbps.send_replace(kbps);
+    }
+
+    pub fn clips(&self) -> Clips {
+        Clips(self.shared.clone())
     }
 
     pub fn round_trip(&self) -> Duration {
@@ -253,11 +286,14 @@ pub(crate) fn connect_as(
     })?;
     let (connection, send, receive) = checked?;
 
+    let (clips, clips_out) = mpsc::unbounded_channel();
     let shared = Arc::new(Shared {
         input: Mutex::default(),
         input_waits: Notify::new(),
         bitrate_kbps: watch::Sender::new(0),
         wants_keyframe: watch::Sender::new(false),
+        clips,
+        clip_taken: Notify::new(),
     });
     let (frames, video) = mpsc::channel(FRAMES);
     let (sounds, sound) = broadcast::channel(SOUNDS);
@@ -269,7 +305,9 @@ pub(crate) fn connect_as(
         sounds,
         events,
     };
-    let worker = Worker::start(runtime, |stop| session.run(endpoint, send, receive, stop));
+    let worker = Worker::start(runtime, |stop| {
+        session.run(endpoint, (send, receive), clips_out, stop)
+    });
     Ok(Connected {
         client: Client {
             shared: shared.clone(),
@@ -422,8 +460,8 @@ impl Session {
     async fn run(
         self,
         endpoint: Endpoint,
-        mut send: SendStream,
-        mut receive: RecvStream,
+        (mut send, mut receive): (SendStream, RecvStream),
+        mut clips: mpsc::UnboundedReceiver<Clip>,
         stop: Arc<Notify>,
     ) {
         let _timers = PreciseTimers::start();
@@ -431,7 +469,7 @@ impl Session {
             tokio::try_join!(
                 self.control_in(&mut receive),
                 async { self.control_out(&mut send).await.map_err(Ended::Lost) },
-                async { self.input_out().await.map_err(Ended::Lost) },
+                async { self.streams_out(&mut clips).await.map_err(Ended::Lost) },
                 async { self.streams_in().await.map_err(Ended::Lost) },
                 async { self.sound_in().await.map_err(Ended::Lost) },
             )
@@ -500,9 +538,38 @@ impl Session {
         }
     }
 
-    async fn input_out(&self) -> Broken {
-        let mut stream = self.connection.open_uni().await.map_err(ended)?;
-        stream.set_priority(3).map_err(cut)?;
+    async fn streams_out(&self, clips: &mut mpsc::UnboundedReceiver<Clip>) -> Broken {
+        // The host knows them by their order.
+        let input = self.connection.open_uni().await.map_err(ended)?;
+        input.set_priority(3).map_err(cut)?;
+        let clip = self.connection.open_uni().await.map_err(ended)?;
+        clip.set_priority(clipboard::PRIORITY).map_err(cut)?;
+        tokio::try_join!(self.input_out(input), self.clip_out(clip, clips)).map(|(never, _)| never)
+    }
+
+    async fn clip_out(
+        &self,
+        mut stream: SendStream,
+        clips: &mut mpsc::UnboundedReceiver<Clip>,
+    ) -> Broken {
+        // Every connection has one, because `client_config` says so.
+        let uplink = Uplink::of(&self.connection).ok_or("The connection is not set up right.")?;
+        loop {
+            let clip = match timeout(CLIP_ARRIVED, clips.recv()).await {
+                Ok(clip) => clip,
+                Err(_) => {
+                    self.connection.set_send_window(CLIENT_UNANSWERED);
+                    clips.recv().await
+                }
+            };
+            let clip = clip.ok_or("The connection is over.")?;
+            let has_room = |bytes| uplink.has_room(&self.connection, CLIENT_UNANSWERED, bytes);
+            clipboard::send(&mut stream, &clip, has_room).await?;
+            self.emit(ClientEvent::ClipSent).await;
+        }
+    }
+
+    async fn input_out(&self, mut stream: SendStream) -> Broken {
         loop {
             let queue = &self.shared.input;
             let next = queue.lock().unwrap_or_else(PoisonError::into_inner).pop();
@@ -525,7 +592,17 @@ impl Session {
 
     async fn streams_in(&self) -> Broken {
         let cursor = self.connection.accept_uni().await.map_err(ended)?;
-        tokio::try_join!(self.cursor_in(cursor), self.video_in()).map(|(never, _)| never)
+        let clip = self.connection.accept_uni().await.map_err(ended)?;
+        tokio::try_join!(self.cursor_in(cursor), self.clip_in(clip), self.video_in())
+            .map(|(never, ..)| never)
+    }
+
+    async fn clip_in(&self, mut stream: RecvStream) -> Broken {
+        loop {
+            let clip = read(&mut stream).await?;
+            self.emit(ClientEvent::Clip(clip)).await;
+            self.shared.clip_taken.notified().await;
+        }
     }
 
     async fn cursor_in(&self, mut stream: RecvStream) -> Broken {

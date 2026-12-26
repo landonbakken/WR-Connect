@@ -16,6 +16,7 @@ fn name(action: &Action) -> Option<String> {
     Some(match action {
         Action::StartHelper { run, session } => format!("start {run} in {session}"),
         Action::ToHelper(MainToHelper::Stop) => "stop".into(),
+        Action::ToHelper(MainToHelper::ClipNext { .. }) => return None,
         Action::ToHelper(_) => "helper".into(),
         Action::Kill { run } => format!("kill {run}"),
         Action::StartAgent { run, .. } => format!("start agent {run}"),

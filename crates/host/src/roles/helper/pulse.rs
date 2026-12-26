@@ -1,16 +1,16 @@
-//! Notices a sound thread that hangs in a driver call, or has panicked. Every time is passed in.
+//! Notices a thread for sound or the clipboard that hangs in a call, or has panicked. Every time is passed in.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-/// Clearly longer than any call of a device takes, also while one is changed. It is also the least
+/// Clearly longer than any call of a device or the clipboard takes, also while a device is changed. It is also the least
 /// time between two starts of the helper because of this.
 pub const HUNG_AFTER: Duration = Duration::from_secs(30);
 /// Longer between two looks means that this process, or the whole PC, was paused.
 const PAUSED: Duration = Duration::from_secs(5);
 
-/// The sound thread counts here while it works. Zero means that it only waits for main, which can
+/// The thread counts here while it works. Zero means that it only waits for main, which can
 /// take any time. One that has panicked stops counting.
 #[derive(Clone, Default)]
 pub struct Pulse(Arc<AtomicU64>);

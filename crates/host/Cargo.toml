@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+wr-connect-clipboard = { path = "../clipboard" }
 wr-connect-net = { path = "../net" }
 wr-connect-protocol = { path = "../protocol" }
 wr-connect-sound = { path = "../sound" }

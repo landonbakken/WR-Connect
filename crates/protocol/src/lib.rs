@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod clipboard;
 pub mod framing;
 pub mod handshake;
 pub mod messages;

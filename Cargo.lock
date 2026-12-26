@@ -1318,12 +1318,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "wr-connect-clipboard"
+version = "0.1.4"
+dependencies = [
+ "sha2",
+ "windows",
+ "wr-connect-protocol",
+]
+
+[[package]]
 name = "wr-connect-host"
 version = "0.1.4"
 dependencies = [
  "serde",
  "serde_json",
  "windows",
+ "wr-connect-clipboard",
  "wr-connect-net",
  "wr-connect-protocol",
  "wr-connect-sound",

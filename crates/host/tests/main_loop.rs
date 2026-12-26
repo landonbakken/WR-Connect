@@ -29,6 +29,8 @@ fn name(action: &Action) -> String {
         Action::ToHelper(message) => match message {
             MainToHelper::Begin { sound_kbps } => format!("helper: begin {sound_kbps}"),
             MainToHelper::SoundBitrate { kbps } => format!("helper: sound {kbps}"),
+            MainToHelper::ClipNext { id } => format!("helper: clip {id}"),
+            MainToHelper::Clip(_) => "helper: clip".into(),
             MainToHelper::End => "helper: end".into(),
             MainToHelper::Stop => "helper: stop".into(),
         },
@@ -37,6 +39,8 @@ fn name(action: &Action) -> String {
             MainToNetwork::Frame(frame) => format!("network: frame {}", frame.id),
             MainToNetwork::Cursor(_) => "network: cursor".into(),
             MainToNetwork::Sound(packet) => format!("network: sound {}", packet.number),
+            MainToNetwork::Clip(_) => "network: clip".into(),
+            MainToNetwork::ClipTaken => "network: clip taken".into(),
             MainToNetwork::Stats { encode_us } => format!("network: stats {encode_us}"),
             MainToNetwork::UpdateStatus(failure) => match failure {
                 Some(failure) => format!("network: rolled back {}", failure.reason),

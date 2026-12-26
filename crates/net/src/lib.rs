@@ -11,6 +11,7 @@
 //! | the first two-way one | client | 2 | the checks in [`wr_connect_protocol::handshake`], then `Opening` and `Welcome`, then control messages |
 //! | the first one-way one | client | 3 | `Input` |
 //! | the first one-way one | host | 1 | `Cursor` |
+//! | the second one-way one | each | the lowest | [`Clip`](wr_connect_protocol::clipboard::Clip) |
 //! | every later one-way one | host | -(frame ID) | one video frame, as in [`wr_connect_protocol::video`] |
 //!
 //! Datagrams from the host carry sound, as in [`wr_connect_protocol::sound`]. QUIC puts them into the
@@ -27,6 +28,7 @@
 //!   stay the same when a computer changes networks. On a LAN the client has to connect again.
 
 mod client;
+mod clipboard;
 mod host;
 mod rate;
 #[cfg(test)]
@@ -36,7 +38,7 @@ mod wire;
 mod worker;
 
 pub use client::{
-    Client, ClientEvent, ClientEvents, Connected, Ended, NotConnected, Sound, Video, connect,
+    Client, ClientEvent, ClientEvents, Clips, Connected, Ended, NotConnected, Sound, Video, connect,
 };
 pub use host::{Host, HostEvent, HostEvents};
 pub use rate::START_KBPS;

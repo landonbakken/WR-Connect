@@ -25,6 +25,7 @@ fn news_for_a_new_client() {
                     ClientEvent::Cursor(first) => cursor = Some(first),
                     ClientEvent::Stats { encode_us } => stats = Some(encode_us),
                     ClientEvent::Heartbeat { .. } | ClientEvent::Target { .. } => {}
+                    ClientEvent::Clip(_) | ClientEvent::ClipSent => panic!("nothing was copied"),
                     ClientEvent::Ended(ended) => panic!("{ended:?}"),
                 }
             }

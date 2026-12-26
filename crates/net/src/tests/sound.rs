@@ -5,7 +5,7 @@ use std::time::Instant;
 use wr_connect_protocol::sound::{HEADER_LEN, MAX_DATA_LEN, Packet, data_len};
 
 use super::link::Conditions;
-use super::simulation::run_playing;
+use super::simulation::{Also, run_with};
 use super::*;
 use crate::START_KBPS;
 use crate::rate::Rate;
@@ -22,7 +22,7 @@ fn packet(number: u32) -> Packet {
 /// percentile of its delay, the 95th of the video's, and the fewest pictures and the least video in
 /// one second. Times are in milliseconds.
 fn measure(conditions: Conditions) -> (usize, u128, u128, usize, u32) {
-    let seconds = &run_playing(&[(0.0, conditions)], 24, 7, true)[4..];
+    let seconds = &run_with(&[(0.0, conditions)], 24, 7, Also::Sound)[4..];
     let sorted = |mut all: Vec<u128>| {
         all.sort_unstable();
         all

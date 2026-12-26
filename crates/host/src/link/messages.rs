@@ -1,6 +1,7 @@
 //! What main and the other roles say to each other, one type for each direction.
 //!
-//! None of them has `Debug`: they hold the host key, keystrokes or pictures of the screen.
+//! None of them has `Debug`: they hold the host key, keystrokes, what was copied or pictures of
+//! the screen.
 
 use std::fmt;
 use std::net::SocketAddr;
@@ -8,6 +9,7 @@ use std::net::SocketAddr;
 use serde::de::{Error as _, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use wr_connect_protocol::clipboard::Clip;
 use wr_connect_protocol::framing::{Error, Message};
 use wr_connect_protocol::handshake::{HostKey, MAX_TEXT};
 use wr_connect_protocol::messages::{Cursor, Input, MAX_STAT_US, check_target};
@@ -36,6 +38,10 @@ pub enum MainToNetwork {
     Frame(Frame),
     Cursor(Cursor),
     Sound(Packet),
+    /// Something copied here. The next one only after `ClipSent`.
+    Clip(Clip),
+    /// The answer to each `NetworkToMain::Clip`.
+    ClipTaken,
     Stats {
         encode_us: u32,
     },
@@ -54,13 +60,14 @@ impl Message for MainToNetwork {
             Self::Frame(frame) => frame.check(),
             Self::Cursor(cursor) => cursor.check(),
             Self::Sound(packet) => packet.check(),
+            Self::Clip(clip) => clip.check(),
             Self::Stats { encode_us } => in_range(*encode_us <= MAX_STAT_US),
             Self::UpdateStatus(failure) => in_range(
                 failure
                     .as_ref()
                     .is_none_or(|failure| failure.reason.len() <= MAX_REASON_BYTES),
             ),
-            Self::Stop => Ok(()),
+            Self::ClipTaken | Self::Stop => Ok(()),
         }
     }
 }
@@ -85,6 +92,10 @@ pub enum NetworkToMain {
     FrameSent {
         id: u32,
     },
+    /// Something copied on the client. The next one comes only after `ClipTaken`.
+    Clip(Clip),
+    /// There is room for the next `MainToNetwork::Clip`.
+    ClipSent,
     Check,
     Retry,
     /// Something for the log.
@@ -100,12 +111,14 @@ impl Message for NetworkToMain {
         match self {
             Self::Input(input) => input.check(),
             Self::Bitrate { kbps } => check_target(*kbps),
+            Self::Clip(clip) => clip.check(),
             Self::Problem(text) => check_text(text),
             Self::Listening
             | Self::Connected
             | Self::Disconnected
             | Self::KeyframeRequest
             | Self::FrameSent { .. }
+            | Self::ClipSent
             | Self::Check
             | Self::Retry
             | Self::Alive => Ok(()),
@@ -182,6 +195,10 @@ pub enum MainToHelper {
     Begin { sound_kbps: u32 },
     /// How much sound to send from now on.
     SoundBitrate { kbps: u32 },
+    /// Permission to send one `Clip`, which must carry this ID.
+    ClipNext { id: u32 },
+    /// Something copied on the client. Answer each one with `ClipTaken`.
+    Clip(Clip),
     /// The client is gone.
     End,
     /// Exit.
@@ -196,7 +213,8 @@ impl Message for MainToHelper {
             Self::Begin { sound_kbps: kbps } | Self::SoundBitrate { kbps } => {
                 in_range([LOW_KBPS, FULL_KBPS].contains(kbps))
             }
-            Self::End | Self::Stop => Ok(()),
+            Self::Clip(clip) => clip.check(),
+            Self::ClipNext { .. } | Self::End | Self::Stop => Ok(()),
         }
     }
 }
@@ -207,6 +225,10 @@ impl Message for MainToHelper {
 pub enum HelperToMain {
     /// What the PC plays, between `Begin` and `End`.
     Sound(Packet),
+    /// Something copied here, with the ID of the `ClipNext` that it answers.
+    Clip { id: u32, clip: Clip },
+    /// The last `MainToHelper::Clip` is done with.
+    ClipTaken,
     /// Something for the log.
     Problem(String),
     /// Every second, from the loop that does the work, so that a hang shows.
@@ -219,8 +241,9 @@ impl Message for HelperToMain {
     fn check(&self) -> Result<(), Error> {
         match self {
             Self::Sound(packet) => packet.check(),
+            Self::Clip { clip, .. } => clip.check(),
             Self::Problem(text) => check_text(text),
-            Self::Alive => Ok(()),
+            Self::ClipTaken | Self::Alive => Ok(()),
         }
     }
 }

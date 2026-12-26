@@ -18,6 +18,7 @@ use tokio::runtime::Builder;
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, Sleep, interval, sleep, sleep_until};
+use wr_connect_protocol::clipboard::{Clip, MAX_PIECE_LEN, MAX_TEXT_LEN};
 use wr_connect_protocol::messages::{Cursor, HostControl, Input, Place};
 use wr_connect_protocol::sound::{FULL_KBPS, Packet, data_len, kbps_beside};
 use wr_connect_protocol::video::{Frame, FrameInfo, HEADER_LEN, Ordered};
@@ -27,8 +28,9 @@ use super::link::{Conditions, Link};
 use super::{Request, frame, key};
 use crate::START_KBPS;
 use crate::client::check;
+use crate::clipboard::{self, Uplink};
 use crate::host::{HostEvent, parts, serve};
-use crate::tls::server_config;
+use crate::tls::{CLIENT_UNANSWERED, server_config};
 use crate::wire::{read, write};
 
 /// Only names. There are no real sockets.
@@ -134,34 +136,54 @@ pub struct Second {
     pub input: u128,
     /// From when each packet of sound was played on the host until it arrived.
     pub sound: Vec<u128>,
+    /// How much of what was copied arrived at the client, and at the host.
+    pub copied: [usize; 2],
+}
+
+/// What there is besides video, the cursor and input.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Also {
+    Nothing,
+    Sound,
+    /// Sound, and at [`COPIED_AT`] the longest text is copied on both sides.
+    SoundAndText,
+}
+
+pub const COPIED_AT: usize = 8;
+
+/// The longest text, as the messages that carry it.
+fn text() -> impl Iterator<Item = Clip> {
+    let piece = Clip::Piece(vec![0x5A; MAX_PIECE_LEN]);
+    let length = MAX_TEXT_LEN as u32;
+    let pieces = std::iter::repeat_n(piece, MAX_TEXT_LEN.div_ceil(MAX_PIECE_LEN));
+    std::iter::once(Clip::Text { length }).chain(pieces)
 }
 
 /// Connects under the first conditions, which change at the times given in seconds, and returns
 /// what happened in each second.
 pub fn run(script: &[(f64, Conditions)], seconds: usize, seed: u64) -> Vec<Second> {
-    run_playing(script, seconds, seed, false)
+    run_with(script, seconds, seed, Also::Nothing)
 }
 
-/// The same, and the host plays sound if `playing`.
-pub fn run_playing(
+pub fn run_with(
     script: &[(f64, Conditions)],
     seconds: usize,
     seed: u64,
-    playing: bool,
+    also: Also,
 ) -> Vec<Second> {
     let runtime = Builder::new_current_thread()
         .enable_all()
         .start_paused(true)
         .build()
         .unwrap();
-    runtime.block_on(play(script.to_vec(), seconds, seed, playing))
+    runtime.block_on(play(script.to_vec(), seconds, seed, also))
 }
 
 async fn play(
     script: Vec<(f64, Conditions)>,
     seconds: usize,
     seed: u64,
-    playing: bool,
+    also: Also,
 ) -> Vec<Second> {
     let now = Instant::now().into_std();
     let way = |seed| Arc::new(Mutex::new(Link::new(script[0].1, seed, now)));
@@ -220,7 +242,7 @@ async fn play(
         }
     });
     let video_kbps = Arc::new(AtomicU32::new(START_KBPS));
-    if playing {
+    if also != Also::Nothing {
         let (told, video_kbps) = (told.clone(), video_kbps.clone());
         tokio::spawn(async move {
             let (mut every, mut kbps) = (interval(Duration::from_millis(10)), FULL_KBPS);
@@ -244,6 +266,14 @@ async fn play(
     }
     // The host's agent and main.
     let noted = note.clone();
+    let mut copied = (also == Also::SoundAndText).then(text);
+    if let Some(copied) = &mut copied {
+        let (told, first) = (told.clone(), copied.next().unwrap());
+        tokio::spawn(async move {
+            sleep_until(start + Duration::from_secs(COPIED_AT as u64)).await;
+            let _ = told.clip.send((1, first));
+        });
+    }
     tokio::spawn(async move {
         let (mut kbps, mut size, mut id, mut captured) = (START_KBPS, 0, 0, None);
         loop {
@@ -255,8 +285,22 @@ async fn play(
                     false
                 }
                 HostEvent::Input(Input::MouseMove { x, .. }) => {
-                    let late = since(u64::from(x));
+                    // It starts at 0 again every 65 s.
+                    let late = u128::from((since(0) as u16).wrapping_sub(x));
                     noted(&mut |second| second.input = second.input.max(late));
+                    false
+                }
+                HostEvent::Clip(clip) => {
+                    if let Clip::Piece(piece) = clip {
+                        noted(&mut |second| second.copied[1] += piece.len());
+                    }
+                    told.clip_taken.notify_one();
+                    false
+                }
+                HostEvent::ClipSent => {
+                    if let Some(clip) = copied.as_mut().unwrap().next() {
+                        let _ = told.clip.send((1, clip));
+                    }
                     false
                 }
                 HostEvent::Connected | HostEvent::FrameSent { .. } => true,
@@ -305,7 +349,33 @@ async fn play(
             sleep(Duration::from_millis(100)).await;
         }
     });
+    let mut clip = connection.open_uni().await.unwrap();
+    clip.set_priority(clipboard::PRIORITY).unwrap();
+    if also == Also::SoundAndText {
+        let connection = connection.clone();
+        tokio::spawn(async move {
+            let uplink = Uplink::of(&connection).unwrap();
+            sleep_until(start + Duration::from_secs(COPIED_AT as u64)).await;
+            for message in text() {
+                let has_room = |bytes| uplink.has_room(&connection, CLIENT_UNANSWERED, bytes);
+                clipboard::send(&mut clip, &message, has_room)
+                    .await
+                    .unwrap();
+            }
+            // Dropping it would end it.
+            std::future::pending::<()>().await;
+        });
+    }
     let mut cursor = connection.accept_uni().await.unwrap();
+    let mut clip = connection.accept_uni().await.unwrap();
+    let noted = note.clone();
+    tokio::spawn(async move {
+        while let Ok(message) = read(&mut clip).await {
+            if let Clip::Piece(piece) = message {
+                noted(&mut |second| second.copied[0] += piece.len());
+            }
+        }
+    });
     let noted = note.clone();
     tokio::spawn(async move {
         while let Ok(cursor) = read(&mut cursor).await {

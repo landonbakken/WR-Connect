@@ -13,6 +13,10 @@
 //! Sound comes from the user helper as it is played, and goes on at once. Whoever does the actions
 //! throws it away when the network process is slow, so it does not queue up either.
 //!
+//! What is copied goes between the user helper and the network process in small pieces, in both
+//! directions one at a time. Those from the helper need permission like video, and the client's
+//! network process sends the next one when main says that the last one was taken.
+//!
 //! No failure of another role ends main, because the keeper would take that for a bad release.
 
 use std::net::SocketAddr;
@@ -136,6 +140,8 @@ pub struct MainLoop {
     last_run: u32,
     /// The newest frame ID.
     last_frame: u32,
+    /// The same for what is copied.
+    last_clip: u32,
     /// When the keeper last heard from us. `None` before `READY`.
     told: Option<Instant>,
     last_event: Instant,
@@ -157,6 +163,9 @@ struct Session {
     /// The packets of sound since then, for less than a second.
     sound: (Instant, u32),
     permit: Permit,
+    clip_permit: Permit,
+    /// The helper has not taken the last piece from the client yet.
+    clip_arriving: bool,
     counts: Counts,
 }
 
@@ -191,13 +200,14 @@ impl Counts {
     }
 }
 
-/// Who has the one permission to send a frame, and for which ID.
+/// Who has the one permission to send a frame, or a piece of what was copied, and for which ID.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Permit {
-    /// Nobody, because there is no agent.
+    /// Nobody, because the process that would get it is not there.
     Free,
-    Agent(u32),
-    /// The network process is still sending the frame.
+    /// The agent or the user helper.
+    Given(u32),
+    /// The network process is still sending what came for it.
     Network(u32),
 }
 
@@ -212,6 +222,7 @@ impl MainLoop {
             rolled_back: None,
             last_run: 0,
             last_frame: 0,
+            last_clip: 0,
             told: None,
             last_event: now,
             said: Vec::new(),
@@ -276,6 +287,7 @@ impl MainLoop {
             // who is signed in.
             Event::SignedOut { run } if self.helper.running() == Some(run) => {
                 self.helper.signed_out(run, now, &mut self.actions);
+                self.helper_gone();
                 self.user = None;
             }
             Event::SignedOut { run } => {
@@ -295,7 +307,9 @@ impl MainLoop {
         if self.agent.ended(run, why, now, &mut self.actions) {
             self.agent_gone();
         }
-        self.helper.ended(run, why, now, &mut self.actions);
+        if self.helper.ended(run, why, now, &mut self.actions) {
+            self.helper_gone();
+        }
     }
 
     fn heard_network(&mut self, message: NetworkToMain, now: Instant) {
@@ -312,6 +326,8 @@ impl MainLoop {
                     sound_kbps: FULL_KBPS,
                     sound: (now, 0),
                     permit: Permit::Free,
+                    clip_permit: Permit::Free,
+                    clip_arriving: false,
                     counts: Counts::new(now),
                 });
                 // Whatever is wrong matters for this client too.
@@ -351,6 +367,27 @@ impl MainLoop {
                     self.permit_next();
                 }
             }
+            NetworkToMain::ClipSent => {
+                if let Some(session) = &mut self.session
+                    && matches!(session.clip_permit, Permit::Network(_))
+                {
+                    session.clip_permit = Permit::Free;
+                    self.permit_clip();
+                }
+            }
+            NetworkToMain::Clip(clip) => {
+                if let Some(session) = &mut self.session
+                    // It knows that it has to wait.
+                    && !session.clip_arriving
+                {
+                    if self.helper.running().is_some() {
+                        session.clip_arriving = true;
+                        self.tell_helper(MainToHelper::Clip(clip));
+                    } else {
+                        self.pass_to_client(MainToNetwork::ClipTaken);
+                    }
+                }
+            }
         }
     }
 
@@ -379,6 +416,23 @@ impl MainLoop {
                 }
             }
             HelperToMain::Sound(packet) => self.sound(packet, now),
+            HelperToMain::Clip { id, clip } => {
+                if let Some(session) = &mut self.session
+                    && session.clip_permit == Permit::Given(id)
+                {
+                    session.clip_permit = Permit::Network(id);
+                    self.pass_to_client(MainToNetwork::Clip(clip));
+                }
+            }
+            HelperToMain::ClipTaken => self.clip_taken(),
+        }
+    }
+
+    fn clip_taken(&mut self) {
+        if let Some(session) = &mut self.session
+            && std::mem::take(&mut session.clip_arriving)
+        {
+            self.pass_to_client(MainToNetwork::ClipTaken);
         }
     }
 
@@ -397,7 +451,7 @@ impl MainLoop {
 
     fn frame(&mut self, frame: Frame) {
         if let Some(session) = &mut self.session
-            && session.permit == Permit::Agent(frame.id)
+            && session.permit == Permit::Given(frame.id)
         {
             session.permit = Permit::Network(frame.id);
             session.counts.frames += 1;
@@ -436,6 +490,19 @@ impl MainLoop {
         if let Some(session) = &self.session {
             let sound_kbps = session.sound_kbps;
             self.tell_helper(MainToHelper::Begin { sound_kbps });
+            self.permit_clip();
+        }
+    }
+
+    fn permit_clip(&mut self) {
+        if let Some(session) = &mut self.session
+            && session.clip_permit == Permit::Free
+            && self.helper.running().is_some()
+        {
+            self.last_clip = self.last_clip.wrapping_add(1);
+            let id = self.last_clip;
+            session.clip_permit = Permit::Given(id);
+            self.tell_helper(MainToHelper::ClipNext { id });
         }
     }
 
@@ -455,7 +522,7 @@ impl MainLoop {
         {
             self.last_frame = self.last_frame.wrapping_add(1);
             let id = self.last_frame;
-            session.permit = Permit::Agent(id);
+            session.permit = Permit::Given(id);
             self.tell_agent(MainToAgent::SendNext { id });
         }
     }
@@ -473,10 +540,20 @@ impl MainLoop {
     /// The permission is lost with the agent, but not while the network process has the frame.
     fn agent_gone(&mut self) {
         if let Some(session) = &mut self.session
-            && matches!(session.permit, Permit::Agent(_))
+            && matches!(session.permit, Permit::Given(_))
         {
             session.permit = Permit::Free;
         }
+    }
+
+    /// The same for the helper, which also takes nothing any more.
+    fn helper_gone(&mut self) {
+        if let Some(session) = &mut self.session
+            && matches!(session.clip_permit, Permit::Given(_))
+        {
+            session.clip_permit = Permit::Free;
+        }
+        self.clip_taken();
     }
 
     fn report(&mut self, now: Instant) {
@@ -590,8 +667,11 @@ impl MainLoop {
                     self.actions.push(Action::StartHelper { run, session });
                     self.begin_helper();
                 }
-                Change::Leaving => self.actions.push(Action::ToHelper(MainToHelper::Stop)),
-                Change::Failed => {}
+                Change::Leaving => {
+                    self.actions.push(Action::ToHelper(MainToHelper::Stop));
+                    self.helper_gone();
+                }
+                Change::Failed => self.helper_gone(),
             }
         }
         if self.stopping && self.network.is_down() && self.agent.is_down() && self.helper.is_down()

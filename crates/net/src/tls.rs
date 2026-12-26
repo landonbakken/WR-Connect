@@ -6,7 +6,6 @@ use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
 
-use quinn::congestion::NewRenoConfig;
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{
     ClientConfig, Connection, Endpoint, EndpointConfig, IdleTimeout, ServerConfig, TokioRuntime,
@@ -21,6 +20,7 @@ use rustls::version::TLS13;
 use rustls::{DigitallySignedStruct, Error, PeerIncompatible, SignatureScheme};
 use socket2::{Domain, Protocol, Socket, Type};
 
+use crate::clipboard::UplinkFactory;
 use crate::rate;
 use wr_connect_protocol::handshake::{ALPN, EXPORTED_BYTES, EXPORTER_LABEL};
 
@@ -33,11 +33,11 @@ const SILENT_FOR: Duration = Duration::from_secs(10);
 const PACKET: u16 = 1232;
 /// The usual 64 KiB overflow when a keyframe arrives. Linux may allow less than this.
 const SOCKET_BUFFER: usize = 4 * 1024 * 1024;
-/// The most that a client may have on its way to the host, whose messages are all small.
+/// The most that a client may have on its way to the host on one stream. Its messages are all small.
 const CLIENT_WINDOW: u32 = 64 * 1024;
-/// The most that the client has on its way without an answer. Beyond this input waits in its
-/// queue, where a newer mouse move replaces an older one.
-const CLIENT_UNANSWERED: u64 = 4 * 1024;
+/// The most that the client has on its way without an answer, besides what it copied. Beyond this
+/// input waits in its queue, where a newer mouse move replaces an older one.
+pub const CLIENT_UNANSWERED: u64 = 4 * 1024;
 /// How much sound may wait in QUIC on the host, with 32 bytes that it counts for each packet: about
 /// 40 ms, or twice that on a slow connection. After that the oldest is thrown away.
 const SOUND_WAITS: usize = 1000;
@@ -95,7 +95,8 @@ pub fn server_config() -> Result<ServerConfig, String> {
         .congestion_controller_factory(Arc::new(rate::Factory))
         .max_concurrent_bidi_streams(1u32.into())
         .stream_receive_window(CLIENT_WINDOW.into())
-        .receive_window(CLIENT_WINDOW.into())
+        // Enough for all three, so that one that nobody reads for now cannot stop the input.
+        .receive_window((3 * CLIENT_WINDOW).into())
         // QUIC sends none if it takes none. quinn-proto counts each datagram as its length and 32
         // bytes more against this, so every one is too big and ends the connection, even an empty
         // one. `tests/datagrams.rs` checks that.
@@ -123,11 +124,8 @@ pub fn client_config() -> Result<ClientConfig, String> {
     tls.enable_sni = false;
 
     let mut transport = transport();
-    // It never slows down for a lost packet, and `CLIENT_UNANSWERED` keeps it from sending much.
-    let mut control = NewRenoConfig::default();
-    control.loss_reduction_factor(1.0);
     transport
-        .congestion_controller_factory(Arc::new(control))
+        .congestion_controller_factory(Arc::new(UplinkFactory))
         .max_concurrent_bidi_streams(0u32.into())
         .send_window(CLIENT_UNANSWERED)
         .datagram_receive_buffer_size(Some(SOUND_ARRIVES));
