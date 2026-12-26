@@ -9,7 +9,7 @@ mod system;
 use std::io::{BufRead, Write};
 use std::process::ExitCode;
 use wr_connect_host::args::{self, After, Command, Request};
-use wr_connect_host::{run, smart_app_control};
+use wr_connect_host::{firewall, key, run, smart_app_control};
 use wr_connect_update::contract::ALIVE_EVERY;
 use wr_connect_update::{Outcome, PRODUCT};
 
@@ -93,6 +93,7 @@ fn perform(command: Command, silent: bool) -> Outcome<()> {
         Command::Install => install(silent),
         Command::Uninstall => uninstall(silent),
         Command::Status => machine::status(),
+        Command::ShowKey => show_key(),
         Command::Proof => proof::run(),
         Command::ProofReport => proof::report(),
         Command::ProofRemove => proof::remove(),
@@ -153,18 +154,33 @@ fn uninstall(silent: bool) -> Outcome<()> {
     println!("Removing. This takes up to two minutes.");
     wr_connect_host::install::uninstall(&mut machine)?;
     println!("Removed: the service, the program folder and the data folder.");
+    // Last, because a host that still ran could add it again.
+    let rule = firewall::remove();
     machine::print_what_remains();
+    rule
+}
+
+/// The only place that prints the key. It is never logged.
+fn show_key() -> Outcome<()> {
+    let folder = key::data_folder(&machine::layout()?)?;
+    let found = key::load_or_create(&folder, key::PERMISSIONS)?;
+    if found.is_new {
+        println!("This PC had no host key yet, so a new one was made.");
+    }
+    println!("The host key of this PC:\n\n  {}\n", found.key.to_text());
+    println!("Enter it in {PRODUCT} on each computer that may control this PC. Keep it secret.");
     Ok(())
 }
 
 fn menu() -> u8 {
-    const CHOICES: [(&str, Command); 6] = [
+    const CHOICES: [(&str, Command); 7] = [
         ("Install or repair", Command::Install),
         ("Status", Command::Status),
         ("Run the screen proof", Command::Proof),
         ("Show proof report and the steps left", Command::ProofReport),
         ("Remove the proof", Command::ProofRemove),
         ("Uninstall", Command::Uninstall),
+        ("Show the host key", Command::ShowKey),
     ];
     loop {
         println!("\n{}\n", wr_connect_update::title("host"));

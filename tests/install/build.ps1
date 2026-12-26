@@ -8,7 +8,7 @@
 #   fast\host-0.1.0.exe  fast\host-0.1.1.exe    short times
 #   real\host-0.1.0.exe  real\host-0.1.2.exe    the shipped times
 #   and the keeper inside each, as keeper-<version>.exe
-#   stand-in.exe  publish.exe  console-keeper.exe  main.testkey  backup.testkey
+#   stand-in.exe  publish.exe  console-keeper.exe  firewall-rule.exe  main.testkey  backup.testkey
 param(
     [Parameter(Mandatory)][string]$Work,
     # Only the fast programs, for selftest.ps1.
@@ -141,9 +141,12 @@ try {
     $Fast = New-Checkout 'fast' ($TestSource + $ShortTimes)
     Invoke-Build $Fast "$Fast\proof\Cargo.toml" 'wr-connect-proof'
     Build-Hosts $Fast "$Programs\fast" '0.1.0', '0.1.1'
-    # After the hosts, because these are not part of a release.
+    # After the hosts, because these are not part of a release. One uses the host's own code, which
+    # as a release would have to contain the keeper and the proof.
+    $env:WR_CONNECT_RELEASE = $null
     Invoke-Build $Fast "$Fast\tests\install\tools\Cargo.toml" 'wr-connect-install-test'
-    foreach ($Name in 'stand-in', 'publish', 'console-keeper') {
+    $env:WR_CONNECT_RELEASE = '1'
+    foreach ($Name in 'stand-in', 'publish', 'console-keeper', 'firewall-rule') {
         Copy-Item "$Built\$Name.exe" $Programs
     }
     Copy-Item "$Fast\crates\release\tests\keys\*.testkey" $Programs

@@ -78,6 +78,57 @@ $Code = Invoke-Checks 'Install, update and uninstall' {
         }
         Assert-That (-not $Problems) ($Problems -join '; ')
     }
+    Invoke-Check 'show-key makes the host key once, and only administrators can read it' {
+        $Exe = "$Programs\fast\host-0.1.0.exe"
+        $KeyFile = "$DataFolder\host.key"
+        Assert-That (-not (Test-Path $KeyFile)) 'There is a key before anything asked for one.'
+        $First = Invoke-Program $Exe 'show-key'
+        Assert-Equal $First.Code 0 'The exit code'
+        $Key = [IO.File]::ReadAllText($KeyFile)
+        # The key itself is never written to the output of this test.
+        Assert-That ($Key -match '^[0-9a-f]{8}( [0-9a-f]{8}){8}$') 'The file does not hold a key.'
+        Assert-That ($First.Text.Contains($Key) -and $First.Text.Contains('a new one was made')) 'It does not show the new key.'
+        $Second = Invoke-Program $Exe 'show-key'
+        Assert-That ($Second.Text.Contains($Key) -and -not $Second.Text.Contains('a new one was made')) 'It does not show the same key again.'
+        Assert-That (-not (Test-Path "$KeyFile.new")) 'The temporary file is still there.'
+        Assert-That (Get-Acl $KeyFile).AreAccessRulesProtected 'The key takes permissions from its folder.'
+        Assert-Permissions $DataFolder $false
+        foreach ($Action in 'read', 'write to') { Assert-Equal (Invoke-AsUser $Action $KeyFile) 'denied' "A normal user trying to $Action the key" }
+    }
+    Invoke-Check 'the firewall rule is added once, repaired, and never doubled' {
+        # The host does not add its rule at start yet, so a test program calls the same code.
+        $HostExe = "$ProgramFolder\versions\0.1.0\wr-connect-host.exe"
+        $Name = 'WR-Connect (UDP-In)'
+        $Policy = New-Object -ComObject HNetCfg.FwPolicy2
+        $Others = @($Policy.Rules | Where-Object Name -ne $Name).Count
+        $Ours = { @($Policy.Rules | Where-Object Name -eq $Name) }
+        $Ensure = {
+            param([string]$Expected, [string]$Words = '')
+            $Done = Invoke-Program "$Programs\firewall-rule.exe" "`"$HostExe`" 47850 $Words"
+            Assert-Equal $Done.Code 0 "The exit code ($($Done.Text))"
+            Assert-Equal ($Done.Text -split '\r?\n')[0] $Expected 'What it did'
+            Assert-Equal @(& $Ours).Count 1 'The number of rules'
+        }
+        & $Ensure 'changed'
+        & $Ensure 'unchanged'
+        $Rule = @(& $Ours)[0]
+        Assert-Equal $Rule.ApplicationName $HostExe 'The program'
+        Assert-Equal "$($Rule.Protocol) $($Rule.LocalPorts) $($Rule.Direction) $($Rule.Action) $($Rule.Enabled) $($Rule.Profiles)" '17 47850 1 1 True 2147483647' 'The rule'
+        Assert-Equal $Rule.RemoteAddresses '100.64.0.0/255.192.0.0' 'The remote addresses'
+        $Rule.RemoteAddresses = '*'
+        & $Ensure 'changed'
+        & $Ensure 'unchanged'
+        $Twin = New-Object -ComObject HNetCfg.FwRule
+        $Twin.Name = $Name
+        $Policy.Rules.Add($Twin)
+        Assert-Equal @(& $Ours).Count 2 'The number of rules with a second one'
+        & $Ensure 'changed'
+        & $Ensure 'changed' 'lan'
+        & $Ensure 'unchanged' 'lan'
+        # Left there for the uninstaller.
+        & $Ensure 'changed'
+        Assert-Equal @($Policy.Rules | Where-Object Name -ne $Name).Count $Others 'The number of other rules'
+    }
     Invoke-Check '0.1.0 is proven' { [void](Wait-Log 0 (Get-Text Works '0.1.0') 60); Assert-State '0.1.0' '' '0.1.0' }
 
     Invoke-Check 'the download helper has almost no rights, and the keeper and host are SYSTEM' {
@@ -149,7 +200,11 @@ $Code = Invoke-Checks 'Install, update and uninstall' {
         Assert-That $Done.Text.Contains('run Uninstall from that copy') 'It does not say what to do.'
         Assert-Service
     }
-    Invoke-Check 'uninstall removes the service, both folders and every program' { [void](Uninstall-Host); Assert-Gone }
+    Invoke-Check 'uninstall removes the service, both folders, every program and the firewall rule' {
+        [void](Uninstall-Host)
+        Assert-Gone
+        Assert-Equal @((New-Object -ComObject HNetCfg.FwPolicy2).Rules | Where-Object Name -like '*WR-Connect*').Count 0 'The number of firewall rules'
+    }
     Invoke-Check 'nothing else on the PC was changed' {
         $After = @(Get-Surroundings)
         $Other = @(Compare-Object $Before $After | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" })
