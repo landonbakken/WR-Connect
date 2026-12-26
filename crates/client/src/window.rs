@@ -1,4 +1,4 @@
-//! The window that shows the pictures.
+//! The window that shows the pictures, with the host's cursor as its mouse cursor.
 //!
 //! The decoding thread hands pictures over through a slot that holds only the newest one, so a
 //! slow window skips pictures and never falls behind. The window must be on the main thread.
@@ -8,12 +8,15 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use sdl3::event::{Event, WindowEvent};
-use sdl3::pixels::Color;
+use sdl3::mouse as mouse_util;
+use sdl3::pixels::{Color, PixelFormat};
 use sdl3::render::{WindowCanvas, create_renderer};
 use sdl3::surface::Surface;
-use sdl3::sys::{pixels, properties, rect, render};
+use sdl3::sys::{mouse, pixels, properties, rect, render, surface};
 use sdl3::{EventPump, Sdl};
+use wr_connect_protocol::messages::Cursor;
 
+use crate::cursor::{self, CursorReceiver, CursorSender, HostCursor, Image, Shown, Sizes};
 use crate::letterbox::Letterbox;
 use crate::picture::Picture;
 
@@ -200,10 +203,129 @@ impl Drop for Texture {
     }
 }
 
+fn to_surface(image: &Image) -> Result<Surface<'static>, String> {
+    let failed = |e: &dyn std::fmt::Display| format!("Could not make the cursor: {e}");
+    // Red, green, blue and alpha, in that order in memory.
+    let mut surface =
+        Surface::new(image.width, image.height, PixelFormat::RGBA32).map_err(|e| failed(&e))?;
+    let pitch = surface.pitch() as usize;
+    surface.with_lock_mut(|to| {
+        let rows = image.rgba.chunks_exact(image.width as usize * 4);
+        for (to, from) in to.chunks_mut(pitch).zip(rows) {
+            to[..from.len()].copy_from_slice(from);
+        }
+    });
+    Ok(surface)
+}
+
+/// An SDL cursor made from the host's shape.
+fn build(host: &HostCursor, sizes: Sizes) -> Result<mouse_util::Cursor, String> {
+    let broken = || "Could not make the cursor: its shape or size is wrong.".to_owned();
+    let shape = host.shape().ok_or_else(broken)?;
+    let resized = |(width, height)| cursor::resize(shape, width, height).ok_or_else(broken);
+    let base = resized(sizes.points)?;
+    let main = to_surface(&base)?;
+    // Where a point is several pixels, SDL takes the sharper one from here.
+    if sizes.pixels != sizes.points {
+        let sharp = to_surface(&resized(sizes.pixels)?)?;
+        // SAFETY: both are alive, and the first takes its own reference to the second.
+        unsafe { surface::SDL_AddSurfaceAlternateImage(main.raw(), sharp.raw()) };
+    }
+    mouse_util::Cursor::from_surface(&main, base.hot_x as i32, base.hot_y as i32)
+        .map_err(|e| format!("Could not make the cursor: {e}"))
+}
+
+/// The mouse cursor over the window.
+struct Pointer {
+    host: HostCursor,
+    messages: CursorReceiver,
+    sender: CursorSender,
+    /// The host's shape as made last, with the version and sizes it was made from. It is kept
+    /// while another cursor shows.
+    built: Option<((u64, Sizes), mouse_util::Cursor)>,
+    /// What could not be made, so that it is not tried again at every mouse move.
+    failed: Option<(u64, Sizes)>,
+    /// The mouse in window points, or `None` outside the window.
+    at: Option<(f32, f32)>,
+    shown: Shown,
+}
+
+impl Pointer {
+    fn new(messages: CursorReceiver, sender: CursorSender) -> Self {
+        Self {
+            host: HostCursor::default(),
+            messages,
+            sender,
+            built: None,
+            failed: None,
+            at: None,
+            shown: Shown::Arrow,
+        }
+    }
+
+    /// Makes the mouse cursor what it should be now. `sizes` is `None` before the first
+    /// picture, and `over` says whether the mouse is on the picture. If the shape cannot be made,
+    /// the one before stays.
+    fn show(&mut self, over: bool, sizes: Option<Sizes>) -> Result<(), String> {
+        let mut wanted = self.host.choose(over);
+        let mut result = Ok(());
+        let mut changed = false;
+        if let (Shown::Host, Some(sizes)) = (wanted, sizes) {
+            let key = (self.host.version(), sizes);
+            if self.built.as_ref().map(|built| built.0) != Some(key) && self.failed != Some(key) {
+                match build(&self.host, sizes) {
+                    Ok(made) => {
+                        // Set before the old one is destroyed.
+                        made.set();
+                        self.built = Some((key, made));
+                        changed = true;
+                    }
+                    Err(why) => {
+                        self.failed = Some(key);
+                        result = Err(why);
+                    }
+                }
+            }
+        }
+        if wanted == Shown::Host && self.built.is_none() {
+            wanted = Shown::Arrow;
+        }
+        if wanted != self.shown || changed {
+            match (&self.built, wanted) {
+                (Some((_, host)), Shown::Host) => host.set(),
+                // SAFETY: SDL owns its default cursor.
+                _ => unsafe {
+                    mouse::SDL_SetCursor(mouse::SDL_GetDefaultCursor());
+                },
+            }
+            // SAFETY: they only change whether SDL draws the cursor.
+            unsafe {
+                if wanted == Shown::Nothing {
+                    mouse::SDL_HideCursor();
+                } else {
+                    mouse::SDL_ShowCursor();
+                }
+            }
+            self.shown = wanted;
+        }
+        result
+    }
+}
+
+impl Drop for Pointer {
+    fn drop(&mut self) {
+        if self.shown == Shown::Nothing {
+            // SAFETY: it only shows the cursor again.
+            unsafe { mouse::SDL_ShowCursor() };
+        }
+    }
+}
+
 /// The client's window.
 pub struct Window {
-    // Before `canvas`, so it is dropped before its renderer.
+    // Before `canvas`, so they are dropped before the renderer and the video system.
     texture: Option<Texture>,
+    pointer: Pointer,
     canvas: WindowCanvas,
     events: EventPump,
     pictures: PictureReceiver,
@@ -241,20 +363,26 @@ impl Window {
         unsafe { render::SDL_SetRenderVSync(canvas.raw(), 0) };
         let events = sdl.event_pump().map_err(|e| failed("start events", &e))?;
 
-        let sender = subsystem.event_sender();
-        let (pictures_in, pictures) = slot(move || {
-            let event = Event::User {
-                timestamp: 0,
-                window_id: 0,
-                type_: wake,
-                code: 0,
-                data1: ptr::null_mut(),
-                data2: ptr::null_mut(),
-            };
-            sender.push_event(event).is_ok()
-        });
+        // What another thread calls to make `wait` look in the slots.
+        let waker = || {
+            let sender = subsystem.event_sender();
+            move || {
+                let event = Event::User {
+                    timestamp: 0,
+                    window_id: 0,
+                    type_: wake,
+                    code: 0,
+                    data1: ptr::null_mut(),
+                    data2: ptr::null_mut(),
+                };
+                sender.push_event(event).is_ok()
+            }
+        };
+        let (pictures_in, pictures) = slot(waker());
+        let (cursor_in, cursors) = cursor::slot(waker());
         let window = Self {
             texture: None,
+            pointer: Pointer::new(cursors, cursor_in),
             canvas,
             events,
             pictures,
@@ -272,6 +400,51 @@ impl Window {
         let Some(event) = self.events.wait_event_timeout(timeout) else {
             return Ok(None);
         };
+        let event = self.handle(event)?;
+        // A cursor that cannot be made leaves the one before, which must not end the session.
+        let _ = self.show_cursor();
+        Ok(event)
+    }
+
+    /// Shows the host's cursor, or hides it. Shape and place may come in any order. An error
+    /// leaves the cursor that was there.
+    pub fn set_cursor(&mut self, cursor: &Cursor) -> Result<(), String> {
+        self.pointer.host.set(cursor)?;
+        self.show_cursor()
+    }
+
+    /// The end that another thread sends the cursor to, instead of calling `set_cursor`.
+    pub fn cursor_sender(&self) -> CursorSender {
+        self.pointer.sender.clone()
+    }
+
+    /// What the mouse cursor is over this window now.
+    pub fn cursor_shown(&self) -> Shown {
+        self.pointer.shown
+    }
+
+    /// Makes the mouse cursor match the host's, the mouse's place and the picture's scale.
+    fn show_cursor(&mut self) -> Result<(), String> {
+        let letterbox = self.letterbox();
+        let over = self.pointer.at.zip(letterbox);
+        let over = over.is_some_and(|((x, y), letterbox)| letterbox.to_host(x, y).is_some());
+        let sizes = letterbox
+            .zip(self.pointer.host.shape())
+            .zip(self.canvas.output_size().ok())
+            .map(|((letterbox, shape), output)| {
+                let rect = letterbox.rect();
+                cursor::sizes(
+                    (shape.width, shape.height),
+                    (self.held.width, self.held.height),
+                    (rect.width, rect.height),
+                    self.canvas.window().size(),
+                    output,
+                )
+            });
+        self.pointer.show(over, sizes)
+    }
+
+    fn handle(&mut self, event: Event) -> Result<Option<Event>, String> {
         match event {
             Event::User { type_, .. } if type_ == self.wake => {
                 if self.pictures.take(&mut self.held) {
@@ -280,8 +453,19 @@ impl Window {
                     self.canvas.present();
                     self.shown += 1;
                 }
+                for cursor in self.pointer.messages.take() {
+                    // The sender has checked it.
+                    let _ = self.pointer.host.set(&cursor);
+                }
                 return Ok(None);
             }
+            Event::MouseMotion { x, y, .. }
+            | Event::MouseButtonDown { x, y, .. }
+            | Event::MouseButtonUp { x, y, .. } => self.pointer.at = Some((x, y)),
+            Event::Window {
+                win_event: WindowEvent::MouseLeave,
+                ..
+            } => self.pointer.at = None,
             Event::Window {
                 win_event: WindowEvent::Exposed | WindowEvent::PixelSizeChanged(..),
                 ..
