@@ -109,9 +109,11 @@ impl Simulation {
 
     /// The loudest sample of each 10 ms.
     fn loudness(&self) -> Vec<f32> {
-        let loudest = |part: &[f32]| part.iter().fold(0.0, |a: f32, b| a.max(b.abs()));
-        let parts = self.played.chunks_exact(PACKET_VALUES / CHANNELS);
-        parts.map(loudest).collect()
+        let loudest = |part: &[f32; PACKET_VALUES / CHANNELS]| {
+            part.iter().fold(0.0, |a: f32, b| a.max(b.abs()))
+        };
+        let (parts, _) = self.played.as_chunks();
+        parts.iter().map(loudest).collect()
     }
 
     /// The tone itself never changes by more than 0.014 from one sample to the next.
