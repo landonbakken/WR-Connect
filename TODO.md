@@ -46,6 +46,8 @@ The owner approved this design on 2026-12-24 (§3, §10): a small keeper service
 - Add fuzz targets for every network parser in `crates/protocol`. Done when a short fuzz run finds no panic.
 - Add a CI workflow: host on Windows, client on Windows and Ubuntu, with formatting, lints and tests, plus one local script that runs the same checks.
 - Add packet loss to the statistics that the client prints with `--stats`. Done when growing delay would be visible.
+- Lower the video quality by itself on a slow or shaky connection, so that it keeps at least about 5 pictures a second, and raise it again when the connection allows. Asked for by the owner on 2026-12-25, moved here from M6.
+  On bad Wi-Fi the round trip grew from 50 ms to 1.9 s and the video fell to 1 picture a second with 4 s delay, because too much was sent. Drop quickly, recover slowly.
 - Owner test, then stop: hand over exact build, run and test instructions.
   Keys and mouse to try: Right Ctrl, Right Alt/AltGr, Print Screen, Pause, numpad, arrow and media keys, both side buttons, both scroll directions, drags that leave the window, display scaling, and whether the picture freezes while the window is dragged.
   With another full-screen program in front on the host for a minute, encoding time in `--stats` must stay near its usual value.
@@ -126,8 +128,6 @@ Measure before and after each change.
 - Add the statistics overlay, turned on from the session menu.
   FPS, bitrate, round-trip time, loss, encode time, decode time, estimated total latency, decoder in use, and direct or relayed from `tailscale status --json` when available. Show a small notice when relayed.
 - Add D3D11VA decoding on Windows and VA-API on Ubuntu, falling back to software automatically if either fails. NVIDIA on Ubuntu may lack VA-API. after: Add the statistics overlay
-- Adapt the bitrate between 2 Mbps and the chosen quality's limit using loss and rising round-trip time, dropping quickly and recovering slowly. after: Add the statistics overlay
-  Reserve bandwidth for sound first. On a slow relayed connection, lower quality automatically and tell the user why.
-- Add forward error correction only if measurements show it helps. `[design]` after: Adapt the bitrate
+- Add forward error correction only if measurements show it helps. `[design]`
 - Owner test, then stop.
   Targets: no more than about 40 ms added on top of network round-trip time at 1080p60. Video and sound stay usable at 2% packet loss and recover within 1 second after a brief dropout. The owner also checks real GPU encoding, latency feel, keyboard grab on each desktop, direct and relayed Tailscale, restart, lock, sign-in and UAC.
