@@ -11,7 +11,7 @@ use windows::Win32::Security::Authorization::{
 use windows::Win32::Security::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
 use windows::core::{HSTRING, PWSTR};
 use wr_connect_host::key::{
-    Found, KEY_FILE, NEW_KEY_FILE, PERMISSIONS, data_folder, load_or_create,
+    Found, KEY_FILE, MADE_FILE, NEW_KEY_FILE, PERMISSIONS, data_folder, load_or_create,
 };
 use wr_connect_host::security::give_new_files_to_administrators;
 use wr_connect_update::layout::Layout;
@@ -25,11 +25,21 @@ impl Temporary {
     fn new(name: &str) -> Self {
         let path = std::env::temp_dir().join(format!("wr-key-{}-{name}", std::process::id()));
         fs::create_dir(&path).unwrap();
+        fs::create_dir(path.join("data")).unwrap();
+        fs::create_dir(path.join("program")).unwrap();
         Self(path)
     }
 
+    fn data(&self) -> PathBuf {
+        self.0.join("data")
+    }
+
+    fn program(&self) -> PathBuf {
+        self.0.join("program")
+    }
+
     fn key(&self) -> PathBuf {
-        self.0.join(KEY_FILE)
+        self.data().join(KEY_FILE)
     }
 }
 
@@ -40,7 +50,7 @@ impl Drop for Temporary {
 }
 
 fn load(folder: &Temporary) -> Result<Found, String> {
-    load_or_create(&folder.0, OWNER_ONLY)
+    load_or_create(&folder.data(), &folder.program(), OWNER_ONLY)
 }
 
 fn permissions(path: &Path) -> String {
@@ -84,7 +94,7 @@ fn a_key_is_made_once_and_then_kept() {
     assert!(!second.is_new);
     assert!(first.key.to_text() == second.key.to_text());
     assert!(fs::read_to_string(folder.key()).unwrap() == first.key.to_text());
-    assert_eq!(fs::read_dir(&folder.0).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(folder.data()).unwrap().count(), 1);
 
     let other = load(&Temporary::new("other")).unwrap();
     assert!(other.key.to_text() != first.key.to_text());
@@ -94,10 +104,10 @@ fn a_key_is_made_once_and_then_kept() {
 fn the_file_has_exactly_the_given_permissions() {
     let folder = Temporary::new("permissions");
     // Left by a power cut, or put there by somebody else, with looser permissions.
-    fs::write(folder.0.join(NEW_KEY_FILE), "old").unwrap();
+    fs::write(folder.data().join(NEW_KEY_FILE), "old").unwrap();
     load(&folder).unwrap();
     assert_eq!(permissions(&folder.key()), OWNER_ONLY);
-    assert!(!folder.0.join(NEW_KEY_FILE).exists());
+    assert!(!folder.data().join(NEW_KEY_FILE).exists());
 }
 
 #[test]
@@ -140,22 +150,64 @@ fn a_key_that_cannot_be_read_is_never_replaced() {
 #[test]
 fn a_missing_folder_is_an_error() {
     let folder = Temporary::new("missing");
-    assert!(load_or_create(&folder.0.join("no"), OWNER_ONLY).is_err());
+    assert!(load_or_create(&folder.0.join("no"), &folder.program(), OWNER_ONLY).is_err());
+}
+
+/// Only this program's own keys count, however right the file looks.
+#[test]
+fn a_key_that_was_planted_is_never_used() {
+    let theirs = Temporary::new("theirs");
+    let text = load(&theirs).unwrap().key.to_text();
+    let folder = Temporary::new("planted");
+    fs::write(folder.key(), &text).unwrap();
+    let refused = || {
+        let why = load(&folder).err().unwrap();
+        assert!(why.contains("did not make it"));
+        assert!(!why.contains(&text[..8]), "The error repeats the key.");
+        assert!(fs::read_to_string(folder.key()).unwrap() == text);
+    };
+    refused();
+    fs::remove_file(folder.key()).unwrap();
+    let own = load(&folder).unwrap();
+    assert!(own.is_new && own.key.to_text() != text);
+    // Also once there is a list of own keys.
+    fs::write(folder.key(), &text).unwrap();
+    refused();
+    // The list shows no key.
+    let list = fs::read_to_string(folder.program().join(MADE_FILE)).unwrap();
+    assert!(!list.contains(&own.key.to_text()[..8]));
+}
+
+/// As when the service starts while the owner asks for the key.
+#[test]
+fn copies_that_start_together_agree_on_one_key() {
+    for round in 0..20 {
+        let folder = Temporary::new(&format!("together-{round}"));
+        let found: Vec<_> = std::thread::scope(|scope| {
+            let copies: Vec<_> = (0..4).map(|_| scope.spawn(|| load(&folder))).collect();
+            copies
+                .into_iter()
+                .map(|copy| copy.join().unwrap())
+                .collect()
+        });
+        // One that came at a bad moment may fail, but never shows a key that is not used.
+        let kept = load(&folder).unwrap().key.to_text();
+        for found in found.into_iter().flatten() {
+            assert!(found.key.to_text() == kept);
+        }
+    }
 }
 
 #[test]
-fn the_spare_folder_is_used_when_the_data_folder_cannot_be() {
-    let folder = Temporary::new("spare");
+fn only_a_data_folder_of_administrators_is_used() {
+    let folder = Temporary::new("whose");
     let mut layout = Layout {
-        program_folder: folder.0.join("program"),
-        data_folder: folder.0.join("data"),
+        program_folder: folder.program(),
+        data_folder: folder.0.join("missing"),
     };
     assert!(data_folder(&layout).is_err());
-    let spare = layout.program_folder.join("data");
-    fs::create_dir_all(&spare).unwrap();
-    assert_eq!(data_folder(&layout).unwrap(), spare);
     fs::write(&layout.data_folder, "not a folder").unwrap();
-    assert_eq!(data_folder(&layout).unwrap(), spare);
+    assert!(data_folder(&layout).is_err());
     // This one belongs to SYSTEM.
     layout.data_folder = std::env::var_os("ProgramData").unwrap().into();
     assert_eq!(data_folder(&layout).unwrap(), layout.data_folder);
@@ -166,16 +218,17 @@ fn the_spare_folder_is_used_when_the_data_folder_cannot_be() {
 #[test]
 fn only_administrators_count() {
     let folder = Temporary::new("owner");
+    let (data, program) = (folder.data(), folder.program());
     if give_new_files_to_administrators().is_ok() {
-        load_or_create(&folder.0, PERMISSIONS).unwrap();
+        load_or_create(&data, &program, PERMISSIONS).unwrap();
         assert_eq!(permissions(&folder.key()), PERMISSIONS.replace("O:BA", ""));
     } else {
         let layout = Layout {
-            program_folder: folder.0.join("program"),
-            data_folder: folder.0.clone(),
+            program_folder: program.clone(),
+            data_folder: data.clone(),
         };
         assert!(data_folder(&layout).is_err());
-        assert!(load_or_create(&folder.0, PERMISSIONS).is_err());
-        assert_eq!(fs::read_dir(&folder.0).unwrap().count(), 0);
+        assert!(load_or_create(&data, &program, PERMISSIONS).is_err());
+        assert_eq!(fs::read_dir(&data).unwrap().count(), 0);
     }
 }

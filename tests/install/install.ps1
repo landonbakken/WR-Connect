@@ -92,7 +92,9 @@ $Code = Invoke-Checks 'Install, update and uninstall' {
         Assert-That ($Second.Text.Contains($Key) -and -not $Second.Text.Contains('a new one was made')) 'It does not show the same key again.'
         Assert-That (-not (Test-Path "$KeyFile.new")) 'The temporary file is still there.'
         Assert-That (Get-Acl $KeyFile).AreAccessRulesProtected 'The key takes permissions from its folder.'
+        $Place.OldKey = $Key
         Assert-Permissions $DataFolder $false
+        Assert-Permissions $ProgramFolder $true
         foreach ($Action in 'read', 'write to') { Assert-Equal (Invoke-AsUser $Action $KeyFile) 'denied' "A normal user trying to $Action the key" }
     }
     Invoke-Check 'the firewall rule is added once, repaired, and never doubled' {
@@ -212,6 +214,43 @@ $Code = Invoke-Checks 'Install, update and uninstall' {
         $Other | ForEach-Object { Write-Note "      Changed meanwhile: $_" }
         $Ours = @($Other | Where-Object { $_ -match 'wr.?connect' })
         Assert-Equal $Ours.Count 0 'The number of things left behind'
+    }
+    Invoke-Check 'a data folder that a user made before the install is moved aside, with the key in it' {
+        # A key that is right in every way, except that somebody else knows it.
+        [void](New-Item -ItemType Directory $DataFolder)
+        [IO.File]::WriteAllText("$DataFolder\host.key", $Place.OldKey)
+        # Taken over in place, this would be refused, or change a file somewhere else.
+        [IO.File]::WriteAllText("$Out\second-name.txt", '{"lan": true}')
+        [void](New-Item -ItemType HardLink -Path "$DataFolder\host.json" -Value "$Out\second-name.txt")
+        Set-UserOwner $DataFolder
+        $Done = Install-Host '0.1.1'
+        Assert-That $Done.Text.Contains('did not belong to an administrator') 'It does not say so.'
+        $Aside = @(Get-ChildItem "$env:ProgramData\WR-Connect.refused-*")
+        Assert-Equal $Aside.Count 1 'The number of folders moved aside'
+        Assert-That (Test-Path "$($Aside[0].FullName)\host.key") 'The planted key is not in it.'
+        foreach ($File in 'host.key', 'host.json') { Assert-That (-not (Test-Path "$DataFolder\$File")) "The planted $File is in use." }
+        Assert-Permissions $DataFolder $false
+        Remove-Item -Recurse -Force $Aside[0].FullName
+    }
+    Invoke-Check 'a planted key that an older installer kept is refused, and a repair keeps the real one' {
+        $Exe = "$Programs\fast\host-0.1.1.exe"
+        $KeyFile = "$DataFolder\host.key"
+        [IO.File]::WriteAllText($KeyFile, $Place.OldKey)
+        $Done = Invoke-Program $Exe 'show-key'
+        Assert-Equal $Done.Code 1 'The exit code'
+        Assert-That $Done.Text.Contains('did not make it') 'It does not say why.'
+        Assert-That (-not $Done.Text.Contains($Place.OldKey)) 'It shows the planted key.'
+        Remove-Item $KeyFile
+        $Done = Invoke-Program $Exe 'show-key'
+        Assert-Equal $Done.Code 0 'The exit code with no key'
+        $Key = [IO.File]::ReadAllText($KeyFile)
+        Assert-That ($Key -ne $Place.OldKey) 'The new key is the planted one.'
+        [void](Install-Host '0.1.1')
+        $Done = Invoke-Program $Exe 'show-key'
+        Assert-That ($Done.Code -eq 0 -and $Done.Text.Contains($Key)) 'The key is another one after a repair.'
+        Assert-Permissions $DataFolder $false
+        [void](Uninstall-Host)
+        Assert-Gone
     }
     Invoke-Check 'reinstall works, with a newer version' {
         Publish-Program '0.1.1' "$Programs\fast\host-0.1.1.exe"

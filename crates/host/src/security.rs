@@ -7,34 +7,41 @@ pub const PROGRAM_FOLDER: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI
 pub const DATA_FOLDER: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
 
 #[cfg(windows)]
-pub use windows_only::{enable_owner_privileges, give_new_files_to_administrators, secure_tree};
+pub use windows_only::{
+    enable_owner_privileges, give_new_files_to_administrators, is_of_administrators,
+    make_private_folder, secure_tree,
+};
 
 #[cfg(windows)]
 mod windows_only {
-    use crate::files::{is_link, refused};
+    use crate::files::{check_folder, is_link, refused};
     use std::fs;
     use std::os::windows::ffi::OsStrExt;
-    use std::path::Path;
-    use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LUID, LocalFree};
+    use std::path::{Path, PathBuf};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use windows::Win32::Foundation::{
+        CloseHandle, ERROR_ACCESS_DENIED, HANDLE, HLOCAL, LUID, LocalFree,
+    };
     use windows::Win32::Security::Authorization::{
-        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1, SE_FILE_OBJECT,
-        SetSecurityInfo,
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW,
+        SDDL_REVISION_1, SE_FILE_OBJECT, SetSecurityInfo,
     };
     use windows::Win32::Security::{
         ACL, AdjustTokenPrivileges, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl,
-        GetSecurityDescriptorOwner, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW,
+        GetSecurityDescriptorOwner, IsWellKnownSid, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW,
         OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
-        PSID, SE_PRIVILEGE_ENABLED, SE_RESTORE_NAME, SE_TAKE_OWNERSHIP_NAME, SetTokenInformation,
-        TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_PRIVILEGES, TOKEN_OWNER, TOKEN_PRIVILEGES, TokenOwner,
+        PSID, SE_PRIVILEGE_ENABLED, SE_RESTORE_NAME, SE_TAKE_OWNERSHIP_NAME, SECURITY_ATTRIBUTES,
+        SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_PRIVILEGES, TOKEN_OWNER,
+        TOKEN_PRIVILEGES, TokenOwner, WinBuiltinAdministratorsSid, WinLocalSystemSid,
     };
     use windows::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
+        BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
         FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
         OPEN_EXISTING, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
     };
     use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-    use windows::core::PCWSTR;
+    use windows::core::{HSTRING, PCWSTR};
     use wr_connect_update::Outcome;
 
     /// Lets an administrator take over a folder that somebody else made and locked. Without
@@ -143,6 +150,80 @@ mod windows_only {
             return Err("The folder permissions have no access list.".into());
         }
         Ok(descriptor)
+    }
+
+    /// Whether a folder belongs to administrators or SYSTEM. The same test as the keeper's.
+    pub fn is_of_administrators(folder: &Path) -> Outcome<bool> {
+        let mut owner = PSID::default();
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: valid out pointers. The owner points into the descriptor, which is freed after
+        // its last use.
+        unsafe {
+            let result = GetNamedSecurityInfoW(
+                &HSTRING::from(folder.as_os_str()),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                Some(&mut owner),
+                None,
+                None,
+                None,
+                &mut descriptor,
+            );
+            // Somebody else locked it.
+            if result == ERROR_ACCESS_DENIED {
+                return Ok(false);
+            }
+            result
+                .ok()
+                .map_err(|e| format!("Could not check {}: {e}", folder.display()))?;
+            let trusted = IsWellKnownSid(owner, WinBuiltinAdministratorsSid).as_bool()
+                || IsWellKnownSid(owner, WinLocalSystemSid).as_bool();
+            LocalFree(Some(HLOCAL(descriptor.0)));
+            Ok(trusted)
+        }
+    }
+
+    /// Makes a folder with these permissions, or corrects those of one that administrators made.
+    /// Any user may make folders in ProgramData. One of theirs is renamed and never used, because
+    /// they know what is in it, and could still hold it open with the right to change it back.
+    /// Returns its new name.
+    pub fn make_private_folder(folder: &Path, sddl: &str) -> Outcome<Option<PathBuf>> {
+        let mut aside = None;
+        let mut there = check_folder(folder)?;
+        if there && !is_of_administrators(folder)? {
+            let time = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |time| time.as_secs());
+            // The keeper's name for such a folder too.
+            let to = folder.with_extension(format!("refused-{time}"));
+            fs::rename(folder, &to).map_err(|e| {
+                format!(
+                    "{} does not belong to an administrator, and cannot be moved: {e}. Restart \
+                     the PC, then install again.",
+                    folder.display()
+                )
+            })?;
+            aside = Some(to);
+            there = false;
+        }
+        if there {
+            secure_tree(folder, sddl)?;
+        } else {
+            create_private(folder, &parse(sddl)?)?;
+        }
+        Ok(aside)
+    }
+
+    /// The folder has its permissions from its first moment. Fails if somebody was quicker.
+    fn create_private(folder: &Path, wanted: &Descriptor) -> Outcome<()> {
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: wanted.raw.0,
+            bInheritHandle: false.into(),
+        };
+        // SAFETY: the name and the descriptor outlive the call.
+        unsafe { CreateDirectoryW(&HSTRING::from(folder.as_os_str()), Some(&attributes)) }
+            .map_err(|e| format!("Could not create {}: {e}", folder.display()))
     }
 
     /// Sets the owner (if `sddl` names one) and replaces the permissions of an existing folder

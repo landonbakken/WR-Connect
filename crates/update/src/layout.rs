@@ -4,21 +4,25 @@
 //! C:\Program Files\WR-Connect\
 //!   wr-connect-keeper.exe
 //!   wr-connect-host.exe.new             the keeper's download, until it is checked and moved
+//!   host.key.sha256                     the hash of every host key made here; no other is used
 //!   data\                               the keeper's spare data folder, see below
 //!   versions\0.1.0\wr-connect-host.exe
 //!   versions\0.1.0\wr-connect-host.exe.new  only while the installer replaces that program
 //!   versions\0.1.0\host.sha256          64 lowercase hex digits and nothing else
 //! C:\ProgramData\WR-Connect\            only SYSTEM and administrators
 //!   state.json                          written by the keeper only
+//!   host.key                            made by the host, which never replaces it
+//!   host.key.new                        only while the host makes that file
+//!   host.json                           the owner's settings for the host, optional
 //!   logs\
 //! ```
 //!
-//! Both `.new` files are leftovers after a power cut. They are never run, and are overwritten.
+//! A `.new` file can be left after a power cut. It is never used, and is replaced.
 //!
 //! **Spare data folder:** when the data folder does not belong to an administrator or SYSTEM and
 //! cannot be moved aside, the keeper uses `data\` in the program folder in its place until its
 //! next start, with the same `state.json` and `logs\`. If only the logs folder is unusable, only
-//! the logs go there. So look there too when `state.json` or the log seems to be missing.
+//! the logs go there. The host never puts its key there. So look there too when `state.json` or the log seems to be missing.
 //!
 //! # Windows service
 //!
@@ -48,7 +52,8 @@
 //!    and give up. *The old install runs, unchanged, and turns its restarts on again.*
 //! 2. Delete `state.json`, before anything it describes changes. *The keeper scans, and runs the
 //!    newest version already there.*
-//! 3. Create the folders and set their permissions. Write the keeper to [`KEEPER_NEW_FILE`],
+//! 3. Create the folders and set their permissions. A data folder that does not belong to an
+//!    administrator or SYSTEM is renamed and not used, whatever is in it. Write the keeper to [`KEEPER_NEW_FILE`],
 //!    flush it, then rename it over [`KEEPER_FILE`] with `MOVEFILE_REPLACE_EXISTING` and
 //!    `MOVEFILE_WRITE_THROUGH`. *The old or the new keeper runs, never half of one. Either works
 //!    with every host version.*

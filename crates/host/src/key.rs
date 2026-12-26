@@ -6,30 +6,28 @@ pub const PERMISSIONS: &str = "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)";
 pub const KEY_FILE: &str = "host.key";
 /// Written first, then renamed. A leftover one was never used, and is replaced.
 pub const NEW_KEY_FILE: &str = "host.key.new";
+/// In the program folder: the SHA-256 of every key that this installation made, one per line.
+pub const MADE_FILE: &str = "host.key.sha256";
 
 #[cfg(windows)]
 pub use windows_only::{Found, data_folder, load_or_create};
 
 #[cfg(windows)]
 mod windows_only {
-    use super::{KEY_FILE, NEW_KEY_FILE};
-    use crate::files;
+    use super::{KEY_FILE, MADE_FILE, NEW_KEY_FILE};
+    use crate::{files, security};
     use std::fs::{self, File};
     use std::io::{self, ErrorKind, Read, Write};
     use std::os::windows::io::{FromRawHandle, OwnedHandle};
     use std::path::{Path, PathBuf};
     use windows::Win32::Foundation::{GENERIC_WRITE, HLOCAL, LocalFree};
     use windows::Win32::Security::Authorization::{
-        ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW,
-        SDDL_REVISION_1, SE_FILE_OBJECT,
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
     };
     use windows::Win32::Security::Cryptography::{
         BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
     };
-    use windows::Win32::Security::{
-        IsWellKnownSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-        SECURITY_ATTRIBUTES, WinBuiltinAdministratorsSid, WinLocalSystemSid,
-    };
+    use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
     use windows::Win32::Storage::FileSystem::{
         CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_NONE, MOVEFILE_WRITE_THROUGH,
         MoveFileExW,
@@ -38,6 +36,7 @@ mod windows_only {
     use wr_connect_protocol::handshake::HostKey;
     use wr_connect_update::Outcome;
     use wr_connect_update::layout::Layout;
+    use wr_connect_update::manifest::sha256;
 
     /// Much more than a key with any spacing.
     const MAX_KEY_BYTES: u64 = 1024;
@@ -49,69 +48,51 @@ mod windows_only {
         pub is_new: bool,
     }
 
-    /// The folder that holds the key and the settings: the data folder, or the keeper's spare one
-    /// while the data folder cannot be trusted, as [`wr_connect_update::layout`] describes.
+    /// The folder that holds the key and the settings. Unlike the keeper, the host has no spare
+    /// one: no other computer knows a key made there, and a repair would let every user read it.
     pub fn data_folder(layout: &Layout) -> Outcome<PathBuf> {
-        if is_trusted(&layout.data_folder)? {
-            return Ok(layout.data_folder.clone());
-        }
-        // Only administrators can write in the program folder, so this needs no other check.
-        let spare = layout.program_folder.join("data");
-        if files::check_folder(&spare)? {
-            return Ok(spare);
+        let folder = &layout.data_folder;
+        if files::check_folder(folder)? && security::is_of_administrators(folder)? {
+            return Ok(folder.clone());
         }
         Err(format!(
             "{} is missing, or somebody else made it. Install or repair WR-Connect first.",
-            layout.data_folder.display()
+            folder.display()
         ))
     }
 
-    /// A real folder of administrators or SYSTEM. The same test as the keeper's.
-    fn is_trusted(folder: &Path) -> Outcome<bool> {
-        if !matches!(files::check_folder(folder), Ok(true)) {
-            return Ok(false);
-        }
-        let mut owner = PSID::default();
-        let mut descriptor = PSECURITY_DESCRIPTOR::default();
-        // SAFETY: valid out pointers. The owner points into the descriptor, which is freed after
-        // its last use.
-        unsafe {
-            GetNamedSecurityInfoW(
-                &HSTRING::from(folder.as_os_str()),
-                SE_FILE_OBJECT,
-                OWNER_SECURITY_INFORMATION,
-                Some(&mut owner),
-                None,
-                None,
-                None,
-                &mut descriptor,
-            )
-            .ok()
-            .map_err(|e| format!("Could not check {}: {e}", folder.display()))?;
-            let trusted = IsWellKnownSid(owner, WinBuiltinAdministratorsSid).as_bool()
-                || IsWellKnownSid(owner, WinLocalSystemSid).as_bool();
-            LocalFree(Some(HLOCAL(descriptor.0)));
-            Ok(trusted)
-        }
-    }
-
     /// Reads the key, or makes one if there is none. A damaged file is an error and stays as it
-    /// is, because a new key would shut out every computer that has the old one. `permissions`
-    /// is [`super::PERMISSIONS`], except in tests.
-    pub fn load_or_create(folder: &Path, permissions: &str) -> Outcome<Found> {
-        let path = folder.join(KEY_FILE);
-        if let Some(key) = load(&path)? {
+    /// is, because a new key would shut out every computer that has the old one.
+    ///
+    /// Any user may make the data folder before the first install, with a key of their own in it.
+    /// So the hash of every key made here is kept in the program folder, `programs`, where only
+    /// administrators can ever write, and no other key is used. `permissions` is
+    /// [`super::PERMISSIONS`], except in tests.
+    pub fn load_or_create(folder: &Path, programs: &Path, permissions: &str) -> Outcome<Found> {
+        let (path, made) = (folder.join(KEY_FILE), programs.join(MADE_FILE));
+        if let Some(key) = load(&path, &made)? {
             return Ok(Found { key, is_new: false });
         }
-        if let Some(key) = create(folder, permissions)? {
-            return Ok(Found { key, is_new: true });
+        let created = create(folder, &made, permissions);
+        // Read back, because another copy of this program may have been quicker, and its key
+        // counts.
+        match load(&path, &made)? {
+            Some(key) => Ok(Found {
+                key,
+                is_new: created.is_ok(),
+            }),
+            None => Err(created
+                .err()
+                .unwrap_or("The host key was deleted just now. Try again.".into())),
         }
-        // Another copy of this program was quicker, and its key counts.
-        let key = load(&path)?.ok_or("The host key was deleted just now. Try again.")?;
-        Ok(Found { key, is_new: false })
     }
 
-    fn load(path: &Path) -> Outcome<Option<HostKey>> {
+    /// Every other user can see this hash. It gives nothing away, because the key is random.
+    fn hash(key: &HostKey) -> Outcome<String> {
+        sha256(key.to_text().as_bytes()).map_err(|e| format!("Could not check the host key: {e}"))
+    }
+
+    fn load(path: &Path, made: &Path) -> Outcome<Option<HostKey>> {
         let what = |e| format!("Could not read the host key in {}: {e}", path.display());
         let file = match File::open(path) {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
@@ -122,10 +103,9 @@ mod windows_only {
             .read_to_end(&mut bytes)
             .map_err(what)?;
         // Neither error repeats any of the text.
-        std::str::from_utf8(&bytes)
+        let key: HostKey = std::str::from_utf8(&bytes)
             .map_err(|_| "It is not text.".to_string())
             .and_then(str::parse)
-            .map(Some)
             .map_err(|why| {
                 format!(
                     "The host key in {} is damaged: {why} It was not replaced, because a new key \
@@ -133,11 +113,25 @@ mod windows_only {
                      delete that file, then show the key and enter it on each computer again.",
                     path.display()
                 )
-            })
+            })?;
+        // After the key, because a new one's hash is written before it.
+        let known = match fs::read_to_string(made) {
+            Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
+            known => known.map_err(|e| format!("Could not read {}: {e}", made.display()))?,
+        };
+        if !known.contains(&hash(&key)?) {
+            return Err(format!(
+                "The host key in {} is not used, because this installation did not make it, so \
+                 somebody else may know it. To make a new key, delete that file, then show the \
+                 key and enter it on each computer.",
+                path.display()
+            ));
+        }
+        Ok(Some(key))
     }
 
-    /// Returns `None` if a key appeared meanwhile, which is never replaced.
-    fn create(folder: &Path, permissions: &str) -> Outcome<Option<HostKey>> {
+    /// Fails if a key appeared meanwhile, which is never replaced.
+    fn create(folder: &Path, made: &Path, permissions: &str) -> Outcome<()> {
         let mut random = [0; 32];
         // SAFETY: fills exactly this array.
         unsafe { BCryptGenRandom(None, &mut random, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }
@@ -146,36 +140,36 @@ mod windows_only {
         let key = HostKey::from_random(random);
 
         let (path, new) = (folder.join(KEY_FILE), folder.join(NEW_KEY_FILE));
+        // First, so that no key of ours is ever without it. Added to the others, so that two copies
+        // of this program cannot undo each other.
+        let line = format!("{}\n", hash(&key)?);
+        File::options()
+            .append(true)
+            .create(true)
+            .open(made)
+            .and_then(|mut file| {
+                file.write_all(line.as_bytes())?;
+                file.sync_all()
+            })
+            .map_err(|e| format!("Could not write {}: {e}", made.display()))?;
         // Never written over, because it would keep its old permissions.
         files::remove_file_if_there(&new)?;
-        let written = create_private(&new, permissions)
+        create_private(&new, permissions)
             .and_then(|mut file| {
                 file.write_all(key.to_text().as_bytes())?;
                 file.sync_all()
             })
-            // SAFETY: both strings outlive the call. Without the flag to replace, it fails if
-            // there is a key by now.
-            .and_then(|()| unsafe {
-                MoveFileExW(
-                    &HSTRING::from(new.as_os_str()),
-                    &HSTRING::from(path.as_os_str()),
-                    MOVEFILE_WRITE_THROUGH,
-                )
-                .map_err(io::Error::from)
-            });
-        match written {
-            Ok(()) => Ok(Some(key)),
-            Err(e) => {
-                let _ = fs::remove_file(&new);
-                if path.exists() {
-                    return Ok(None);
-                }
-                Err(format!(
-                    "Could not save a new host key in {}: {e}",
-                    path.display()
-                ))
-            }
+            .map_err(|e| format!("Could not write {}: {e}", new.display()))?;
+        // SAFETY: both strings outlive the call. Without the flag to replace, it fails if there
+        // is a key by now.
+        unsafe {
+            MoveFileExW(
+                &HSTRING::from(new.as_os_str()),
+                &HSTRING::from(path.as_os_str()),
+                MOVEFILE_WRITE_THROUGH,
+            )
         }
+        .map_err(|e| format!("Could not save a new host key in {}: {e}", path.display()))
     }
 
     /// Makes a file that has these permissions from its first moment. Fails if it exists.

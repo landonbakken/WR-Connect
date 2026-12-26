@@ -9,8 +9,9 @@ mod system;
 use std::io::{BufRead, Write};
 use std::process::ExitCode;
 use wr_connect_host::args::{self, After, Command, Request};
-use wr_connect_host::{firewall, key, run, smart_app_control};
+use wr_connect_host::{firewall, key, run, security, smart_app_control};
 use wr_connect_update::contract::ALIVE_EVERY;
+use wr_connect_update::layout::SERVICE_NAME;
 use wr_connect_update::{Outcome, PRODUCT};
 
 const FAILED: u8 = 1;
@@ -152,23 +153,36 @@ fn uninstall(silent: bool) -> Outcome<()> {
         return Err("Nothing was removed.".into());
     }
     println!("Removing. This takes up to two minutes.");
-    wr_connect_host::install::uninstall(&mut machine)?;
-    println!("Removed: the service, the program folder and the data folder.");
-    // Last, because a host that still ran could add it again.
-    let rule = firewall::remove();
-    machine::print_what_remains();
-    rule
+    let removed = wr_connect_host::install::uninstall(&mut machine);
+    // Last, because a host that still ran could add it again. Also if a folder could not be
+    // deleted, but not while the service is still there and needs it.
+    let rule = match service::exists(SERVICE_NAME) {
+        Ok(false) => firewall::remove(),
+        _ => Ok(()),
+    };
+    match (removed, rule) {
+        (Ok(()), rule) => {
+            println!("Removed: the service, the program folder and the data folder.");
+            machine::print_what_remains();
+            rule
+        }
+        (Err(why), Err(also)) => Err(format!("{why}\n{also}")),
+        (removed, Ok(())) => removed,
+    }
 }
 
 /// The only place that prints the key. It is never logged.
 fn show_key() -> Outcome<()> {
-    let folder = key::data_folder(&machine::layout()?)?;
-    let found = key::load_or_create(&folder, key::PERMISSIONS)?;
+    let layout = machine::layout()?;
+    let folder = key::data_folder(&layout)?;
+    security::give_new_files_to_administrators()?;
+    let found = key::load_or_create(&folder, &layout.program_folder, key::PERMISSIONS)?;
     if found.is_new {
         println!("This PC had no host key yet, so a new one was made.");
     }
     println!("The host key of this PC:\n\n  {}\n", found.key.to_text());
-    println!("Enter it in {PRODUCT} on each computer that may control this PC. Keep it secret.");
+    println!("Enter it in {PRODUCT} on each computer that may control this PC.");
+    println!("Keep it secret: anyone who has it and can reach this PC controls all of it.");
     Ok(())
 }
 
