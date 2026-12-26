@@ -47,8 +47,8 @@ The owner approved this design on 2026-12-24 (§3, §10): a small keeper service
   Header: frame ID, packet index, packet count, flags, capture timestamp. Read the maximum datagram size from QUIC at runtime (Tailscale normally has a 1280-byte MTU) and never rely on IP fragmentation. Drop late frames, never queue them. Discard incomplete frames once newer ones arrive, then send a rate-limited keyframe request.
 - Add fuzz targets for every network parser in `crates/protocol`. Done when a short fuzz run finds no panic. after: Add video packetizing
 - Add a CI workflow: host on Windows, client on Windows and Ubuntu, with formatting, lints and tests, plus one local script that runs the same checks. after: Add `crates/protocol`
-- Write the host process design for the roles and their named pipes, building on the keeper, for M1 to follow even while it runs from an elevated console. `[design]` after: Add `crates/protocol`
-  Host main: SYSTEM, started by the keeper, manages the roles below. Network: low-privilege service account, QUIC, host key check, parsing. Session agent: SYSTEM in the active console session, capture, encoding, input. User helper: signed-in user, tray, clipboard, sound; video and input must work without it.
+- Build the network and agent roles on `crates/host/src/link` and `roles`, started by the host, with `wr-connect-host console` to try them without installing. Done when the install test starts, kills and restarts each role on the GitHub runner. after: Add the QUIC connection
+  The design is in docs/PLAN.md §3. Only then does an update give the host remote control.
 - Add the QUIC connection with `quinn` between host and client. after: Define the message types
   Make sure congestion control does not build up a queue of old video.
 - Add the host key check, with tests for the right key, a wrong key, and a replayed or relayed proof. after: Add the QUIC connection
