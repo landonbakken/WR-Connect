@@ -48,7 +48,6 @@ fn button(down: bool) -> Input {
 fn scancodes_are_hid_usages() {
     assert!(key_for(Scancode::A) == Some(Key::Board(0x04)));
     assert!(key_for(Scancode::RGui) == Some(Key::Board(0xE7)));
-    assert!(key_for(Scancode::VolumeUp) == Some(Key::Board(0x80)));
     assert!(key_for(Scancode::MediaPlayPause) == Some(Key::PlayPause));
     assert!(key_for(Scancode::MediaPlay) == Some(Key::PlayPause));
     assert!(key_for(Scancode::MediaStop) == Some(Key::Stop));

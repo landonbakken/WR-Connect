@@ -165,9 +165,6 @@ fn other_keys_go_to_the_host_in_both_modes() {
             assert!(Keyboard::new(on).shortcut(keys) == whole(keys), "{keys:?}");
         }
     }
-    // Volume and mute are left as they were.
-    let volume = &[Scancode::VolumeUp];
-    assert!(Keyboard::new(false).shortcut(volume) == whole(volume));
 }
 
 #[test]

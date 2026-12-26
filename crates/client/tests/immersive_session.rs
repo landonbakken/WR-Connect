@@ -194,6 +194,7 @@ fn the_message_shows_without_a_picture_and_ends_on_time(sdl: &Sdl) {
 #[test]
 fn immersive_mode() {
     sdl3::hint::set("SDL_VIDEO_DRIVER", "dummy");
+    sdl3::hint::set("SDL_AUDIO_DRIVER", "dummy");
     sdl3::hint::set("SDL_RENDER_DRIVER", "software");
     let sdl = sdl3::init().unwrap();
     the_window_is_held_and_let_go(&sdl);

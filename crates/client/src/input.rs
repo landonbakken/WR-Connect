@@ -19,7 +19,7 @@ use crate::letterbox::Letterbox;
 /// hearing this, so a few can be late.
 pub const HEARTBEAT: Duration = Duration::from_millis(250);
 
-/// The key a scancode stands for, or `None` if the protocol has none. Scancodes go by the key's
+/// The key a scancode stands for, or `None` if the host never gets it. Scancodes go by the key's
 /// place on the keyboard, so the host's layout decides the character.
 pub fn key_for(scancode: Scancode) -> Option<Key> {
     match scancode {
@@ -29,6 +29,9 @@ pub fn key_for(scancode: Scancode) -> Option<Key> {
         Scancode::MediaStop => Some(Key::Stop),
         Scancode::MediaNextTrack => Some(Key::NextTrack),
         Scancode::MediaPreviousTrack => Some(Key::PreviousTrack),
+        // They change the volume of this computer, which plays the host's sound. Windows does that
+        // itself, before SDL hears of the key.
+        Scancode::VolumeUp | Scancode::VolumeDown | Scancode::Mute => None,
         // SDL's other scancodes up to here are the HID keyboard page's numbers.
         _ => u8::try_from(scancode.to_i32())
             .ok()
