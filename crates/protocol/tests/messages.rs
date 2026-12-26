@@ -103,6 +103,12 @@ fn control() {
     for bitrate_kbps in [MIN_BITRATE_KBPS - 1, MAX_BITRATE_KBPS + 1] {
         out_of_range(ClientControl::Settings { bitrate_kbps });
     }
+    for take_over in [false, true] {
+        round_trip(Opening { take_over });
+    }
+    round_trip(Welcome::Started);
+    round_trip(Welcome::InUse);
+    round_trip(HostControl::TakenOver);
     round_trip(HostControl::Heartbeat { last_frame: None });
     round_trip(HostControl::Heartbeat {
         last_frame: Some(u32::MAX),
