@@ -34,11 +34,11 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, GetNamedPipeServerProcessId,
-    PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+    PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT, PeekNamedPipe,
 };
 use windows::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, GetProcessId, INFINITE, OpenProcess, OpenProcessToken,
-    PROCESS_SYNCHRONIZE, WaitForMultipleObjects,
+    PROCESS_SYNCHRONIZE, WaitForMultipleObjects, WaitForSingleObject,
 };
 use windows::core::{Error, HSTRING, PWSTR};
 use wr_connect_update::Outcome;
@@ -368,6 +368,8 @@ pub struct Pipe {
     /// Set by Windows when the operation that was started is complete.
     done: OwnedHandle,
     other: Option<Arc<OwnedHandle>>,
+    /// Once `other` has ended: how much of what was there then is still to read.
+    left: Option<usize>,
 }
 
 impl Pipe {
@@ -380,7 +382,26 @@ impl Pipe {
             handle,
             done,
             other,
+            left: None,
         })
+    }
+
+    /// How much may be read at most. Once the other process has ended, that is only what was there
+    /// by then: a program of the signed-in user can hold a copy of the helper's end and write for
+    /// ever.
+    fn readable(&mut self) -> usize {
+        if self.left.is_none()
+            && let Some(other) = &self.other
+            // SAFETY: a valid handle; this only looks.
+            && unsafe { WaitForSingleObject(raw(other), 0) } == WAIT_OBJECT_0
+        {
+            let mut there = 0;
+            // SAFETY: valid handle and out pointer. If it fails, there is nothing to read.
+            let _ =
+                unsafe { PeekNamedPipe(raw(&self.handle), None, 0, None, Some(&mut there), None) };
+            self.left = Some(there as usize);
+        }
+        self.left.unwrap_or(usize::MAX)
     }
 
     /// Waits for what `start` starts, and returns how many bytes it moved. It is cancelled if
@@ -436,6 +457,11 @@ fn is_gone(error: &Error) -> bool {
 
 impl Read for Pipe {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let room = buffer.len().min(self.readable());
+        if room == 0 {
+            return Ok(0);
+        }
+        let buffer = &mut buffer[..room];
         // SAFETY: the buffer is borrowed until this returns, and `&mut self` allows only one
         // operation.
         let result = unsafe {
@@ -444,7 +470,12 @@ impl Read for Pipe {
             })
         };
         match result {
-            Ok(count) => Ok(count as usize),
+            Ok(count) => {
+                if let Some(left) = &mut self.left {
+                    *left = left.saturating_sub(count as usize);
+                }
+                Ok(count as usize)
+            }
             Err(e) if is_gone(&e) => Ok(0),
             Err(e) => Err(e.into()),
         }

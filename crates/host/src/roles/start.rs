@@ -159,7 +159,8 @@ pub fn network(exe: &Path, mode: Mode) -> Outcome<(Child, File, File)> {
     Ok((child, our_input.into(), our_output.into()))
 }
 
-/// What main tells the agent or the helper on its command line, which other programs may be able to read.
+/// What main tells the agent or the helper on its command line, which other programs may be able to
+/// read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkWords {
     /// The name of both pipes, from `Waiting::name`.

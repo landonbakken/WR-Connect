@@ -1,5 +1,6 @@
 //! Looks after what the network role needs: the key, the settings, the address and the firewall
-//! rule. Also looks whether somebody is signed in, for the user helper. Each has a problem of its own that is logged once, and tried again until it works.
+//! rule. Also looks whether somebody is signed in, for the user helper. Each has a problem of its
+//! own that is logged once, and tried again until it works.
 //!
 //! All of it is on threads of its own, because every question to Windows can take long.
 

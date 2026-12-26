@@ -323,34 +323,35 @@ where
     Builder::new().spawn(move || {
         for message in messages {
             if let Err(e) = to.send(&message) {
-                let why = why_it_ended(&writes, &e.to_string());
-                let _ = tells.send(Event::Ended { run, why });
+                let _ = tells.send(ended(run, &writes, &e.to_string()));
                 return;
             }
         }
     })?;
     let tell = tell.clone();
     Builder::new().spawn(move || {
-        let why = loop {
+        let last = loop {
             match from.next_message() {
                 Ok(Some(message)) => {
                     if tell.send(event(run, message)).is_err() {
                         return;
                     }
                 }
-                Ok(None) => break why_it_ended(&process, "It closed its pipe."),
-                Err(e) => break why_it_ended(&process, &format!("What it said was wrong: {e}")),
+                Ok(None) => break ended(run, &process, "It closed its pipe."),
+                Err(e) => break ended(run, &process, &format!("What it said was wrong: {e}")),
             }
         };
-        let _ = tell.send(Event::Ended { run, why });
+        let _ = tell.send(last);
     })?;
     Ok(())
 }
 
-fn why_it_ended(process: &Process, otherwise: &str) -> String {
-    match process.wait(Some(EXIT_WITHIN)) {
-        Some(SIGNED_OUT) => "Windows ended it, as it does at sign-out.".into(),
+/// What to tell main about a process whose pipe no longer works.
+fn ended(run: u32, process: &Process, otherwise: &str) -> Event {
+    let why = match process.wait(Some(EXIT_WITHIN)) {
+        Some(SIGNED_OUT) => return Event::SignedOut { run },
         Some(code) => format!("It ended with code {code:#x}."),
         None => otherwise.into(),
-    }
+    };
+    Event::Ended { run, why }
 }

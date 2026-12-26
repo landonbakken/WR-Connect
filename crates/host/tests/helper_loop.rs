@@ -111,6 +111,26 @@ fn it_runs_from_sign_in_to_sign_out() {
 }
 
 #[test]
+fn a_sign_out_that_ends_it_first_is_no_failure() {
+    let mut test = Test::signed_in();
+    test.wait(SECOND * 60, 2);
+    assert_eq!(test.event(Event::SignedOut { run: 2 }), ["kill 2"]);
+    // Nothing is tried before main has heard again who is signed in.
+    assert_eq!(test.wait(SECOND * 60, 0), NOTHING);
+    assert_eq!(test.event(Event::User(None)), NOTHING);
+    assert_eq!(test.wait(SECOND * 60, 0), NOTHING);
+    assert_eq!(test.log[1..], ["The user helper works."]);
+    assert_eq!(test.event(Event::User(Some(7))), ["start 3 in 7"]);
+    // If somebody is still there, the next answer starts it.
+    assert_eq!(test.event(Event::SignedOut { run: 3 }), ["kill 3"]);
+    assert_eq!(test.event(Event::User(Some(7))), ["start 4 in 7"]);
+    // A crash is one.
+    assert_eq!(test.ended(4), ["kill 4"]);
+    assert_eq!(test.wait(FIRST_WAIT, 0), ["start 5 in 7"]);
+    assert!(test.log.last().unwrap().contains("failed"));
+}
+
+#[test]
 fn it_follows_the_monitor_to_another_user() {
     let mut test = Test::signed_in();
     // Already when the monitor is gone, before anybody has looked who is there now.

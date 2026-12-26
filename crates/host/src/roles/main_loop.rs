@@ -76,6 +76,10 @@ pub enum Event {
         run: u32,
         why: String,
     },
+    /// Windows ended the process, as it does at sign-out or shutdown.
+    SignedOut {
+        run: u32,
+    },
     /// The keeper said `STOP` or is gone.
     Stop,
 }
@@ -251,19 +255,31 @@ impl MainLoop {
                     self.heard_helper(message, now);
                 }
             }
-            Event::Ended { run, why } => {
-                if self.network.ended(run, &why, now, &mut self.actions) {
-                    self.end_session(now);
-                }
-                if self.agent.ended(run, &why, now, &mut self.actions) {
-                    self.agent_gone();
-                }
-                self.helper.ended(run, &why, now, &mut self.actions);
+            Event::Ended { run, why } => self.ended(run, &why, now),
+            // No failure of the helper. Whether to start one again is up to the next answer about
+            // who is signed in.
+            Event::SignedOut { run } if self.helper.running() == Some(run) => {
+                self.helper.signed_out(run, now, &mut self.actions);
+                self.user = None;
+            }
+            Event::SignedOut { run } => {
+                let why = "Windows ended it, as it does at sign-out or shutdown.";
+                self.ended(run, why, now);
             }
             Event::Stop => self.stopping = true,
         }
         self.advance(now);
         std::mem::take(&mut self.actions)
+    }
+
+    fn ended(&mut self, run: u32, why: &str, now: Instant) {
+        if self.network.ended(run, why, now, &mut self.actions) {
+            self.end_session(now);
+        }
+        if self.agent.ended(run, why, now, &mut self.actions) {
+            self.agent_gone();
+        }
+        self.helper.ended(run, why, now, &mut self.actions);
     }
 
     fn heard_network(&mut self, message: NetworkToMain, now: Instant) {
@@ -622,6 +638,13 @@ impl<P: Copy + PartialEq> Role<P> {
         if let State::Running { silent_at, .. } = &mut self.state {
             *silent_at = (*silent_at).max(now + SILENT_FOR);
         }
+    }
+
+    /// The end of the running process when that is no failure.
+    fn signed_out(&mut self, run: u32, now: Instant, actions: &mut Vec<Action>) {
+        actions.push(Action::Kill { run });
+        self.state = State::Down { start_at: now };
+        self.news = true;
     }
 
     /// True if this role was running and has now failed.

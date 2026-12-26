@@ -346,6 +346,13 @@ $Code = Invoke-Checks 'Install, update and uninstall' {
         if ($SignedIn) {
             Assert-That ($Helper[0] -match '^host: account S-1-(5-21|12-1)-') 'The user helper is not an ordinary user.'
             Assert-That (-not $Helper[0].Contains('session 0,')) 'The user helper is not on the monitor.'
+            # Without UAC, and for the built-in Administrator, ordinary programs have all rights.
+            $Uac = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System').EnableLUA
+            if ($Uac -eq 0 -or $Helper[0] -match '^host: account S-1-5-21-[\d-]+-500,') {
+                Write-Note '      This user has no ordinary rights to check the user helper for.'
+            } else {
+                Assert-That $Helper[0].Contains(', integrity S-1-16-8192,') 'The user helper does not have ordinary rights.'
+            }
         } else { Write-Note '      Nobody is signed in, so there is no user helper to look at.' }
     }
     Invoke-Check 'a client with the key gets in, and one with another key does not' {
