@@ -25,7 +25,7 @@ Simplicity is a requirement. The owner rejected existing tools for being too com
 - Host sound played on the client
 - **Full access after a restart, at the login and lock screens, and at UAC prompts, with nobody at the host**
 - Immersive mode with one toggle hotkey
-- Clipboard sync in both directions, text and images
+- Clipboard sync in both directions: text, images and files
 - Enter the host's key once on each client, then a one-click connect
 - Required automatic updates for **both host and client**, from one shared GitHub release
 
@@ -39,18 +39,18 @@ Do not build these unless the owner asks:
 
 - Multiple monitors (primary monitor only)
 - Gamepads, touch, pen, microphone
-- File transfer
+- File transfer other than copy and paste
 - Accounts, web interface, relay server, NAT traversal
 - Linux host, more than one client at a time
 
 ## 2. Rules for the agent
 
-1. Work through the milestones in order. Stop at the end of each one and give the owner the manual test list. Do not start the next until they confirm.
+1. Work through the stages in section 11 in order. Stop at the end of each one for a short owner try-out. Do not start the next until they confirm.
 2. Do not copy code from Sunshine, Moonlight, Parsec or their forks. General-purpose libraries are fine.
 3. Check current versions and docs for every crate and OS API before using them. This plan names libraries, not verified versions.
 4. If a choice here proves wrong, explain why and propose a replacement before changing it.
 5. Never claim something was tested on hardware you cannot access. Say what was only compiled.
-6. Never log keystrokes, clipboard contents, the host key, or private keys.
+6. Never log keystrokes, clipboard contents, names of copied files, the host key, or private keys.
 7. Prefer clear errors in plain English over silent retries.
 
 ## 3. Technology
@@ -92,9 +92,9 @@ An ordinary app cannot see or control UAC prompts, the lock screen, or the login
 | Host main | SYSTEM, started by the keeper | Reports health to the keeper. Holds the host key and settings. Starts, watches and restarts the roles below, and passes everything between them. |
 | Network | LocalService without privileges, low integrity, cannot start programs | QUIC, host key check, message parsing |
 | Session agent | SYSTEM, in the active console session | Screen capture, encoding, cursor, keyboard and mouse |
-| User helper (M4) | The signed-in user | Tray icon, clipboard, sound |
+| User helper (Stage 1) | The signed-in user | Sound and clipboard, later the tray icon |
 
-- These are real, separate processes from M1. For development, `wr-connect-host console` runs the same roles as the current user, on this PC only, without installing anything.
+- These are real, separate processes. For development, `wr-connect-host console` runs the same roles as the current user, on this PC only, without installing anything.
 - Main is in the middle, and the others never talk to each other. Each link is two one-way pipes: inherited ones for the network process, and named ones for the session agent, because handles cannot be passed to another session. The names are random, only main's own account can open them, and each side checks the other's process ID.
 - Main checks every message from the network process again, and accepts input only while a client is connected.
 - The split keeps somebody who takes over the network process away from the files, the updater and the key file, but not from the desktop: that process can send input and receive the video, and that means control of the PC.
@@ -172,7 +172,7 @@ The fixed parts are written by hand and tested against literal bytes. Everything
 - Quality is only a limit on the bitrate: Low 8 Mbps, Balanced 20 Mbps, High 40 Mbps. The resolution follows by itself.
 - Below about 4 Mbps, a picture that moves a lot is sent as 720p, coarse below about 2 Mbps, and below about 0.8 Mbps as coarse 540p. Large and ordinary text can then still be read, small text only with effort, and there are 10 to 20 pictures a second instead of 1 to 4. Small changes stay 1080p, and a full, sharp picture follows after a second or two without much movement.
 - Reserve bandwidth for sound before setting the video bitrate.
-- Add forward error correction in milestone 6, only if measurements show it helps.
+- Add forward error correction in Stage 3, only if measurements show it helps.
 
 **Client**
 
@@ -182,7 +182,7 @@ The fixed parts are written by hand and tested against literal bytes. Everything
 - Keep at most one decoded frame waiting. Always show the newest.
 - Scale to fit with letterboxing, and map mouse positions correctly around the black bars.
 
-Basic statistics are written to the log from M1.
+The client prints basic statistics with `--stats`.
 
 **Statistics overlay** (turned on from the session menu): FPS, bitrate, round-trip time, loss, encode time, decode time, estimated total latency, decoder in use, and whether Tailscale is *direct* or *relayed*. Get the last from `tailscale status --json` when available. If relayed, show a small notice, since that is a likely cause of lag.
 
@@ -201,6 +201,7 @@ Basic statistics are written to the log from M1.
 **Keyboard**
 
 - Send physical key positions as USB HID usages (SDL scancodes) and map them to Windows scancodes on the host, including extended keys. The host's layout decides the character.
+- Volume up, volume down and mute change only the client's volume, which is what the owner hears. Play/pause, stop, next and previous go to the host.
 - Test Right Ctrl, Right Alt/AltGr, Print Screen, Pause, numpad, arrow keys and media keys.
 
 **Mouse**
@@ -215,7 +216,7 @@ Basic statistics are written to the log from M1.
 | | On | Off |
 |---|---|---|
 | Window | Borderless fullscreen | Windowed or fullscreen |
-| Alt+Tab, Win, Alt+F4, Ctrl+Esc, Ctrl+Shift+Esc, etc. | Go to the host | Stay on the client |
+| Alt+Tab, Win, Win+Shift+S, Alt+F4, Ctrl+Esc, Ctrl+Shift+Esc, etc. | Go to the host | Stay on the client |
 | Other keys, when focused | Go to the host | Go to the host |
 | Mouse | Confined to the window | Can leave |
 
@@ -238,6 +239,20 @@ Ctrl+Alt+Del cannot be captured by the client, so the host service generates it 
 - On Windows, respect clipboard markers that tell monitoring apps to ignore an item, as password managers use.
 - On Wayland, clipboard access may require focus, so also sync when the client gains focus.
 - Provide an on/off setting on the client.
+
+### Files
+
+- Files and folders work both ways, like text and images.
+- If everything copied would take less than 1 second to send, send it at once to the other computer's temporary folder and put those real files on its clipboard. They then paste into any program, including chat apps that accept only real files on disk. Delete them after 7 days, unless they are still on the clipboard.
+- For anything larger, copying sends only names and sizes. The contents are sent when the owner pastes, straight to where they paste. On Windows, offer these as virtual files, which Explorer copies with its own progress window. Programs that accept only real files cannot paste them.
+- The receiving side asks for a file by its number in the current offer, never by a path. Unsafe names are refused.
+- If a paste would take longer than 5 seconds, ask first, once, on the computer where the owner pastes. The time is the total size divided by the speed measured on this connection, because Tailscale and the internet are often slower than the Wi-Fi.
+- Files have the lowest priority and are sent in small pieces, so input, sound and video stay good.
+
+### Screenshots
+
+- In immersive mode Win+Shift+S opens the host's Snipping Tool. Its picture is sent as lossless PNG, so it is sharper than a screenshot of the video.
+- The client saves the PNG in its own temporary folder and puts both the picture and that file on its clipboard. A path on the host would not work on the client.
 
 ## 9. User interface
 
@@ -286,7 +301,7 @@ Fetch the manifest from `https://github.com/OWNER/REPO/releases/latest/download/
 
 **Host**
 
-The first release has only the keeper and a host that reports it is healthy, offers a small menu and contains the M0 proof. Everything later arrives by update.
+The first release has only the keeper and a host that reports it is healthy, offers a small menu and contains the screen proof. Everything later arrives by update.
 
 1. The keeper checks at service start, every 15 minutes while no client is connected, and immediately when a client with the host key asks. After a failed check it retries in 1 minute.
 2. The keeper never touches the network as SYSTEM. It starts its own `.exe` in *fetch* mode as LocalService, which uses WinHTTP and only streams bytes back through a pipe. The keeper caps the size, writes to a folder only SYSTEM and administrators can write to, and does the signature and hash checks on that copy.
@@ -303,60 +318,24 @@ The first release has only the keeper and a host that reports it is healthy, off
 
 The signing key stays on the owner's laptop, protected by a passphrase they type for each release, and never goes into the repo or GitHub. Because the host installs updates with SYSTEM rights, anyone with this key and access to the repo could control the host. The owner's instructions are in [HOST.md](HOST.md). The backup key is kept offline and is used only if the main one is lost. Losing both means existing installs cannot auto-update.
 
-The update signing key is separate from the host key in section 4. The repository, including the source, becomes public with the first release, in M0. The releases are not signed with a Windows certificate, so tell the owner about SmartScreen warnings, and check whether Smart App Control is on for each PC because it can block unsigned programs.
+The update signing key is separate from the host key in section 4. The repository, including the source, became public with the first release. The releases are not signed with a Windows certificate, so tell the owner about SmartScreen warnings, and check whether Smart App Control is on for each PC because it can block unsigned programs.
 
-## 11. Milestones
+## 11. Stages
 
-### M0: Updating host, and UAC and login screen proof
+On 2026-12-26 the owner judged the video good enough for now and replaced the earlier milestones M0 to M6 with these stages. The items are in [TODO.md](../TODO.md). Statistics and heavy tests wait.
 
-The keeper and a minimal host come first, so the owner installs on the host PC once and later work arrives by update (owner's decision, 2026-12-24). The same visit runs the proof, which is built into the host. Test install, update and rollback on a disposable GitHub Actions Windows runner first, never on the owner's laptop.
+**Built so far:** the keeper and updating host, and video, keyboard and mouse from a Windows client over Tailscale. The *M0 proof* in the code and in HOST.md is the test program for the UAC, lock and login screens. It passed for UAC and lock; the login screen after a restart is still to be tested.
 
-The proof is a small test program showing that capture, hardware encoding and input all work on the UAC and login screens of the owner's PC. If hardware encoding fails there, use a software encoder on those screens only.
+| Stage | Contents | Done when |
+|---|---|---|
+| 1. Functionality | Sound, clipboard for text and images, immersive mode and basic hotkeys | The owner hears the host, copies and pastes both ways, and Alt+Tab and similar act on the host |
+| 2. Advanced systems | File clipboard, full-quality screenshots | Files paste into a folder on the other computer, long transfers ask first, and a host screenshot pastes on the client |
+| 3. Performance | Statistics, smoothness, hardware decoding | No more than about 40 ms added to the network round-trip time at 1080p60, usable at 2% packet loss, recovered within 1 second after a brief dropout |
+| 4. Quality of life | Automatic client updates, client window and menus, host tray, Ubuntu client, full access after a restart, heavy tests | The full owner test in TODO.md passes |
 
-**Done when:** the owner has installed it on the host, it has updated itself, a check succeeded before sign-in after a restart, and the proof's results are clear for both screens.
+Stages 1 to 3 are for the Windows client. Ubuntu follows in Stage 4.
 
-### M1: Video and basic input
-
-Workspace, protocol, QUIC connection, capture, encode, software decode, display, keyboard and absolute mouse. Use the real host key check from the start, with the key read from its file until the tray exists. Write basic statistics to the log.
-
-**Done when:** the owner can use the host desktop from Windows and Ubuntu clients over Tailscale for 15 minutes with no crash, growing delay, or stuck keys.
-
-### M2: Client window and immersive mode
-
-Entering and showing the host key, immersive mode, game mouse, session menu, client window, host tray and automatic reconnecting.
-
-**Done when:** system shortcuts reach the host on Windows and Ubuntu. Ctrl+Shift+I always releases control. Clients without the right key are rejected. Pulling the network cable while holding a key leaves nothing stuck.
-
-### M3: Service, restart, lock screen and UAC
-
-Using what M0 showed, build the remaining roles on top of the keeper. Give the owner a short summary of the security design before writing the full version.
-
-**Done when**, with nobody touching the host:
-
-- The owner restarts the host from the client, reconnects at the login screen, and signs in
-- They lock and unlock it
-- They approve a UAC prompt and control an app running as administrator, without the session dropping
-- Ctrl+Alt+Del works
-- Killing any host role recovers within 10 seconds
-- Reinstalling the host through a remote session comes back by itself
-
-Until this passes, tell the owner not to rely on the program as their only way in.
-
-### M4: Sound and clipboard
-
-**Done when:** sound plays cleanly for 30 minutes on both client OSes with no growing delay, survives changing the output device, and starts after a remote sign-in. Text (including emoji and multiple lines) and images copy both ways, with no loops and no input lag during a large image transfer.
-
-### M5: Automatic updates and releases
-
-Packaging, signing, GitHub workflow, updater and rollback.
-
-**Done when:** publishing one release updates the host and clients on both OSes. Pressing *Connect* works without another click whether the client, the host, or both were out of date, including with nobody signed in to the host. Tests prove both programs reject a bad signature, bad hash, and older version. A deliberately broken release rolls back on each side.
-
-### M6: Smoothness
-
-Hardware decoding, adaptive bitrate, statistics overlay, and error correction if justified. Measure before and after each change.
-
-**Targets:** no more than about 40 ms added on top of network round-trip time at 1080p60. Video and sound stay usable at 2% packet loss and recover within 1 second after a brief dropout.
+Until the restart test and the full owner test pass, tell the owner not to rely on the program as their only way in.
 
 ## 12. Testing
 
@@ -383,8 +362,8 @@ CI must build the host on Windows, build the client on Windows and Ubuntu, and r
 - **Powered-off monitor:** Windows may have no display to capture. The owner may need to leave the monitor on or use an HDMI dummy plug.
 - **Before Windows starts:** a BitLocker PIN, BIOS password or boot menu cannot be controlled by any Windows program. BitLocker without a PIN normally starts by itself, but can ask for a recovery key after firmware changes.
 - **Host powered off or asleep:** the program cannot wake it. Suggest disabling sleep on AC power and enabling the BIOS option to power on after an outage.
-- **Wi-Fi before sign-in:** the host's network must connect without a user signed in. Check this in M0. Ethernet is preferred.
-- **Broken host:** recommend keeping another way to reach the PC until M5 has passed and several real updates have succeeded.
+- **Wi-Fi before sign-in:** the host's network must connect without a user signed in. Check this in the restart test. Ethernet is preferred.
+- **Broken host:** recommend keeping another way to reach the PC until the restart test has passed and several real updates have succeeded.
 - **Do not weaken Windows:** full rights are approved for the service, but do not disable UAC, the lock screen, Defender or the firewall, and do not store the Windows password. Add only the one firewall rule needed.
 - **Anti-cheat:** some games ignore or flag simulated input. Do not attempt to bypass this.
 - **Protected video:** some streaming services appear black. This is expected.
@@ -394,5 +373,5 @@ CI must build the host on Windows, build the client on Windows and Ubuntu, and r
 
 1. Done: the plan was reviewed and the owner answered the open questions.
 2. Done: the M0 proof is built. The owner runs it during the install visit.
-3. Build the updating host, test it, then stop for the owner's one install visit.
-4. Build M1, then stop with exact build, run and test instructions.
+3. Done: the updating host is installed, and remote control works. The restart test on the host is still to be done.
+4. Build Stage 1, starting with sound.
