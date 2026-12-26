@@ -21,5 +21,8 @@ wr-connect-net = { path = "../net" }
 wr-connect-protocol = { path = "../protocol" }
 wr-connect-update.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
+
 [build-dependencies]
 cc = "1.16.0"

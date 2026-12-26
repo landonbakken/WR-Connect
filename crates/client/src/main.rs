@@ -5,8 +5,9 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use wr_connect_client::args::{self, Command, HELP, Wanted};
-use wr_connect_client::connect::{connect, default_key_file, find, read_key};
+use wr_connect_client::connect::{connect, default_key_file, find, read_key, user_folder};
 use wr_connect_client::session::{self, End, Options};
+use wr_connect_client::settings::{SETTINGS_FILE, load_immersive, save_immersive};
 use wr_connect_client::stats::Report;
 
 const STATS_EVERY: Duration = Duration::from_secs(5);
@@ -54,8 +55,18 @@ fn run(wanted: Wanted) -> Result<End, String> {
 
     let sdl = sdl3::init().map_err(|e| format!("Could not start the display: {e}"))?;
     let mut print = |report: Report| eprintln!("{report}");
+    let file = user_folder().map(|folder| folder.join(SETTINGS_FILE));
+    let mut remember = |on| {
+        if let Some(file) = &file
+            && let Err(why) = save_immersive(file, on)
+        {
+            eprintln!("{why}");
+        }
+    };
     let options = Options {
         view_only: wanted.view_only,
+        immersive: file.as_deref().is_none_or(load_immersive),
+        immersive_changed: &mut remember,
         stats: wanted.stats.then_some((STATS_EVERY, &mut print)),
     };
     session::run(&sdl, connected, options)

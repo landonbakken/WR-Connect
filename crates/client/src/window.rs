@@ -5,19 +5,21 @@
 
 use std::ptr::{self, NonNull};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sdl3::event::{Event, WindowEvent};
 use sdl3::mouse as mouse_util;
 use sdl3::pixels::{Color, PixelFormat};
-use sdl3::render::{WindowCanvas, create_renderer};
+use sdl3::render::{BlendMode, FRect, WindowCanvas, create_renderer};
 use sdl3::surface::Surface;
-use sdl3::sys::{events, mouse, pixels, properties, rect, render, surface};
+use sdl3::sys::{events, mouse, pixels, properties, rect, render, surface, video};
 use sdl3::{EventPump, Sdl};
 use wr_connect_protocol::messages::Cursor;
 
 use crate::cursor::{self, CursorReceiver, CursorSender, HostCursor, Image, Shown, Sizes};
 use crate::letterbox::Letterbox;
+#[cfg(windows)]
+use crate::media_keys::MediaKeys;
 use crate::picture::Picture;
 
 /// A picture that owns its planes, without gaps between rows.
@@ -333,6 +335,12 @@ pub struct Window {
     /// The event that says a picture is waiting.
     wake: u32,
     shown: u64,
+    immersive: bool,
+    /// Only while immersive mode is on and the window has the keyboard.
+    #[cfg(windows)]
+    media_keys: Option<MediaKeys>,
+    /// A message over the picture, and when it goes away.
+    message: Option<(&'static str, Instant)>,
 }
 
 impl Window {
@@ -389,6 +397,10 @@ impl Window {
             held: OwnedPicture::default(),
             wake,
             shown: 0,
+            immersive: false,
+            #[cfg(windows)]
+            media_keys: None,
+            message: None,
         };
         Ok((window, pictures_in))
     }
@@ -485,6 +497,11 @@ impl Window {
                 self.draw()?;
                 self.canvas.present();
             }
+            // SDL takes its own grabs again by itself.
+            Event::Window {
+                win_event: WindowEvent::FocusGained | WindowEvent::FocusLost,
+                ..
+            } => self.hold_media_keys(),
             // The graphics driver restarted and the textures are gone.
             Event::RenderDeviceReset { .. } | Event::RenderTargetsReset { .. } => {
                 self.texture = None;
@@ -495,6 +512,78 @@ impl Window {
             _ => {}
         }
         Ok(Some(event))
+    }
+
+    /// Turns fullscreen on or off, and keeps the mouse and the system's shortcuts in the window or
+    /// lets them go. They are only kept while the window has the keyboard.
+    pub fn set_immersive(&mut self, on: bool) {
+        self.immersive = on;
+        // SDL would minimize the window for Alt+Tab, and close it for Alt+F4.
+        sdl3::hint::set("SDL_ALLOW_ALT_TAB_WHILE_GRABBED", "0");
+        sdl3::hint::set("SDL_WINDOWS_CLOSE_ON_ALT_F4", if on { "0" } else { "1" });
+        self.grab(on);
+        if let Err(why) = self.sdl_window().set_fullscreen(on) {
+            eprintln!("Could not change to or from fullscreen: {why}");
+        }
+    }
+
+    /// Hides the window and lets go of the mouse and keyboard, for when nobody handles its events
+    /// any more.
+    pub fn let_go(&mut self) {
+        self.immersive = false;
+        self.grab(false);
+        self.sdl_window().hide();
+    }
+
+    fn grab(&mut self, on: bool) {
+        self.sdl_window().set_keyboard_grab(on);
+        self.sdl_window().set_mouse_grab(on);
+        self.hold_media_keys();
+    }
+
+    #[cfg(windows)]
+    fn hold_media_keys(&mut self) {
+        // SAFETY: the window is alive, and the name is SDL's own constant.
+        let real = !unsafe {
+            properties::SDL_GetPointerProperty(
+                video::SDL_GetWindowProperties(self.canvas.window().raw()),
+                video::SDL_PROP_WINDOW_WIN32_HWND_POINTER,
+                ptr::null_mut(),
+            )
+        }
+        .is_null();
+        // The dummy window of a test must leave the real keyboard alone.
+        if !(self.immersive && real && self.canvas.window().has_input_focus()) {
+            self.media_keys = None;
+        } else if self.media_keys.is_none() {
+            self.media_keys = MediaKeys::take().inspect_err(|why| eprintln!("{why}")).ok();
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn hold_media_keys(&mut self) {}
+
+    /// Shows a line of plain ASCII over the picture until `expire_message` is called at `end` or
+    /// later.
+    pub fn show_message(&mut self, text: &'static str, end: Instant) -> Result<(), String> {
+        self.message = Some((text, end));
+        self.draw()?;
+        self.canvas.present();
+        Ok(())
+    }
+
+    pub fn expire_message(&mut self, now: Instant) -> Result<(), String> {
+        if self.message_end().is_some_and(|end| now >= end) {
+            self.message = None;
+            self.draw()?;
+            self.canvas.present();
+        }
+        Ok(())
+    }
+
+    /// When the message that shows now should go away.
+    pub fn message_end(&self) -> Option<Instant> {
+        self.message.map(|(_, end)| end)
     }
 
     /// Where the picture is now, for mapping mouse positions. `None` before the first picture.
@@ -537,8 +626,35 @@ impl Window {
         texture.update(&picture)
     }
 
-    /// Black, with the picture in the middle.
     fn draw(&mut self) -> Result<(), String> {
+        self.draw_picture()?;
+        self.draw_message()
+            .map_err(|e| format!("Could not draw the message: {e}"))
+    }
+
+    /// White on a dark box, at the top in the middle.
+    fn draw_message(&mut self) -> Result<(), sdl3::Error> {
+        let Some((text, _)) = self.message else {
+            return Ok(());
+        };
+        let (width, height) = self.canvas.output_size()?;
+        // SDL's letters are squares of 8, with half a letter of space around them here.
+        let (box_width, box_height) = (text.len() as f32 * 8.0 + 8.0, 16.0);
+        let scale = (height / 360).max(2) as f32;
+        let scale = scale.min(width as f32 / box_width);
+        let (left, top) = ((width as f32 / scale - box_width) / 2.0, 8.0);
+        self.canvas.set_scale(scale, scale)?;
+        self.canvas.set_blend_mode(BlendMode::Blend);
+        self.canvas.set_draw_color(Color::RGBA(0, 0, 0, 200));
+        self.canvas
+            .fill_rect(FRect::new(left, top, box_width, box_height))?;
+        self.canvas.set_draw_color(Color::WHITE);
+        self.canvas.draw_debug_text(text, (left + 4.0, top + 4.0))?;
+        self.canvas.set_scale(1.0, 1.0)
+    }
+
+    /// Black, with the picture in the middle.
+    fn draw_picture(&mut self) -> Result<(), String> {
         self.canvas.set_draw_color(Color::BLACK);
         self.canvas.clear();
         let (Some(texture), Some(letterbox)) = (&self.texture, self.letterbox()) else {

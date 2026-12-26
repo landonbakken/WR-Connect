@@ -15,8 +15,8 @@ pub const KEY_FILE: &str = "host.key";
 /// Much more than a key with any spacing.
 const MAX_KEY_BYTES: u64 = 1024;
 
-/// Where this user's key is if no other file is named.
-pub fn default_key_file() -> Result<PathBuf, String> {
+/// Where this user's files are, or `None` if the system does not say.
+pub fn user_folder() -> Option<PathBuf> {
     // Not the roaming folder, which Windows may copy to other computers.
     #[cfg(windows)]
     let folder = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
@@ -25,8 +25,13 @@ pub fn default_key_file() -> Result<PathBuf, String> {
         .map(PathBuf::from)
         .filter(|folder| folder.is_absolute())
         .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".config")));
-    folder
-        .map(|folder| folder.join(PRODUCT).join(KEY_FILE))
+    folder.map(|folder| folder.join(PRODUCT))
+}
+
+/// Where this user's key is if no other file is named.
+pub fn default_key_file() -> Result<PathBuf, String> {
+    user_folder()
+        .map(|folder| folder.join(KEY_FILE))
         .ok_or("This user has no settings folder. Name the key's file with \"--key\".".into())
 }
 

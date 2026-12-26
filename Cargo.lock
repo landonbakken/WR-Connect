@@ -1285,6 +1285,7 @@ version = "0.1.4"
 dependencies = [
  "cc",
  "sdl3",
+ "windows",
  "wr-connect-net",
  "wr-connect-protocol",
  "wr-connect-update",

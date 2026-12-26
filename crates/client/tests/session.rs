@@ -160,6 +160,8 @@ fn session(sdl: &Sdl, view_only: bool, script: impl FnOnce(Player) + Send + 'sta
     };
     let options = Options {
         view_only,
+        immersive: false,
+        immersive_changed: &mut |_| {},
         stats: Some((Duration::from_millis(20), &mut report)),
     };
     let end = run(sdl, connected, options).unwrap();

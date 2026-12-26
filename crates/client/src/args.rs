@@ -14,9 +14,11 @@ wr-connect-client <host> [options]
 <host> is the host's IP address or name, with :port if it is not 47850.
   --key <file>  the file with the host key, if it is not in the usual place
   --take-over   disconnect another computer that is connected
-  --view-only   send no keyboard or mouse input
+  --view-only   send no keyboard or mouse input, and never use immersive mode
   --stats       show statistics every 5 seconds
   --help        show this
+Ctrl+Shift+I turns immersive mode on or off. While it is on, the window fills the screen, and
+shortcuts such as Alt+Tab act on the host.
 Exit codes: 0 window closed, 1 could not start or connect, 2 unknown words,
 3 connection lost, 4 another computer took over, 5 the video cannot be decoded.";
 
