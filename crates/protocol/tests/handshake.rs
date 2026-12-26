@@ -8,7 +8,8 @@ use wr_connect_update::Version;
 
 const EXPORTED: [u8; 32] = [0xA5; 32];
 const OTHER_SESSION: [u8; 32] = [0x5A; 32];
-// Calculated with Python's hmac and hashlib for the key 00 01 02 .. 1f and `EXPORTED`.
+// Calculated with Python's hmac and hashlib for the key 00 01 02 .. 1f and `EXPORTED`, as was the
+// checksum at the end of `KEY_TEXT`. The bytes of versions and answers were checked with its struct.
 const CLIENT_PROOF: &str = "477405f0635b2708a2c6a488e3c80fd331faad02d4b84127c2159fee9b945c9f";
 const HOST_PROOF: &str = "183e2d25a5ea2de1dcaa2930c65a77f87ad530f57efb0264fc1920a43a9210b0";
 const KEY_TEXT: &str = "00010203 04050607 08090a0b 0c0d0e0f \
@@ -190,7 +191,7 @@ fn any_difference_in_the_version_is_a_mismatch() {
         theirs[index] ^= 0x80;
         assert!(matches!(waiting.version(&theirs), Versions::Different(_)));
     }
-    assert_eq!(mismatch().theirs.to_string(), "1.2.4");
+    assert_eq!(mismatch().theirs().to_string(), "1.2.4");
 
     let largest = Version {
         major: u32::MAX,
@@ -203,7 +204,7 @@ fn any_difference_in_the_version_is_a_mismatch() {
     let Versions::Different(mismatch) = waiting.version(&bytes) else {
         panic!("different versions matched");
     };
-    assert_eq!(mismatch.theirs, largest);
+    assert_eq!(mismatch.theirs(), largest);
 }
 
 #[test]
@@ -212,17 +213,14 @@ fn requests_have_fixed_bytes_and_unknown_ones_get_an_answer() {
         (Request::Status, 1),
         (Request::Check, 2),
         (Request::Retry, 3),
+        (Request::TakeOver, 4),
     ] {
         assert_eq!(mismatch().ask(request).0, [byte]);
-        assert_eq!(
-            mismatch()
-                .request([byte])
-                .unwrap_or_else(|_| panic!())
-                .request,
-            request
-        );
+        let asked = mismatch().request([byte]).unwrap_or_else(|_| panic!());
+        assert_eq!(asked.request(), request);
+        assert_eq!(asked.theirs().to_string(), "1.2.4");
     }
-    for byte in (0..=u8::MAX).filter(|byte| !(1..=3).contains(byte)) {
+    for byte in (0..=u8::MAX).filter(|byte| !(1..=4).contains(byte)) {
         let Err(bytes) = mismatch().request([byte]) else {
             panic!("request {byte} was accepted");
         };
@@ -252,6 +250,7 @@ fn answers_have_fixed_bytes() {
         b"\x02\x00\x05No \xC3\xA9"
     );
     assert_eq!(send_answer(Status::UnknownRequest, "x"), [3, 0, 1, b'x']);
+    assert_eq!(send_answer(Status::InUse, ""), [4, 0, 0]);
     assert_eq!(
         read_answer(b"\x02\x00\x05No \xC3\xA9").unwrap(),
         Answer {
@@ -259,12 +258,20 @@ fn answers_have_fixed_bytes() {
             text: "No é".into()
         }
     );
-    assert_eq!(read_answer(&[1, 0, 0]).unwrap().text, "");
+    for (byte, status) in [
+        (1, Status::Fine),
+        (2, Status::Failed),
+        (3, Status::UnknownRequest),
+        (4, Status::InUse),
+    ] {
+        let answer = read_answer(&[byte, 0, 0]).unwrap();
+        assert_eq!((answer.status, answer.text.as_str()), (Some(status), ""));
+    }
 }
 
 #[test]
 fn an_unknown_status_still_shows_its_text() {
-    for status in (0..=u8::MAX).filter(|status| !(1..=3).contains(status)) {
+    for status in (0..=u8::MAX).filter(|status| !(1..=4).contains(status)) {
         let answer = read_answer(&[status, 0, 2, b'h', b'i']).unwrap();
         assert_eq!((answer.status, answer.text.as_str()), (None, "hi"));
     }
@@ -297,7 +304,7 @@ fn text_is_cut_between_characters_and_cleaned() {
 }
 
 #[test]
-fn key_text_is_fixed_and_forgives_spaces_and_case() {
+fn key_text_is_fixed_and_forgives_what_copying_adds() {
     assert_eq!(key().to_text(), KEY_TEXT);
     let one_per_line: String = KEY_TEXT.chars().map(|c| format!("{c}\r\n")).collect();
     for text in [
@@ -306,6 +313,12 @@ fn key_text_is_fixed_and_forgives_spaces_and_case() {
         KEY_TEXT.replace(' ', ""),
         format!("\t {}\u{A0}\r\n", KEY_TEXT.replace(' ', "\r\n")),
         one_per_line,
+        KEY_TEXT.replace(' ', "-"),
+        KEY_TEXT.replace(' ', "\u{2010}\u{2011}"),
+        format!(
+            "\u{FEFF}{}\u{2060}",
+            KEY_TEXT.replace(' ', "\u{200B}\u{200C}\u{200D}")
+        ),
     ] {
         let read: HostKey = text.parse().unwrap_or_else(|error| panic!("{error}"));
         assert_eq!(read.to_text(), KEY_TEXT);
@@ -345,6 +358,14 @@ fn key_text_with_a_mistake_is_refused() {
     }
 }
 
+#[test]
+fn text_around_the_key_is_explained() {
+    for text in [format!("Host key: {KEY_TEXT}"), format!("{KEY_TEXT} 0")] {
+        let error = text.parse::<HostKey>().err().unwrap();
+        assert!(error.ends_with("Copy only the key."), "{error}");
+    }
+}
+
 /// One try with the right or the wrong key, `at` seconds after the start.
 fn attempt(slow_down: &mut SlowDown, from: IpAddr, start: Instant, at: u64, right: bool) -> u8 {
     let key_used = if right { key() } else { wrong_key() };
@@ -366,15 +387,15 @@ fn repeated_wrong_keys_wait_longer_but_never_too_long() {
     // The third is the last free one. Each wrong key from then on is followed by a wait.
     for wait in [1, 2, 4, 8, 16, 30, 30, 30] {
         assert_eq!(attempt(slow_down, OWNER, start, at, false), 2);
-        // Even the right key has to wait, or the answer would show that it was right. Trying
-        // during the wait does not make it longer.
+        // Trying during the wait does not make it longer.
         for _ in 0..10 {
             assert_eq!(attempt(slow_down, OWNER, start, at, false), 3);
         }
-        assert_eq!(attempt(slow_down, OWNER, start, at + wait - 1, true), 3);
+        assert_eq!(attempt(slow_down, OWNER, start, at + wait - 1, false), 3);
         at += wait;
     }
-    // After the wait the right key works at once and clears the mistakes.
+    assert_eq!(attempt(slow_down, OWNER, start, at, false), 2);
+    // The right key works at once, even during a wait, and clears the mistakes.
     assert_eq!(attempt(slow_down, OWNER, start, at, true), 1);
     for _ in 0..3 {
         assert_eq!(attempt(slow_down, OWNER, start, at, false), 2);
@@ -388,8 +409,20 @@ fn a_very_large_number_of_wrong_keys_does_not_overflow() {
     for turn in 0..200 {
         assert_eq!(attempt(slow_down, OWNER, start, turn * 30, false), 2);
     }
-    assert_eq!(attempt(slow_down, OWNER, start, 199 * 30 + 29, true), 3);
-    assert_eq!(attempt(slow_down, OWNER, start, 200 * 30, true), 1);
+    assert_eq!(attempt(slow_down, OWNER, start, 199 * 30 + 29, false), 3);
+    assert_eq!(attempt(slow_down, OWNER, start, 200 * 30, false), 2);
+}
+
+#[test]
+fn a_wrong_key_from_the_owners_address_does_not_lock_out_the_owner() {
+    let (slow_down, start) = (&mut SlowDown::default(), Instant::now());
+    for at in 0..1000 {
+        for _ in 0..5 {
+            attempt(slow_down, OWNER, start, at, false);
+        }
+        assert_eq!(attempt(slow_down, OWNER, start, at, false), 3);
+        assert_eq!(attempt(slow_down, OWNER, start, at, true), 1);
+    }
 }
 
 #[test]
@@ -415,10 +448,12 @@ fn other_addresses_do_not_lock_out_the_owner() {
         assert_eq!(attempt(slow_down, attacker, start, 0, false), 3);
         assert_eq!(attempt(slow_down, OWNER, start, 0, true), 1);
     }
-    // Only the latest are remembered, so memory stays small.
+    // Only the latest are remembered, so memory stays small. Latest first, because a wrong key
+    // from a forgotten address replaces the oldest.
     let waiting = (0..1000u32)
+        .rev()
         .map(|number| IpAddr::V4(Ipv4Addr::from(0x0A00_0000 + number)))
-        .filter(|from| attempt(slow_down, *from, start, 0, true) == 3)
+        .filter(|from| attempt(slow_down, *from, start, 0, false) == 3)
         .count();
     assert_eq!(waiting, MAX_ADDRESSES);
 }

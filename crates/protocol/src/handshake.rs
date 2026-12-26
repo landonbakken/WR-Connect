@@ -4,7 +4,8 @@
 //! # Order
 //!
 //! All of it runs on the first two-way stream, which the client opens inside a TLS 1.3 session
-//! with [`ALPN`] and without early data. Numbers are big-endian.
+//! with [`ALPN`] and without early data. Numbers are big-endian. Every length is known before
+//! reading, so read exactly that many bytes and never wait for the end of the stream.
 //!
 //! | From | Bytes | Meaning |
 //! |---|---|---|
@@ -25,6 +26,31 @@
 //!
 //! Each step gives the next one, so none can be skipped, and takes an array of exactly the bytes
 //! to read for it.
+//!
+//! # Who closes
+//!
+//! Closing a QUIC connection drops bytes that have not arrived. So whoever receives the last
+//! message closes the connection, and its sender waits for that, but at most 5 seconds. The last
+//! message always goes to the client: a refusal, a host's proof that is wrong, a version it asks
+//! nothing about, or the text of the answer.
+//!
+//! # The cryptography
+//!
+//! Every release must keep offering and accepting all of these with [`ALPN`], or it could not
+//! reach an old host to update it. It may offer others too.
+//!
+//! | | |
+//! |---|---|
+//! | QUIC | version 1 (RFC 9000) |
+//! | TLS | 1.3 |
+//! | Cipher suite | `TLS_AES_128_GCM_SHA256` |
+//! | Key exchange group | `x25519` |
+//! | Certificate | X.509 with an ECDSA P-256 key, signing as `ecdsa_secp256r1_sha256` |
+//!
+//! The client accepts any certificate, but must verify the host's TLS handshake signature.
+//!
+//! To change the cryptography later, offer a new ALPN name beside the old one. Two sides that
+//! both know the new name use it, and the old name stays for old hosts.
 //!
 //! # The proofs
 //!
@@ -47,7 +73,8 @@
 //!   in the certificate or the TLS server name.
 //! - Without a [`Ready`], allow no other stream or datagram. Close if a step takes too long,
 //!   also after the key check.
-//! - Let a last reply arrive before closing. Closing a QUIC connection drops unsent bytes.
+//! - A host that is in use still answers other connections up to here. Only
+//!   [`Request::TakeOver`] may end a session before the versions match.
 
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
@@ -70,6 +97,7 @@ pub const VERSION_BYTES: usize = 12;
 
 pub const RESULT_OK: u8 = 1;
 pub const RESULT_WRONG_KEY: u8 = 2;
+/// Also a wrong key, after too many others. The right key is always let in.
 pub const RESULT_TRY_LATER: u8 = 3;
 
 /// Longest text in an answer, in bytes.
@@ -124,20 +152,20 @@ impl HostKey {
     }
 }
 
-/// Reads [`HostKey::to_text`], with spaces and line ends anywhere, in upper or lower case. The
-/// error never repeats any of the text.
+/// Reads [`HostKey::to_text`] in upper or lower case, with spaces, line ends, hyphens and the
+/// invisible characters that copying can add anywhere. The error never repeats any of the text.
 impl FromStr for HostKey {
     type Err = String;
 
     fn from_str(text: &str) -> Result<Self, String> {
         let mut bytes = [0; KEY_BYTES + CHECKSUM_BYTES];
         let mut digits = 0;
-        for character in text.chars().filter(|character| !character.is_whitespace()) {
-            let digit = character
-                .to_digit(16)
-                .ok_or("The key may only have the digits 0-9 and the letters a-f.")?;
+        for character in text.chars().filter(|character| !is_skipped(*character)) {
+            let digit = character.to_digit(16).ok_or(
+                "The key may only have the digits 0-9 and the letters a-f. Copy only the key.",
+            )?;
             if digits == KEY_DIGITS {
-                return Err("The key is too long. Copy it again.".into());
+                return Err("The key is too long. Copy only the key.".into());
             }
             bytes[digits / 2] = bytes[digits / 2] << 4 | digit as u8;
             digits += 1;
@@ -151,6 +179,14 @@ impl FromStr for HostKey {
         }
         Ok(key)
     }
+}
+
+fn is_skipped(character: char) -> bool {
+    character.is_whitespace()
+        || matches!(
+            character,
+            '-' | '\u{2010}' | '\u{2011}' | '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}'
+        )
 }
 
 /// Why the client must stop.
@@ -170,7 +206,8 @@ impl fmt::Display for Refused {
             Self::WrongKey => write!(f, "The host says that the host key is wrong."),
             Self::TryLater => write!(
                 f,
-                "The host got too many wrong host keys. Try again in {} seconds.",
+                "The host says that the host key is wrong, like others before it. Check the key, \
+                 then try again in {} seconds.",
                 MAX_WAIT.as_secs()
             ),
             Self::Other(result) => write!(
@@ -248,16 +285,14 @@ pub fn check_client(
     from: IpAddr,
     now: Instant,
 ) -> HostCheck {
-    if slow_down.must_wait(from, now) {
-        return HostCheck::Refused {
-            reply: [RESULT_TRY_LATER],
-        };
-    }
     if !bool::from(key.proof(CLIENT_LABEL, exported).ct_eq(proof)) {
-        slow_down.wrong_key(from, now);
-        return HostCheck::Refused {
-            reply: [RESULT_WRONG_KEY],
+        let result = if slow_down.must_wait(from, now) {
+            RESULT_TRY_LATER
+        } else {
+            slow_down.wrong_key(from, now);
+            RESULT_WRONG_KEY
         };
+        return HostCheck::Refused { reply: [result] };
     }
     slow_down.right_key(from);
     let mut reply = [RESULT_OK; 1 + PROOF_BYTES];
@@ -268,7 +303,11 @@ pub fn check_client(
     }
 }
 
-/// The other side knows the host key. Only the checks above can make one.
+/// The other side knows the host key. Only the checks above can make one:
+///
+/// ```compile_fail
+/// let proved = wr_connect_protocol::handshake::Proved(());
+/// ```
 pub struct Proved(());
 
 impl Proved {
@@ -309,14 +348,29 @@ pub enum Versions {
 }
 
 /// Both checks passed. Require one wherever other messages, streams or datagrams begin.
+/// Only the checks above can make one:
+///
+/// ```compile_fail
+/// let ready = wr_connect_protocol::handshake::Ready(());
+/// ```
 pub struct Ready(());
 
 /// The other side has the key but another version. The older side is the one to update.
+/// Only the checks above can make one:
+///
+/// ```compile_fail
+/// # use wr_connect_protocol::handshake::Mismatch;
+/// let mismatch = Mismatch { theirs: wr_connect_update::VERSION };
+/// ```
 pub struct Mismatch {
-    pub theirs: Version,
+    theirs: Version,
 }
 
 impl Mismatch {
+    pub fn theirs(&self) -> Version {
+        self.theirs
+    }
+
     /// For the client: the byte to send. It can ask once per connection.
     pub fn ask(self, request: Request) -> ([u8; 1], AwaitAnswer) {
         ([request as u8], AwaitAnswer(()))
@@ -329,16 +383,22 @@ impl Mismatch {
             1 => Request::Status,
             2 => Request::Check,
             3 => Request::Retry,
+            4 => Request::TakeOver,
             _ => {
                 let text = "The host is too old to understand this request.";
                 return Err(answer(Status::UnknownRequest, text));
             }
         };
-        Ok(Asked { request })
+        Ok(Asked {
+            request,
+            theirs: self.theirs,
+        })
     }
 }
 
-/// All that a client may ask of a host with another version.
+/// All that a client may ask of a host with another version. Only `TakeOver` may disconnect
+/// another computer. While one is connected, the host answers the others with [`Status::InUse`],
+/// and the update that `Check` or `Retry` asks for waits until that computer is done.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Request {
@@ -348,6 +408,9 @@ pub enum Request {
     Check = 2,
     /// Try again the version that was rolled back.
     Retry = 3,
+    /// End the session of the computer that is connected, if there is one, and tell it why. Then
+    /// do the same as `Check`, and nothing else. Send it only when the owner has agreed.
+    TakeOver = 4,
 }
 
 /// How the host's update stands.
@@ -357,17 +420,38 @@ pub enum Status {
     /// Nothing is wrong. Connect again in a while to see whether the version has changed.
     Fine = 1,
     /// The update failed or was rolled back. The text says why. Offer *Try again*.
+    ///
+    /// Only for a failed version that is the client's own ([`Asked::theirs`]) or newer. After an
+    /// older one failed, the client's version may still work, so the answer is `Fine`.
     Failed = 2,
     /// The host is too old for this request.
     UnknownRequest = 3,
+    /// Another computer is connected, which holds the update back. This goes before `Fine` and
+    /// `Failed`. Ask the owner whether to send [`Request::TakeOver`] on a new connection.
+    InUse = 4,
 }
 
-/// The host has a request to answer.
+/// The host has a request to answer. Only the checks above can make one:
+///
+/// ```compile_fail
+/// # use wr_connect_protocol::handshake::{Asked, Request};
+/// let asked = Asked { request: Request::Check, theirs: wr_connect_update::VERSION };
+/// ```
 pub struct Asked {
-    pub request: Request,
+    request: Request,
+    theirs: Version,
 }
 
 impl Asked {
+    pub fn request(&self) -> Request {
+        self.request
+    }
+
+    /// The client's version.
+    pub fn theirs(&self) -> Version {
+        self.theirs
+    }
+
     /// The bytes to send. Text that is too long is cut off.
     pub fn answer(self, status: Status, text: &str) -> Vec<u8> {
         answer(status, text)
@@ -401,6 +485,7 @@ impl AwaitAnswer {
             1 => Some(Status::Fine),
             2 => Some(Status::Failed),
             3 => Some(Status::UnknownRequest),
+            4 => Some(Status::InUse),
             _ => None,
         };
         Ok(AwaitText { status, length })
@@ -448,12 +533,12 @@ pub const FORGET_AFTER: Duration = Duration::from_secs(10 * 60);
 /// How many addresses are remembered. One more replaces the one that was wrong longest ago.
 pub const MAX_ADDRESSES: usize = 64;
 
-/// Slows down repeated wrong keys. The host keeps one for all connections.
+/// Slows down repeated wrong keys. The host keeps one for all connections. The right key never
+/// has to wait, even from an address that others with a wrong key share.
 ///
 /// The key is far too long to guess, so this only keeps a faulty or hostile client from filling
-/// the log and wasting time. That is why it would rather forget an attacker than lock out the
-/// owner: each address waits only for its own mistakes, never longer than [`MAX_WAIT`], and tries
-/// made during a wait do not make it longer.
+/// the log: do not log a [`RESULT_TRY_LATER`]. Each address waits only for its own mistakes, never
+/// longer than [`MAX_WAIT`], and tries made during a wait do not make it longer.
 #[derive(Default)]
 pub struct SlowDown {
     addresses: Vec<Mistakes>,
