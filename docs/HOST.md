@@ -249,9 +249,19 @@ If you give up, type `6` to uninstall. The PC is then as before, apart from the 
 - If they are missing or old, look in `C:\Program Files\WR-Connect\data\logs`. The service uses that folder when it cannot trust the normal one.
 - If the service itself fails: Event Viewer > Windows Logs > Application, source `WR-Connect`
 
+**The host key** is what lets your other computers in. **Anyone who has it and can reach the host over the network controls the whole PC**, also when nobody is signed in. Treat it like the PC's administrator password:
+
+1. On the host, start the newest `wr-connect-host.exe` and choose **Show the host key**. It needs administrator rights. The first time, it makes the key.
+2. Type or paste the 72 digits into WR-Connect on each computer that may control the host. Mistakes are noticed. Then close the window.
+3. Do not send the key in a message or keep a photo of it. You can always show it again.
+
+- **If somebody else may have it:** delete `C:\ProgramData\WR-Connect\host.key` as an administrator, restart the PC, show the new key and enter it on each computer again. The old one then opens nothing.
+- **If it says that this installation did not make the key,** somebody put that file there. Do the same.
+- Uninstalling deletes the key. Repairing and updating keep it.
+
 **Repair:** download the **newest** release on the host, start it and choose `1`. It replaces damaged files and turns the service back on. An older file also works, but it puts back the older service and signing keys. The host program then updates itself again. The service does not.
 
-**Uninstall:** start a downloaded copy, not the one in `C:\Program Files`, and choose `6`. It removes the service, the programs, the settings and the logs.
+**Uninstall:** start the newest downloaded copy, not the one in `C:\Program Files`, and choose `6`. It removes the service, the programs, the settings, the host key, the logs and the firewall rule. The 0.1.0 program does not know the firewall rule and leaves it there.
 
 ## 6. What would still need a visit
 

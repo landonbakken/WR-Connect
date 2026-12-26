@@ -11,6 +11,7 @@ pub enum Command {
     Run,
     Install,
     Status,
+    ShowKey,
     Proof,
     ProofReport,
     ProofRemove,
@@ -45,6 +46,7 @@ impl Command {
             Self::Run => HOST_RUN_ARGUMENT,
             Self::Install => "install",
             Self::Status => "status",
+            Self::ShowKey => "show-key",
             Self::Proof => "proof",
             Self::ProofReport => "proof-report",
             Self::ProofRemove => "proof-remove",
@@ -62,6 +64,7 @@ pub const HELP: &str = "\
 Run with no words for the menu, or with one of these:
   install [--silent]    install or repair
   status                what is installed and running
+  show-key              show the host key, and make one if there is none
   proof                 run the screen proof
   proof-report          show the screen proof's report
   proof-remove          remove the screen proof
@@ -85,6 +88,7 @@ pub fn parse(words: &[String]) -> Result<Request, String> {
         Command::Menu,
         Command::Install,
         Command::Status,
+        Command::ShowKey,
         Command::Proof,
         Command::ProofReport,
         Command::ProofRemove,

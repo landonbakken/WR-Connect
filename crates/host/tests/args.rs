@@ -25,6 +25,7 @@ fn every_command_has_a_word_that_works() {
     for command in [
         Command::Install,
         Command::Status,
+        Command::ShowKey,
         Command::Proof,
         Command::ProofReport,
         Command::ProofRemove,
@@ -43,7 +44,12 @@ fn every_command_has_a_word_that_works() {
 fn only_install_and_uninstall_can_be_silent() {
     assert!(parse(&words("install --silent")).unwrap().silent);
     assert!(parse(&words("uninstall --silent")).unwrap().silent);
-    for line in ["status --silent", "proof --silent", "proof-remove --silent"] {
+    for line in [
+        "status --silent",
+        "show-key --silent",
+        "proof --silent",
+        "proof-remove --silent",
+    ] {
         assert!(parse(&words(line)).is_err(), "{line}");
     }
     assert!(parse(&words("install --silent --pause")).is_err());
@@ -73,6 +79,7 @@ fn what_needs_administrator_rights() {
     for command in [
         Command::Install,
         Command::Uninstall,
+        Command::ShowKey,
         Command::Proof,
         Command::ProofReport,
         Command::ProofRemove,

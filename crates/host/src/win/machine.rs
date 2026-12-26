@@ -119,13 +119,15 @@ impl Machine for Windows {
     }
 
     fn secure_folders(&mut self) -> Outcome<()> {
-        let folders = [
-            (&self.layout.program_folder, security::PROGRAM_FOLDER),
-            (&self.layout.data_folder, security::DATA_FOLDER),
-        ];
-        for (folder, permissions) in folders {
-            create(folder)?;
-            security::secure_tree(folder, permissions)?;
+        create(&self.layout.program_folder)?;
+        security::secure_tree(&self.layout.program_folder, security::PROGRAM_FOLDER)?;
+        let data = &self.layout.data_folder;
+        if let Some(aside) = security::make_private_folder(data, security::DATA_FOLDER)? {
+            println!(
+                "{} did not belong to an administrator. It was renamed to {} and is not used.",
+                data.display(),
+                aside.display()
+            );
         }
         // Made after their parents are protected, so they inherit the permissions, as do the
         // files written later. Their owner was chosen in `for_install`.

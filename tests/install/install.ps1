@@ -87,6 +87,59 @@ $Code = Invoke-Checks 'Install, update and uninstall' {
         }
         Assert-That (-not $Problems) ($Problems -join '; ')
     }
+    Invoke-Check 'show-key makes the host key once, and only administrators can read it' {
+        $Exe = "$Programs\fast\host-0.1.0.exe"
+        $KeyFile = "$DataFolder\host.key"
+        Assert-That (-not (Test-Path $KeyFile)) 'There is a key before anything asked for one.'
+        $First = Invoke-Program $Exe 'show-key'
+        Assert-Equal $First.Code 0 'The exit code'
+        $Key = [IO.File]::ReadAllText($KeyFile)
+        # The key itself is never written to the output of this test.
+        Assert-That ($Key -match '^[0-9a-f]{8}( [0-9a-f]{8}){8}$') 'The file does not hold a key.'
+        Assert-That ($First.Text.Contains($Key) -and $First.Text.Contains('a new one was made')) 'It does not show the new key.'
+        $Second = Invoke-Program $Exe 'show-key'
+        Assert-That ($Second.Text.Contains($Key) -and -not $Second.Text.Contains('a new one was made')) 'It does not show the same key again.'
+        Assert-That (-not (Test-Path "$KeyFile.new")) 'The temporary file is still there.'
+        Assert-That (Get-Acl $KeyFile).AreAccessRulesProtected 'The key takes permissions from its folder.'
+        $Place.OldKey = $Key
+        Assert-Permissions $DataFolder $false
+        Assert-Permissions $ProgramFolder $true
+        foreach ($Action in 'read', 'write to') { Assert-Equal (Invoke-AsUser $Action $KeyFile) 'denied' "A normal user trying to $Action the key" }
+    }
+    Invoke-Check 'the firewall rule is added once, repaired, and never doubled' {
+        # The host does not add its rule at start yet, so a test program calls the same code.
+        $HostExe = "$ProgramFolder\versions\0.1.0\wr-connect-host.exe"
+        $Name = 'WR-Connect (UDP-In)'
+        $Policy = New-Object -ComObject HNetCfg.FwPolicy2
+        $Others = @($Policy.Rules | Where-Object Name -ne $Name).Count
+        $Ours = { @($Policy.Rules | Where-Object Name -eq $Name) }
+        $Ensure = {
+            param([string]$Expected, [string]$Words = '')
+            $Done = Invoke-Program "$Programs\firewall-rule.exe" "`"$HostExe`" 47850 $Words"
+            Assert-Equal $Done.Code 0 "The exit code ($($Done.Text))"
+            Assert-Equal ($Done.Text -split '\r?\n')[0] $Expected 'What it did'
+            Assert-Equal @(& $Ours).Count 1 'The number of rules'
+        }
+        & $Ensure 'changed'
+        & $Ensure 'unchanged'
+        $Rule = @(& $Ours)[0]
+        Assert-Equal $Rule.ApplicationName $HostExe 'The program'
+        Assert-Equal "$($Rule.Protocol) $($Rule.LocalPorts) $($Rule.Direction) $($Rule.Action) $($Rule.Enabled) $($Rule.Profiles)" '17 47850 1 1 True 2147483647' 'The rule'
+        Assert-Equal $Rule.RemoteAddresses '100.64.0.0/255.192.0.0' 'The remote addresses'
+        $Rule.RemoteAddresses = '*'
+        & $Ensure 'changed'
+        & $Ensure 'unchanged'
+        $Twin = New-Object -ComObject HNetCfg.FwRule
+        $Twin.Name = $Name
+        $Policy.Rules.Add($Twin)
+        Assert-Equal @(& $Ours).Count 2 'The number of rules with a second one'
+        & $Ensure 'changed'
+        & $Ensure 'changed' 'lan'
+        & $Ensure 'unchanged' 'lan'
+        # Left there for the uninstaller.
+        & $Ensure 'changed'
+        Assert-Equal @($Policy.Rules | Where-Object Name -ne $Name).Count $Others 'The number of other rules'
+    }
     Invoke-Check '0.1.0 is proven' { [void](Wait-Log 0 (Get-Text Works '0.1.0') 60); Assert-State '0.1.0' '' '0.1.0' }
 
     Invoke-Check 'the download helper has almost no rights, and the keeper and host are SYSTEM' {
@@ -158,7 +211,11 @@ $Code = Invoke-Checks 'Install, update and uninstall' {
         Assert-That $Done.Text.Contains('run Uninstall from that copy') 'It does not say what to do.'
         Assert-Service
     }
-    Invoke-Check 'uninstall removes the service, both folders and every program' { [void](Uninstall-Host); Assert-Gone }
+    Invoke-Check 'uninstall removes the service, both folders, every program and the firewall rule' {
+        [void](Uninstall-Host)
+        Assert-Gone
+        Assert-Equal @((New-Object -ComObject HNetCfg.FwPolicy2).Rules | Where-Object Name -like '*WR-Connect*').Count 0 'The number of firewall rules'
+    }
     Invoke-Check 'nothing else on the PC was changed' {
         $After = @(Get-Surroundings)
         $Other = @(Compare-Object $Before $After | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" })
@@ -166,6 +223,43 @@ $Code = Invoke-Checks 'Install, update and uninstall' {
         $Other | ForEach-Object { Write-Note "      Changed meanwhile: $_" }
         $Ours = @($Other | Where-Object { $_ -match 'wr.?connect' })
         Assert-Equal $Ours.Count 0 'The number of things left behind'
+    }
+    Invoke-Check 'a data folder that a user made before the install is moved aside, with the key in it' {
+        # A key that is right in every way, except that somebody else knows it.
+        [void](New-Item -ItemType Directory $DataFolder)
+        [IO.File]::WriteAllText("$DataFolder\host.key", $Place.OldKey)
+        # Taken over in place, this would be refused, or change a file somewhere else.
+        [IO.File]::WriteAllText("$Out\second-name.txt", '{"lan": true}')
+        [void](New-Item -ItemType HardLink -Path "$DataFolder\host.json" -Value "$Out\second-name.txt")
+        Set-UserOwner $DataFolder
+        $Done = Install-Host '0.1.1'
+        Assert-That $Done.Text.Contains('did not belong to an administrator') 'It does not say so.'
+        $Aside = @(Get-ChildItem "$env:ProgramData\WR-Connect.refused-*")
+        Assert-Equal $Aside.Count 1 'The number of folders moved aside'
+        Assert-That (Test-Path "$($Aside[0].FullName)\host.key") 'The planted key is not in it.'
+        foreach ($File in 'host.key', 'host.json') { Assert-That (-not (Test-Path "$DataFolder\$File")) "The planted $File is in use." }
+        Assert-Permissions $DataFolder $false
+        Remove-Item -Recurse -Force $Aside[0].FullName
+    }
+    Invoke-Check 'a planted key that an older installer kept is refused, and a repair keeps the real one' {
+        $Exe = "$Programs\fast\host-0.1.1.exe"
+        $KeyFile = "$DataFolder\host.key"
+        [IO.File]::WriteAllText($KeyFile, $Place.OldKey)
+        $Done = Invoke-Program $Exe 'show-key'
+        Assert-Equal $Done.Code 1 'The exit code'
+        Assert-That $Done.Text.Contains('did not make it') 'It does not say why.'
+        Assert-That (-not $Done.Text.Contains($Place.OldKey)) 'It shows the planted key.'
+        Remove-Item $KeyFile
+        $Done = Invoke-Program $Exe 'show-key'
+        Assert-Equal $Done.Code 0 'The exit code with no key'
+        $Key = [IO.File]::ReadAllText($KeyFile)
+        Assert-That ($Key -ne $Place.OldKey) 'The new key is the planted one.'
+        [void](Install-Host '0.1.1')
+        $Done = Invoke-Program $Exe 'show-key'
+        Assert-That ($Done.Code -eq 0 -and $Done.Text.Contains($Key)) 'The key is another one after a repair.'
+        Assert-Permissions $DataFolder $false
+        [void](Uninstall-Host)
+        Assert-Gone
     }
     Invoke-Check 'reinstall works, with a newer version' {
         Publish-Program '0.1.1' "$Programs\fast\host-0.1.1.exe"
@@ -192,7 +286,8 @@ $Code = Invoke-Checks 'Install, update and uninstall' {
         $Line = "$($Roles -like 'real host as network: *')"
         Assert-That $Line 'It was not tried.'
         # Windows ends a program with an error like 0xc0000142 if one of its DLLs cannot load.
-        Assert-That ($Line -notlike '*: 0xc*') "It could not start: $Line"
+        # 0x2 means that it ran and did not know the word, until the network role is built in.
+        Assert-That ($Line -like '*: 0x2') "It did not start as it should: $Line"
     }
     Invoke-Check 'network is LocalService with almost no rights, the agent is SYSTEM on the monitor' {
         $Report = "$Out\rights-roles.txt"
