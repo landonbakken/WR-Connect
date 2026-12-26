@@ -14,7 +14,7 @@ const MAX_REFERENCES: u32 = 16;
 
 /// Returns the SPS unit with BT.709 limited range in it, and with the promise that pictures come
 /// in the order in which they are shown. Without that promise a decoder may hold pictures back.
-/// `None` if the unit cannot be understood: then it is best left alone.
+/// Whatever the unit said about that before is replaced. `None` if it cannot be understood.
 pub fn completed(unit: &[u8]) -> Option<Vec<u8>> {
     let (header, body) = unit.split_first()?;
     let mut bits = Bits::read(body)?;

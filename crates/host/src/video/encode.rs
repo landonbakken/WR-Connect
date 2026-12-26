@@ -42,6 +42,10 @@ pub struct Encoded {
 
 /// Turns NV12 textures into H.264 without B-frames, so each frame can be shown at once.
 ///
+/// The client's decoder depends on two things. Every keyframe carries the headers (SPS and PPS).
+/// And the SPS says that no picture is shown later than its place in the stream
+/// (`max_num_reorder_frames` is 0), or the decoder would never give a picture at once.
+///
 /// The first frame is a keyframe, and so is the first after another size or graphics card.
 /// After an error the next picture starts the encoder again, with a keyframe.
 pub trait Encoder {

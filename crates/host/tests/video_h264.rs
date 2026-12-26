@@ -1,12 +1,14 @@
 //! Reading H.264 streams, and matching encoded frames with pictures. No hardware is needed.
 #![cfg(windows)]
 
+use std::sync::LazyLock;
 use std::time::Instant;
 use wr_connect_host::video::encode::Inside;
 use wr_connect_host::video::h264::{Headers, units};
 use wr_connect_host::video::sps::completed;
 
-const SPS: [u8; 3] = [0x67, 1, 2];
+/// A real one, as it is sent.
+static SPS: LazyLock<Vec<u8>> = LazyLock::new(|| completed(&WITHOUT_COLOURS[..28]).unwrap());
 const PPS: [u8; 2] = [0x68, 3];
 const KEY: [u8; 3] = [0x65, 4, 5];
 const OTHER: [u8; 2] = [0x41, 6];
@@ -106,6 +108,26 @@ fn padding_is_taken_out() {
         headers.complete(stream(&[&PPS, &OTHER])),
         Ok((stream(&[&PPS, &OTHER]), false))
     );
+}
+
+#[test]
+fn an_sps_is_corrected_wherever_it_comes() {
+    let raw = &WITHOUT_COLOURS[..28];
+    let mut headers = Headers::default();
+    headers.learn(&stream(&[raw, &PPS]));
+    let whole = stream(&[&SPS, &PPS, &KEY]);
+    assert_eq!(headers.complete(stream(&[&KEY])), Ok((whole.clone(), true)));
+    assert_eq!(
+        headers.complete(stream(&[raw, &PPS, &KEY])),
+        Ok((whole, true))
+    );
+    assert_eq!(
+        headers.complete(stream(&[raw, &OTHER])),
+        Ok((stream(&[&SPS, &OTHER]), false))
+    );
+    // One that cannot be corrected is an error, so that another encoder is used.
+    let strange = [0x67, 1, 2];
+    assert!(headers.complete(stream(&[&strange, &PPS, &KEY])).is_err());
 }
 
 #[test]
@@ -235,6 +257,19 @@ fn right_colours_do_not_keep_the_order_from_being_added() {
 }
 
 #[test]
+fn a_promise_of_late_pictures_is_replaced() {
+    let right = bits(&completed(&WITH_COLOURS[..34]).unwrap());
+    let kept = "00101";
+    let same = right.strip_suffix(&format!("{LIMITS}{kept}")).unwrap();
+    // The same limits, but one or two pictures are shown later.
+    let start = LIMITS.strip_suffix('1').unwrap();
+    for late in ["010", "011"] {
+        let wrong = unit(&format!("{same}{start}{late}{kept}"));
+        assert_eq!(bits(&completed(&wrong).unwrap()), right, "{late}");
+    }
+}
+
+#[test]
 fn wrong_colours_are_replaced() {
     let right = &WITH_COLOURS[..34];
     // Full range instead of limited: the bit after the format.
@@ -272,7 +307,7 @@ fn a_header_without_the_display_part_gets_one() {
 }
 
 #[test]
-fn a_broken_header_is_left_alone() {
+fn a_broken_header_is_refused() {
     // Cut off before the part about display.
     for length in 0..12 {
         assert_eq!(completed(&WITHOUT_COLOURS[..length]), None, "{length}");

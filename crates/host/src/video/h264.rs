@@ -55,6 +55,9 @@ impl Headers {
             return Err("The encoder's output is not H.264 with start codes.".into());
         }
         self.learn(&frame);
+        if self.sps.is_empty() || self.pps.is_empty() {
+            return Err("The encoder gave no headers (SPS and PPS) that can be used.".into());
+        }
         let keyframe = units(&frame).any(|unit| kind(unit) == KEYFRAME);
         let mut whole = Vec::with_capacity(frame.len() + 128);
         let mut add = |unit: &[u8]| {
@@ -62,9 +65,6 @@ impl Headers {
             whole.extend_from_slice(unit);
         };
         if keyframe {
-            if self.sps.is_empty() || self.pps.is_empty() {
-                return Err("The encoder gave a keyframe without the headers it needs.".into());
-            }
             add(&self.sps);
             add(&self.pps);
         }
@@ -72,17 +72,19 @@ impl Headers {
             match kind(unit) {
                 DELIMITER | FILLER => {}
                 SPS | PPS if keyframe => {}
+                SPS => add(&self.sps),
                 _ => add(unit),
             }
         }
         Ok((whole, keyframe))
     }
 
-    /// Takes headers from a frame, or ones that the encoder gives apart from the video.
+    /// Takes headers from a frame, or ones that the encoder gives apart from the video. An SPS that
+    /// cannot be understood is not used: the decoder might wait forever because of it.
     pub fn learn(&mut self, stream: &[u8]) {
         for unit in units(stream) {
             match kind(unit) {
-                SPS => self.sps = sps::completed(unit).unwrap_or_else(|| unit.to_vec()),
+                SPS => self.sps = sps::completed(unit).unwrap_or_default(),
                 PPS => self.pps = unit.to_vec(),
                 _ => {}
             }
