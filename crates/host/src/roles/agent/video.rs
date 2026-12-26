@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 use wr_connect_protocol::messages::MAX_STAT_US;
 use wr_connect_update::Outcome;
 
+use super::Timed;
+use super::input::LastTurn;
 use super::pointer::Pointer;
 use super::problems::Problems;
 use crate::link::Sender;
@@ -24,9 +26,13 @@ pub const ALIVE_EVERY: Duration = Duration::from_secs(1);
 /// After fast scrolling through text, which is the worst case, it took a hardware encoder about 45
 /// to get it sharp. They cost at most one second of video.
 pub const EXTRA_FRAMES: u32 = 60;
-/// The place from the end of the extra keyframe for an encoder that needs one, so that another
-/// frame still improves it.
-const LAST_KEYFRAME: u32 = 2;
+/// The same after a small change: a letter, a clock, or a blinking caret, which never stops. They
+/// are sharp after one or two.
+pub const FEW_EXTRA_FRAMES: u32 = 2;
+/// When an encoder that needs it gets a keyframe to sharpen the picture, if that is still then.
+pub const SHARPEN_AFTER: Duration = Duration::from_secs(1);
+/// The same after a small change. Such keyframes are large and may never stop, so they are rare.
+pub const SHARPEN_SMALL_AFTER: Duration = Duration::from_secs(10);
 /// How long a picture must be still before the first of those, so that they never get in the way of
 /// a video that plays with only 24 pictures per second.
 pub const STILL_AFTER: Duration = Duration::from_millis(50);
@@ -39,6 +45,19 @@ const PEEK: Duration = Duration::from_millis(4);
 /// Windows ends the capture for a moment when the desktop or the resolution changes, which is
 /// nothing to report.
 pub const PROBLEM_AFTER: Duration = Duration::from_secs(2);
+/// How long Windows may refuse to move this thread to the desktop that is showing.
+pub const REFUSED_FOR: Duration = Duration::from_secs(10);
+/// The input thread hangs if its last turn is longer ago than this. It never waits this long.
+const INPUT_HANGS_AFTER: Duration = Duration::from_secs(3);
+
+/// A changed picture that takes more bytes than this is a large change: three times what a frame
+/// may take on average. Measured at 2, 15 and 40 Mbps: carets, clocks and typed letters take up to
+/// 0.6 times. Hardware encoders also improve the whole picture now and then, in any frame, which
+/// takes up to 1.9 times again and again. Scrolling the whole screen takes at least 8 times. What
+/// takes fewer than 3 has bits to spare, and is sharp soon.
+pub fn large_frame(kbps: u32) -> usize {
+    kbps as usize * 1000 / 8 / 60 * 3
+}
 
 /// What changed on the screen since the last look. Often nothing.
 #[derive(Default)]
@@ -70,6 +89,9 @@ pub trait Screen {
     /// Why there is no picture right now.
     fn problem(&self) -> Option<String>;
 
+    /// True while Windows refuses to move this thread to the desktop that is showing.
+    fn is_refused(&self) -> bool;
+
     /// Lets go of the screen and the encoder. The next look starts them again, and gives the
     /// picture and the cursor even if they did not change.
     fn stop(&mut self);
@@ -92,34 +114,49 @@ struct Session {
     /// The newest picture has not been sent.
     fresh: bool,
     keyframe: bool,
+    /// See [`large_frame`].
+    large_frame: usize,
     /// Extra frames that are left, and when the next one is due.
     extra: u32,
     extra_at: Instant,
+    /// When a keyframe is due that sharpens the picture.
+    sharpen_at: Option<Instant>,
     pointer: Pointer,
     /// Spaces out attempts to encode after errors.
     attempts: Attempts,
     trouble_since: Option<Instant>,
+    refused_since: Option<Instant>,
 }
 
 impl Session {
-    fn new(now: Instant) -> Self {
+    fn new(bitrate_kbps: u32, now: Instant) -> Self {
         Self {
             permit: None,
             fresh: false,
             keyframe: true,
+            large_frame: large_frame(bitrate_kbps),
             extra: 0,
             extra_at: now,
+            sharpen_at: None,
             pointer: Pointer::default(),
             attempts: Attempts::default(),
             trouble_since: None,
+            refused_since: None,
         }
     }
 
     /// Whether to send a frame now, if there is a picture.
     fn is_due(&self, now: Instant) -> bool {
         self.permit.is_some()
-            && (self.fresh || self.keyframe || (self.extra > 0 && now >= self.extra_at))
+            && (self.fresh
+                || self.keyframe
+                || (now >= self.extra_at && (self.extra > 0 || self.is_blurred(now))))
             && self.attempts.wait(now).is_zero()
+    }
+
+    /// Whether it is time to sharpen the picture with a keyframe.
+    fn is_blurred(&self, now: Instant) -> bool {
+        self.sharpen_at.is_some_and(|at| now >= at)
     }
 }
 
@@ -139,18 +176,28 @@ impl<S: Screen> Video<S> {
             (MainToAgent::Begin { bitrate_kbps }, session) => {
                 self.screen.stop();
                 self.screen.set_bitrate(bitrate_kbps);
-                *session = Some(Session::new(now));
+                *session = Some(Session::new(bitrate_kbps, now));
             }
             (MainToAgent::End, session) => {
                 self.screen.stop();
                 *session = None;
             }
             (MainToAgent::Keyframe, Some(session)) => session.keyframe = true,
-            (MainToAgent::Bitrate { kbps }, Some(_)) => self.screen.set_bitrate(kbps),
+            (MainToAgent::Bitrate { kbps }, Some(session)) => {
+                session.large_frame = large_frame(kbps);
+                self.screen.set_bitrate(kbps);
+            }
             (MainToAgent::SendNext { id }, Some(session)) => session.permit = Some(id),
             // Input is for the other thread, and the rest needs a client.
             _ => {}
         }
+    }
+
+    /// Whether Windows has kept this thread from the desktop that is showing for so long that only a
+    /// new process helps.
+    pub fn is_stuck(&self, now: Instant) -> bool {
+        let since = self.session.as_ref().and_then(|s| s.refused_since);
+        since.is_some_and(|since| now.saturating_duration_since(since) >= REFUSED_FOR)
     }
 
     /// How long the thread may wait for a message before the next [`Self::turn`].
@@ -203,11 +250,16 @@ impl<S: Screen> Video<S> {
             }
             None => session.trouble_since = None,
         }
+        if !self.screen.is_refused() {
+            session.refused_since = None;
+        } else if session.refused_since.is_none() {
+            session.refused_since = Some(now);
+        }
         if size.is_none() || !session.is_due(now) {
             return;
         }
         let new = session.fresh || session.keyframe;
-        let sharpen = !new && session.extra == LAST_KEYFRAME && self.screen.stays_blurred();
+        let sharpen = !new && session.is_blurred(now);
         let encoded = self
             .screen
             .encode(session.keyframe || sharpen, !session.fresh)
@@ -217,11 +269,23 @@ impl<S: Screen> Video<S> {
             });
         match encoded {
             Ok(frame) => {
-                (session.extra, session.extra_at) = if new {
-                    (EXTRA_FRAMES, now + STILL_AFTER)
-                } else {
-                    (session.extra - 1, now + EXTRA_EVERY)
+                let large = session.keyframe || frame.data.len() > session.large_frame;
+                session.extra = match (new, sharpen) {
+                    (true, _) if large => EXTRA_FRAMES,
+                    // They also improve a keyframe.
+                    (true, _) | (_, true) => session.extra.max(FEW_EXTRA_FRAMES),
+                    _ => session.extra - 1,
                 };
+                session.extra_at = now + if new { STILL_AFTER } else { EXTRA_EVERY };
+                if sharpen {
+                    session.sharpen_at = None;
+                } else if new && self.screen.stays_blurred() {
+                    session.sharpen_at = match session.sharpen_at {
+                        _ if large => Some(now + SHARPEN_AFTER),
+                        None => Some(now + SHARPEN_SMALL_AFTER),
+                        planned => planned,
+                    };
+                }
                 session.fresh = false;
                 session.keyframe = false;
                 session.attempts.worked();
@@ -250,12 +314,13 @@ impl<S: Screen> Video<S> {
     }
 }
 
-/// The video thread. `problems` are those of the input thread. Ends after `Stop`, or with an error
-/// when main can no longer be told anything.
+/// The video thread. `problems` and `input` are about the input thread. Ends after `Stop`, or with
+/// an error when main can no longer be told anything or only a new process can see the screen.
 pub fn run<S: Screen, W: Write>(
     screen: S,
-    messages: &Receiver<MainToAgent>,
+    messages: &Receiver<Timed>,
     problems: &Receiver<String>,
+    input: &LastTurn,
     to_main: &mut Sender<W, AgentToMain>,
 ) -> io::Result<()> {
     let mut video = Video::new(screen, Instant::now());
@@ -263,16 +328,19 @@ pub fn run<S: Screen, W: Write>(
         let mut rest = video.rest(Instant::now());
         loop {
             match messages.recv_timeout(rest) {
-                Ok(MainToAgent::Stop) | Err(RecvTimeoutError::Disconnected) => return Ok(()),
-                Ok(message) => video.handle(message, Instant::now()),
+                Ok((_, MainToAgent::Stop)) | Err(RecvTimeoutError::Disconnected) => return Ok(()),
+                Ok((_, message)) => video.handle(message, Instant::now()),
                 Err(RecvTimeoutError::Timeout) => break,
             }
             rest = Duration::ZERO;
         }
         let now = Instant::now();
         let mut result = Ok(());
+        // Main replaces an agent that says nothing. After sleep, this may skip one sign of life
+        // until the input thread has woken up as well.
+        let input_hangs = input.age() > INPUT_HANGS_AFTER;
         let mut send = |message| {
-            if result.is_ok() {
+            if result.is_ok() && !(input_hangs && matches!(message, AgentToMain::Alive)) {
                 result = to_main.send(&message);
             }
         };
@@ -281,5 +349,10 @@ pub fn run<S: Screen, W: Write>(
         }
         video.turn(now, &mut send);
         result?;
+        if video.is_stuck(now) {
+            return Err(io::Error::other(
+                "the screen that is showing is out of reach",
+            ));
+        }
     }
 }

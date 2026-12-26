@@ -258,8 +258,10 @@ $Code = Invoke-Checks 'Install, update and uninstall' {
         [void](New-Item -ItemType Directory $DataFolder)
         [IO.File]::WriteAllText("$DataFolder\host.key", $Place.OldKey)
         # Taken over in place, this would be refused, or change a file somewhere else.
-        [IO.File]::WriteAllText("$Out\second-name.txt", '{"lan": true}')
-        [void](New-Item -ItemType HardLink -Path "$DataFolder\host.json" -Value "$Out\second-name.txt")
+        # On the same drive as the data folder, because a file cannot have names on two drives.
+        $SecondName = "$env:ProgramData\wr-connect-test-second-name.txt"
+        [IO.File]::WriteAllText($SecondName, '{"lan": true}')
+        [void](New-Item -ItemType HardLink -Path "$DataFolder\host.json" -Value $SecondName)
         Set-UserOwner $DataFolder
         $Done = Install-Host '0.1.1'
         Assert-That $Done.Text.Contains('did not belong to an administrator') 'It does not say so.'
@@ -270,7 +272,9 @@ $Code = Invoke-Checks 'Install, update and uninstall' {
         [void](Wait-Until 'a key of its own' 30 { Test-Path "$DataFolder\host.key" })
         Assert-That ([IO.File]::ReadAllText("$DataFolder\host.key") -ne $Place.OldKey) 'The planted key is in use.'
         Assert-Permissions $DataFolder $false
+        Assert-Equal ([IO.File]::ReadAllText($SecondName)) '{"lan": true}' 'The file somewhere else'
         Remove-Item -Recurse -Force $Aside[0].FullName
+        Remove-Item $SecondName
     }
     Invoke-Check 'a planted key that an older installer kept is refused, and a repair keeps the real one' {
         $Exe = "$Programs\fast\host-0.1.1.exe"

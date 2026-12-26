@@ -22,8 +22,9 @@ use windows::Win32::System::Console::{
 };
 use windows::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW};
 use wr_connect_host::key;
-use wr_connect_net::connect;
+use wr_connect_net::{ClientEvent, Connected, connect};
 use wr_connect_protocol::handshake::{HostKey, Request};
+use wr_connect_protocol::messages::Cursor;
 
 const LIMIT: Duration = Duration::from_secs(20);
 
@@ -132,34 +133,53 @@ fn starts_all_three_and_ctrl_break_ends_them() {
 /// `cargo test -p wr-connect-host --test console -- --ignored --nocapture`
 #[test]
 #[ignore = "needs a monitor and a graphics card"]
-fn real_video_from_start_to_client() {
+fn real_video_and_cursor_for_each_client() {
     let host = Host::start("real");
     let key = host.key();
     let address = ([127, 0, 0, 1], host.port).into();
-    let wr_connect_net::Connected {
-        client, mut video, ..
-    } = until("a connection", LIMIT, || {
-        connect(address, &key, Request::Check).ok()
-    });
-    let connected = Instant::now();
-    let (send, frames) = std::sync::mpsc::channel();
-    let reader = spawn(move || {
-        while let Some(frame) = video.wait() {
-            let _ = send.send((connected.elapsed(), frame.info.keyframe, frame.data.len()));
-        }
-    });
-    sleep(Duration::from_secs(10));
-    let frames: Vec<_> = frames.try_iter().collect();
-    drop(client);
-    reader.join().unwrap();
+    // The second one gets everything again, though nothing changed for the host.
+    for seconds in [10, 3] {
+        let began = Instant::now();
+        let Connected {
+            client,
+            mut video,
+            mut events,
+        } = until("a connection", LIMIT, || {
+            connect(address, &key, Request::Check).ok()
+        });
+        let connected = began.elapsed();
+        let frames = spawn(move || {
+            let mut frames = Vec::new();
+            while let Some(frame) = video.wait() {
+                frames.push((began.elapsed(), frame.info.keyframe, frame.data.len()));
+            }
+            frames
+        });
+        let cursor = spawn(move || {
+            let (mut shapes, mut places) = (0, 0);
+            while let Some(event) = events.wait() {
+                match event {
+                    ClientEvent::Cursor(Cursor::Shape(_)) => shapes += 1,
+                    ClientEvent::Cursor(Cursor::Place(_)) => places += 1,
+                    _ => {}
+                }
+            }
+            (shapes, places)
+        });
+        sleep(Duration::from_secs(seconds));
+        drop(client);
+        let (frames, (shapes, places)) = (frames.join().unwrap(), cursor.join().unwrap());
+        let bytes: usize = frames.iter().map(|(_, _, bytes)| bytes).sum();
+        let first = frames.first().expect("no frame came");
+        println!(
+            "connected after {connected:?}, first frame after {:?}, {} frames, {bytes} bytes, \
+             {shapes} cursor shapes, {places} places",
+            first.0,
+            frames.len()
+        );
+        assert!(first.1, "the first must be a keyframe");
+        assert!(places > 0, "the cursor did not come");
+    }
     let (_, text) = host.stop();
     println!("{text}");
-    let bytes: usize = frames.iter().map(|(_, _, bytes)| bytes).sum();
-    let first = frames.first().expect("no frame came");
-    println!(
-        "{} frames, {bytes} bytes, the first after {:?}",
-        frames.len(),
-        first.0
-    );
-    assert!(first.1, "the first must be a keyframe");
 }

@@ -23,8 +23,8 @@ use wr_connect_protocol::video::{Frame, FrameInfo, MAX_FRAME_LEN, Ordered};
 use wr_connect_update::{VERSION, Version};
 
 use crate::tls::{SERVER_NAME, allow_streams, client_config, endpoint, exported};
-use crate::wire::{STEP, close, cut, read, read_bytes, write, write_bytes};
-use crate::worker::{Worker, runtime};
+use crate::wire::{STEP, close, cut, ended, read, read_bytes, write, write_bytes};
+use crate::worker::{PreciseTimers, Worker, runtime};
 
 /// The most frames on their way at once, plus the cursor's stream. The host skips captures long
 /// before that.
@@ -45,10 +45,11 @@ const GOODBYE: Duration = Duration::from_millis(300);
 pub enum NotConnected {
     /// Nothing answered in 5 seconds.
     Unreachable(SocketAddr),
-    /// Too many other connections are being checked right now.
+    /// The host has no room for another connection right now.
     Busy,
     Refused(Refused),
-    /// Another computer is connected. Ask the owner whether to connect with
+    /// A computer is connected, or was until less than 10 seconds ago: the host cannot tell at once
+    /// that one crashed or lost its network, and it may have been this one. Ask the owner whether to connect with
     /// [`Request::TakeOver`].
     InUse,
     /// If the host is newer, this computer must update, and nothing was asked. If it is older,
@@ -73,7 +74,11 @@ impl fmt::Display for NotConnected {
                 "The host is busy with other connections. Try again in a few seconds."
             ),
             Self::Refused(refused) => refused.fmt(f),
-            Self::InUse => write!(f, "Another computer is connected to the host."),
+            Self::InUse => write!(
+                f,
+                "A computer is connected to the host, or was until a few seconds ago. It may have \
+                 been this one, if its connection broke. Taking over works in both cases."
+            ),
             Self::OtherVersion { host, answer } => match answer {
                 None => write!(
                     f,
@@ -290,17 +295,22 @@ pub(crate) async fn check(
         {
             return Err(NotConnected::Busy);
         }
-        Ok(connected) => connected.map_err(|e| failed(cut(e)))?,
+        Ok(connected) => connected.map_err(|e| failed(ended(e)))?,
     };
-    // Everything after the TLS handshake is a few round trips.
+    // Everything after the TLS handshake is a few round trips, but the host may need one step to
+    // disconnect another computer.
     let checks = async {
         let (send, receive) = check_host(&connection, version, key, request).await?;
         Ok((connection.clone(), send, receive))
     };
-    timeout(STEP, checks).await.unwrap_or_else(|_| {
+    let checked = timeout(2 * STEP, checks).await.unwrap_or_else(|_| {
         Err(failed(
             "The host stopped answering while it checked the host key.".into(),
         ))
+    });
+    checked.map_err(|error| match error {
+        NotConnected::Failed(problem) => failed(close(&connection, problem)),
+        error => error,
     })
 }
 
@@ -317,7 +327,7 @@ async fn check_host(
     request: Request,
 ) -> Result<(SendStream, RecvStream), NotConnected> {
     let (proof, wait) = start_client(key, &exported(connection)?);
-    let (mut send, mut receive) = connection.open_bi().await.map_err(cut)?;
+    let (mut send, mut receive) = connection.open_bi().await.map_err(ended)?;
     send.set_priority(2).map_err(cut)?;
     write_bytes(&mut send, &proof).await?;
     let wait = wait
@@ -346,6 +356,10 @@ async fn check_host(
     write(&mut send, &Opening { take_over }).await?;
     match read(&mut receive).await? {
         Welcome::Started => Ok((send, receive)),
+        Welcome::InUse if take_over => Err(NotConnected::Failed(
+            "The host could not disconnect the other computer yet. Try again in a few seconds."
+                .into(),
+        )),
         Welcome::InUse => Err(NotConnected::InUse),
     }
 }
@@ -382,6 +396,7 @@ impl Session {
         mut receive: RecvStream,
         stop: Arc<Notify>,
     ) {
+        let _timers = PreciseTimers::start();
         let work = async {
             tokio::try_join!(
                 self.control_in(&mut receive),
@@ -454,7 +469,7 @@ impl Session {
     }
 
     async fn input_out(&self) -> Broken {
-        let mut stream = self.connection.open_uni().await.map_err(cut)?;
+        let mut stream = self.connection.open_uni().await.map_err(ended)?;
         stream.set_priority(3).map_err(cut)?;
         loop {
             let queue = &self.shared.input;
@@ -467,7 +482,7 @@ impl Session {
     }
 
     async fn streams_in(&self) -> Broken {
-        let cursor = self.connection.accept_uni().await.map_err(cut)?;
+        let cursor = self.connection.accept_uni().await.map_err(ended)?;
         tokio::try_join!(self.cursor_in(cursor), self.video_in()).map(|(never, _)| never)
     }
 
@@ -484,7 +499,7 @@ impl Session {
         loop {
             let frame = tokio::select! {
                 stream = self.connection.accept_uni() => {
-                    arriving.spawn(read_frame(stream.map_err(cut)?));
+                    arriving.spawn(read_frame(stream.map_err(ended)?));
                     continue;
                 }
                 Some(frame) = arriving.join_next() => frame.map_err(cut)??,

@@ -189,7 +189,9 @@ fn next(events: &mut HostEvents) -> HostEvent {
 #[test]
 fn older_host() {
     let (host, mut events) = listen();
-    assert_eq!(ask(&host, Request::Status).0, Some(Status::Fine));
+    let (status, text) = ask(&host, Request::Status);
+    assert_eq!(status, Some(Status::Fine));
+    assert!(text.contains("has not updated"), "{text}");
     assert_eq!(ask(&host, Request::Check).0, Some(Status::Fine));
     assert!(matches!(next(&mut events), HostEvent::Check));
 

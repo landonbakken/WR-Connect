@@ -121,8 +121,8 @@ pub enum MainToAgent {
     Bitrate {
         kbps: u32,
     },
-    /// Permission to capture and send one frame, which must carry this ID. Until it comes,
-    /// nothing is captured.
+    /// Permission to encode and send one frame, which must carry this ID. Until it comes, the
+    /// screen is still watched, so that the frame then shows the newest picture.
     SendNext {
         id: u32,
     },

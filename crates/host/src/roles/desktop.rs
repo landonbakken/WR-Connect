@@ -16,30 +16,24 @@ use wr_connect_winproc::explain;
 /// GENERIC_ALL. The agent is SYSTEM, which every desktop allows everything.
 const FULL_ACCESS: DESKTOP_ACCESS_FLAGS = DESKTOP_ACCESS_FLAGS(0x1000_0000);
 
-/// The place of the thread that made it, which must not have windows or hooks: Windows does not
+/// The place of the thread that uses it, which must not have windows or hooks: Windows does not
 /// move a thread that has. Dropping it puts the thread back on the desktop it began on.
+#[derive(Default)]
 pub struct ThreadDesktop {
-    /// Belongs to Windows, and is never closed.
-    first: HDESK,
-    current: Input,
+    /// Where the thread began. Belongs to Windows, and is never closed.
+    first: Option<HDESK>,
+    /// `None` until the first move.
+    current: Option<Input>,
+    refused: bool,
 }
 
 impl ThreadDesktop {
-    /// Moves this thread to the desktop that is showing.
-    pub fn attach() -> Outcome<Self> {
-        // SAFETY: no arguments that could be wrong.
-        let first = unsafe { GetThreadDesktop(GetCurrentThreadId()) }
-            .map_err(explain("asking which screen this program is on"))?;
-        let current = Input::open()?;
-        current.enter()?;
-        Ok(Self { first, current })
-    }
-
-    /// Moves this thread if another desktop is showing now, and says whether it did. Cheap when
-    /// nothing changed, so it can be called for every frame. After an error the thread is still
-    /// where it was. That is normal for a moment while Windows switches, so try again.
+    /// Moves this thread if it is not on the desktop that is showing, and says whether it did.
+    /// Cheap when nothing changed, so it can be called for every frame. After an error the thread
+    /// is still where it was. That is normal for a moment while Windows switches, so try again.
     pub fn follow(&mut self) -> Outcome<bool> {
-        if self.current.is_showing() {
+        if self.current.as_ref().is_some_and(Input::is_showing) {
+            self.refused = false;
             return Ok(false);
         }
         self.reattach()?;
@@ -48,19 +42,36 @@ impl ThreadDesktop {
 
     /// Opens the desktop that is showing again, even if it seems to be the same one.
     pub fn reattach(&mut self) -> Outcome<()> {
+        self.refused = false;
+        if self.first.is_none() {
+            // SAFETY: no arguments that could be wrong.
+            let first = unsafe { GetThreadDesktop(GetCurrentThreadId()) }
+                .map_err(explain("asking which screen this program is on"))?;
+            self.first = Some(first);
+        }
         let new = Input::open()?;
-        new.enter()?;
+        let entered = new.enter();
+        self.refused = entered.is_err();
+        entered?;
         // The old one is closed only now, because Windows refuses while a thread is on it.
-        self.current = new;
+        self.current = Some(new);
         Ok(())
+    }
+
+    /// True if the last try found the desktop, but Windows would not move this thread to it. If
+    /// that lasts, only another thread can get there.
+    pub fn is_refused(&self) -> bool {
+        self.refused
     }
 }
 
 impl Drop for ThreadDesktop {
     fn drop(&mut self) {
-        // SAFETY: the thread began on this desktop, whose handle is never closed. `current` is
-        // closed after this, when the thread has left it.
-        let _ = unsafe { SetThreadDesktop(self.first) };
+        if let Some(first) = self.first {
+            // SAFETY: the thread began on this desktop, whose handle is never closed. `current` is
+            // closed after this, when the thread has left it.
+            let _ = unsafe { SetThreadDesktop(first) };
+        }
     }
 }
 

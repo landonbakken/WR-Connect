@@ -2,7 +2,9 @@
 
 use std::time::Duration;
 
-use quinn::{Connection, ConnectionError, ReadExactError, RecvStream, SendStream, VarInt};
+use quinn::{
+    Connection, ConnectionError, ReadExactError, RecvStream, SendStream, TransportErrorCode, VarInt,
+};
 use tokio::time::timeout;
 use wr_connect_protocol::framing::{Error, Message, decode, encode};
 
@@ -43,8 +45,25 @@ fn cut_read(error: ReadExactError) -> String {
     }
 }
 
+/// For the errors of a stream. Those of a connection can hold the other side's own text, so they
+/// need [`ended`].
 pub fn cut(error: impl std::fmt::Display) -> String {
     format!("The connection broke: {error}.")
+}
+
+/// Why a connection ended, without anything that the other side wrote. It may be a stranger.
+pub fn ended(error: ConnectionError) -> String {
+    let code = match error {
+        ConnectionError::ApplicationClosed(_) => TransportErrorCode::APPLICATION_ERROR,
+        ConnectionError::ConnectionClosed(closed) => closed.error_code,
+        ConnectionError::TransportError(error) => error.code,
+        ConnectionError::TimedOut => return "The other computer stopped answering.".into(),
+        error => return cut(error),
+    };
+    if code == TransportErrorCode::APPLICATION_ERROR {
+        return "The other computer ended the connection.".into();
+    }
+    cut(format!("{code} (error {})", u64::from(code)))
 }
 
 pub fn broke_rules(error: Error) -> String {
@@ -66,10 +85,6 @@ pub fn close(connection: &Connection, problem: String) -> String {
             connection.close(VarInt::from_u32(1), b"");
             problem
         }
-        Some(ConnectionError::ApplicationClosed(_)) => {
-            "The other computer ended the connection.".into()
-        }
-        Some(ConnectionError::TimedOut) => "The other computer stopped answering.".into(),
-        Some(error) => cut(error),
+        Some(error) => ended(error),
     }
 }

@@ -11,7 +11,8 @@ use wr_connect_host::link::messages::{
 };
 use wr_connect_host::roles::agent::pointer::Pointer;
 use wr_connect_host::roles::agent::video::{
-    ALIVE_EVERY, Change, EXTRA_EVERY, EXTRA_FRAMES, PROBLEM_AFTER, STILL_AFTER, Screen, Video,
+    ALIVE_EVERY, Change, EXTRA_EVERY, EXTRA_FRAMES, FEW_EXTRA_FRAMES, PROBLEM_AFTER, REFUSED_FOR,
+    SHARPEN_AFTER, SHARPEN_SMALL_AFTER, STILL_AFTER, Screen, Video, large_frame,
 };
 use wr_connect_host::roles::main_loop::{Action, Event, MainLoop};
 use wr_connect_host::video::cursor::{CursorPlace, CursorShape};
@@ -34,6 +35,7 @@ struct Pc {
     cursor: Option<CursorPlace>,
     cursor_shape: Option<CursorShape>,
     away: bool,
+    refused: bool,
     encoder_fails: bool,
     blurs: bool,
     frame_size: Option<usize>,
@@ -93,6 +95,10 @@ impl Screen for Fake {
 
     fn problem(&self) -> Option<String> {
         self.0.borrow().away.then(|| "The screen is away.".into())
+    }
+
+    fn is_refused(&self) -> bool {
+        self.0.borrow().refused
     }
 
     fn stop(&mut self) {
@@ -161,6 +167,26 @@ impl Test {
             said.push(name(&message));
         });
         said
+    }
+
+    /// Allows every frame for this long. `change` may change the screen, and gets the time in
+    /// milliseconds. Returns how many frames came, and when the keyframes did.
+    fn watch(&mut self, time: Duration, change: impl Fn(&mut Pc, u128)) -> (u32, Vec<u128>) {
+        let start = self.now;
+        let (mut frames, mut keyframes) = (0, Vec::new());
+        while self.now < start + time {
+            self.next(9);
+            let said = self.turn_after(MS);
+            let ms = (self.now - start).as_millis();
+            for text in said.iter().filter(|text| text.starts_with("frame")) {
+                frames += 1;
+                if text.contains("key") {
+                    keyframes.push(ms);
+                }
+            }
+            change(&mut self.pc.borrow_mut(), ms);
+        }
+        (frames, keyframes)
     }
 
     /// Without the parts that come every second.
@@ -262,21 +288,88 @@ fn a_still_screen_gets_the_extra_frames_and_then_nothing() {
 }
 
 #[test]
-fn an_encoder_that_stays_blurred_gets_one_keyframe_near_the_end() {
-    let mut test = Test::streaming();
+fn an_encoder_that_stays_blurred_gets_one_keyframe_of_a_still_picture() {
+    let mut test = Test::still();
     test.pc.borrow_mut().blurs = true;
-    let mut keyframes = Vec::new();
-    for id in 0..EXTRA_FRAMES {
-        test.next(id);
-        let said = test.turn_after(STILL_AFTER);
-        assert_eq!(said.len(), 1);
-        if said[0].contains("key") {
-            keyframes.push(id);
-        }
+    test.pc.borrow_mut().frame_size = Some(large_frame(9_000) + 1);
+    // Not while it changes.
+    for shows in 1..100 {
+        test.pc.borrow_mut().shows = shows;
+        test.next(2);
+        assert_eq!(test.turn_after(40 * MS), [format!("frame 2: {shows}")]);
     }
-    assert_eq!(keyframes, [EXTRA_FRAMES - 2]);
-    test.next(1_000);
-    assert_eq!(test.turn_after(EXTRA_EVERY), NOTHING);
+    let (frames, keyframes) = test.watch(Duration::from_secs(60), |_, _| {});
+    let due = SHARPEN_AFTER.as_millis();
+    // It takes the turn of an extra frame.
+    assert!(matches!(keyframes[..], [at] if (due..due + 17).contains(&at)));
+    assert!((EXTRA_FRAMES..EXTRA_FRAMES + 5).contains(&frames));
+}
+
+/// A caret blinks about this often, on every screen with a text field.
+#[test]
+fn a_blinking_caret_costs_only_a_few_frames() {
+    const SECONDS: u32 = 60;
+    for blurs in [false, true] {
+        let mut test = Test::streaming();
+        let mut pc = test.pc.borrow_mut();
+        pc.blurs = blurs;
+        // The most that still counts as small.
+        pc.frame_size = Some(large_frame(9_000));
+        drop(pc);
+        let blink = |pc: &mut Pc, ms| pc.shows = (ms / 500 % 2) as u8;
+        // The first picture still gets all of its extra frames.
+        let (frames, _) = test.watch(Duration::from_secs(3), blink);
+        assert!(frames >= EXTRA_FRAMES, "{frames}");
+        let (frames, keyframes) = test.watch(Duration::from_secs(SECONDS.into()), blink);
+        let expected = SECONDS * 2 * (1 + FEW_EXTRA_FRAMES);
+        assert!((expected - 3..expected + 15).contains(&frames), "{frames}");
+        // A letter that was typed must not stay blurred.
+        let most = SECONDS / SHARPEN_SMALL_AFTER.as_secs() as u32;
+        let count = keyframes.len() as u32;
+        let right = if blurs { most - 1..=most } else { 0..=0 };
+        assert!(right.contains(&count), "{keyframes:?}");
+    }
+}
+
+#[test]
+fn a_large_change_gets_all_extra_frames_and_a_small_one_a_few() {
+    let mut test = Test::still();
+    for (more, extra) in [(0, FEW_EXTRA_FRAMES), (1, EXTRA_FRAMES)] {
+        test.pc.borrow_mut().frame_size = Some(large_frame(9_000) + more);
+        test.pc.borrow_mut().shows += 1;
+        let (frames, _) = test.watch(Duration::from_secs(3), |_, _| {});
+        assert_eq!(frames, 1 + extra);
+    }
+    // What is large depends on the bitrate.
+    test.tell(MainToAgent::Bitrate { kbps: 10_000 });
+    test.pc.borrow_mut().shows += 1;
+    let (frames, _) = test.watch(Duration::from_secs(3), |_, _| {});
+    assert_eq!(frames, 1 + FEW_EXTRA_FRAMES);
+}
+
+#[test]
+fn a_desktop_that_stays_out_of_reach_needs_a_new_process() {
+    let mut test = Test::streaming();
+    let most = REFUSED_FOR - MS;
+    test.pc.borrow_mut().refused = true;
+    test.turn_after(MS);
+    test.turn_after(most);
+    assert!(!test.video.is_stuck(test.now));
+    // It worked once in between.
+    test.pc.borrow_mut().refused = false;
+    test.turn_after(MS);
+    test.pc.borrow_mut().refused = true;
+    test.turn_after(MS);
+    test.turn_after(most);
+    assert!(!test.video.is_stuck(test.now));
+    test.turn_after(MS);
+    assert!(test.video.is_stuck(test.now));
+    // Without a client nobody looks at the screen.
+    test.tell(MainToAgent::End);
+    assert!(!test.video.is_stuck(test.now));
+    test.tell(BEGIN);
+    test.turn_after(MS);
+    assert!(!test.video.is_stuck(test.now));
 }
 
 #[test]

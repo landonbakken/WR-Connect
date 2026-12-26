@@ -22,8 +22,7 @@ const TRIES: u32 = 4;
 
 /// Make it on the thread that uses it.
 pub struct RealScreen {
-    /// `None` until Windows lets this thread in.
-    desktop: Option<ThreadDesktop>,
+    desktop: ThreadDesktop,
     desktop_problem: Option<String>,
     capture: Capture,
     converter: Converter,
@@ -34,7 +33,7 @@ impl RealScreen {
     pub fn new() -> Self {
         use_real_pixels();
         Self {
-            desktop: None,
+            desktop: ThreadDesktop::default(),
             desktop_problem: None,
             capture: Capture::new(),
             converter: Converter::new(),
@@ -44,14 +43,10 @@ impl RealScreen {
 
     /// Moves to the desktop that is showing. True if it is another one than before.
     fn follow(&mut self) -> Outcome<bool> {
-        let Some(desktop) = &mut self.desktop else {
-            self.desktop = Some(ThreadDesktop::attach()?);
-            return Ok(true);
-        };
-        let moved = desktop.follow()?;
+        let moved = self.desktop.follow()?;
         if !moved && self.capture.problem().is_some() {
             // It may only seem to be the same one.
-            desktop.reattach()?;
+            self.desktop.reattach()?;
         }
         Ok(moved)
     }
@@ -130,14 +125,19 @@ impl Screen for RealScreen {
     }
 
     fn problem(&self) -> Option<String> {
-        let capture = self.capture.problem().map(String::from);
-        capture.or_else(|| self.desktop_problem.clone())
+        // On the wrong desktop the capture fails too, but that is not the reason.
+        let desktop = self.desktop_problem.clone();
+        desktop.or_else(|| self.capture.problem().map(String::from))
+    }
+
+    fn is_refused(&self) -> bool {
+        self.desktop.is_refused()
     }
 
     fn stop(&mut self) {
         self.capture = Capture::new();
         self.converter = Converter::new();
-        self.encoder = MediaFoundation::new();
+        self.encoder.stop();
     }
 }
 
