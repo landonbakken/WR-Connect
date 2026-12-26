@@ -1296,6 +1296,7 @@ dependencies = [
  "serde",
  "serde_json",
  "windows",
+ "wr-connect-net",
  "wr-connect-protocol",
  "wr-connect-update",
  "wr-connect-winproc",

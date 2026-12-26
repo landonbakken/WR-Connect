@@ -5,6 +5,16 @@
 pub mod agent;
 #[cfg(windows)]
 pub mod desktop;
+#[cfg(windows)]
+pub mod leftovers;
+pub mod log;
 pub mod main_loop;
+pub mod network;
+#[cfg(windows)]
+pub mod no_input;
+#[cfg(windows)]
+pub mod running;
 #[cfg(windows)]
 pub mod start;
+#[cfg(windows)]
+pub mod watch;

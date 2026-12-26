@@ -5,7 +5,7 @@
 //! waits for the end of [`AgentWords::main`].
 
 use std::fs::File;
-use std::os::windows::io::OwnedHandle;
+use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, OwnedHandle};
 use std::path::Path;
 use std::time::Duration;
 use windows::Win32::Foundation::HANDLE;
@@ -30,6 +30,9 @@ use wr_connect_winproc::{
 /// The first word on the command line of each role.
 pub const NETWORK: &str = "network";
 pub const AGENT: &str = "agent";
+/// The agent's last word when it must not touch the keyboard and mouse. Only [`Mode::Console`]
+/// ever gives it.
+pub const NO_INPUT: &str = "no-input";
 
 /// What Windows gives as the session on the monitor while it switches between two.
 const NO_SESSION: u32 = u32::MAX;
@@ -41,8 +44,11 @@ const MAX_PIPE_NAME: usize = 200;
 pub enum Mode {
     /// By the keeper, as SYSTEM.
     Installed,
-    /// By a developer in a terminal. Every role has that person's rights.
+    /// By a developer in a terminal. Every role has that person's rights. The client's keyboard and
+    /// mouse input goes nowhere: with both on one PC, it would come back to the client for ever.
     Console,
+    /// The same, but with input.
+    ConsoleWithInput,
 }
 
 impl Mode {
@@ -54,7 +60,7 @@ impl Mode {
         unsafe {
             match self {
                 Self::Installed => session = WTSGetActiveConsoleSessionId(),
-                Self::Console => {
+                Self::Console | Self::ConsoleWithInput => {
                     let _ = ProcessIdToSessionId(std::process::id(), &mut session);
                 }
             }
@@ -72,7 +78,7 @@ pub fn network(exe: &Path, mode: Mode) -> Outcome<(Child, File, File)> {
                 local_service().map_err(explain("signing in the low-privilege network account"))?;
             Some(limited(&token).map_err(explain("limiting the network account"))?)
         }
-        Mode::Console => None,
+        Mode::Console | Mode::ConsoleWithInput => None,
     };
     let (their_input, our_input) = pipe(Inherited::Reader)?;
     let (our_output, their_output) = pipe(Inherited::Writer)?;
@@ -159,7 +165,10 @@ impl Agent {
             flags |= CREATE_BREAKAWAY_FROM_JOB;
         }
         let AgentWords { pipe, main } = words;
-        let line = format!("\"{}\" {AGENT} {pipe} {main}", exe.display());
+        let mut line = format!("\"{}\" {AGENT} {pipe} {main}", exe.display());
+        if mode == Mode::Console {
+            line += &format!(" {NO_INPUT}");
+        }
         create(exe, &line, &token, flags).map(Self)
     }
 
@@ -182,6 +191,13 @@ impl Agent {
     fn terminate(&self) {
         // SAFETY: the handle is owned by this struct. It fails only if the agent has ended.
         let _ = unsafe { TerminateProcess(raw(&self.0), 1) };
+    }
+}
+
+impl AsHandle for Agent {
+    fn as_handle(&self) -> BorrowedHandle<'_> {
+        // SAFETY: the handle is owned by this struct, which is borrowed for as long.
+        unsafe { BorrowedHandle::borrow_raw(self.0.as_raw_handle()) }
     }
 }
 

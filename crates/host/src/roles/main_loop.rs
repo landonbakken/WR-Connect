@@ -37,6 +37,12 @@ pub const STEADY_AFTER: Duration = Duration::from_secs(10);
 const PAUSED: Duration = Duration::from_secs(2);
 /// The video bitrate until the client asks for another.
 pub const FIRST_BITRATE_KBPS: u32 = 15_000;
+/// How often the log says how the video is doing.
+pub const COUNT_EVERY: Duration = Duration::from_secs(60);
+/// A role that says the same thing again is not logged before this has passed.
+pub const SAY_AGAIN_AFTER: Duration = Duration::from_secs(600);
+/// The most different things in that time that roles can put in the log.
+const MOST_SAID: usize = 50;
 
 /// Something that happened. `run` is the number that came with the start of that process.
 pub enum Event {
@@ -101,6 +107,8 @@ pub struct MainLoop {
     /// When the keeper last heard from us. `None` before `READY`.
     told: Option<Instant>,
     last_event: Instant,
+    /// What roles said not long ago, and when.
+    said: Vec<(String, Instant)>,
     stopping: bool,
     exited: bool,
     actions: Vec<Action>,
@@ -110,6 +118,38 @@ pub struct MainLoop {
 struct Session {
     bitrate_kbps: u32,
     permit: Permit,
+    counts: Counts,
+}
+
+/// The video since `since`.
+struct Counts {
+    since: Instant,
+    frames: u32,
+    bytes: u64,
+    /// The newest average from the agent.
+    encode_us: u32,
+}
+
+impl Counts {
+    fn new(now: Instant) -> Self {
+        Self {
+            since: now,
+            frames: 0,
+            bytes: 0,
+            encode_us: 0,
+        }
+    }
+
+    fn line(&self, now: Instant) -> String {
+        let ms = now.saturating_duration_since(self.since).as_millis().max(1);
+        format!(
+            "Video in the last {} s: {} frames, {} kbps, {:.1} ms to encode one.",
+            ms / 1000,
+            self.frames,
+            u128::from(self.bytes) * 8 / ms,
+            f64::from(self.encode_us) / 1000.0
+        )
+    }
 }
 
 /// Who has the one permission to send a frame, and for which ID.
@@ -133,6 +173,7 @@ impl MainLoop {
             last_frame: 0,
             told: None,
             last_event: now,
+            said: Vec::new(),
             stopping: false,
             exited: false,
             actions: Vec::new(),
@@ -154,9 +195,10 @@ impl MainLoop {
             Event::Console(session) => self.agent.wanted = session,
             Event::Address(address) => {
                 if self.network.wanted != address {
+                    // Without the address itself, which is private.
                     self.log(match address {
-                        Some(address) => format!("The address to listen on is {address}."),
-                        None => "Tailscale has no address. Waiting for it.".into(),
+                        Some(address) => format!("Listening on port {}.", address.port()),
+                        None => "There is nothing to listen on for now.".into(),
                     });
                 }
                 self.network.wanted = address;
@@ -195,9 +237,9 @@ impl MainLoop {
 
     fn heard_network(&mut self, message: NetworkToMain, now: Instant) {
         match message {
-            NetworkToMain::Alive => self.network.alive(now),
-            NetworkToMain::Listening => self.log("Clients can connect.".into()),
-            NetworkToMain::Problem(text) => self.log(format!("Network process: {text}")),
+            NetworkToMain::Alive => self.network.alive(now, &mut self.actions),
+            NetworkToMain::Listening => self.say("Clients can connect.".into(), now),
+            NetworkToMain::Problem(text) => self.say(format!("Network process: {text}"), now),
             NetworkToMain::Check => self.actions.push(Action::Keeper(ToKeeper::Check)),
             NetworkToMain::Retry => self.actions.push(Action::Keeper(ToKeeper::Retry)),
             NetworkToMain::Connected => {
@@ -205,12 +247,21 @@ impl MainLoop {
                 self.session = Some(Session {
                     bitrate_kbps: FIRST_BITRATE_KBPS,
                     permit: Permit::Free,
+                    counts: Counts::new(now),
                 });
+                // Whatever is wrong matters for this client too.
+                self.said.clear();
+                self.log("A client connected.".into());
                 self.report(now);
                 self.begin();
             }
             NetworkToMain::Disconnected => self.end_session(now),
-            NetworkToMain::Input(input) => self.pass_to_agent(MainToAgent::Input(input)),
+            // Not kept for an agent that is still starting, which would do it all much later. The
+            // client's heartbeat tells it what is held.
+            NetworkToMain::Input(input) if self.agent.is_heard() => {
+                self.pass_to_agent(MainToAgent::Input(input));
+            }
+            NetworkToMain::Input(_) => {}
             NetworkToMain::Control(ClientControl::KeyframeRequest) => {
                 self.pass_to_agent(MainToAgent::Keyframe);
             }
@@ -233,11 +284,14 @@ impl MainLoop {
 
     fn heard_agent(&mut self, message: AgentToMain, now: Instant) {
         match message {
-            AgentToMain::Alive => self.agent.alive(now),
-            AgentToMain::Problem(text) => self.log(format!("Session agent: {text}")),
+            AgentToMain::Alive => self.agent.alive(now, &mut self.actions),
+            AgentToMain::Problem(text) => self.say(format!("Session agent: {text}"), now),
             AgentToMain::Frame(frame) => self.frame(frame),
             AgentToMain::Cursor(cursor) => self.pass_to_client(MainToNetwork::Cursor(cursor)),
             AgentToMain::Stats { encode_us } => {
+                if let Some(session) = &mut self.session {
+                    session.counts.encode_us = encode_us;
+                }
                 self.pass_to_client(MainToNetwork::Stats { encode_us })
             }
         }
@@ -248,6 +302,8 @@ impl MainLoop {
             && session.permit == Permit::Agent(frame.id)
         {
             session.permit = Permit::Network(frame.id);
+            session.counts.frames += 1;
+            session.counts.bytes += frame.data.len() as u64;
             self.pass_to_client(MainToNetwork::Frame(frame));
         }
     }
@@ -293,7 +349,9 @@ impl MainLoop {
     }
 
     fn end_session(&mut self, now: Instant) {
-        if self.session.take().is_some() {
+        if let Some(session) = self.session.take() {
+            self.log(session.counts.line(now));
+            self.log("The client is disconnected.".into());
             self.tell_agent(MainToAgent::End);
             self.report(now);
         }
@@ -326,6 +384,17 @@ impl MainLoop {
         self.actions.push(Action::Log(text));
     }
 
+    /// Logs what a role said, unless it was said not long ago. So a role that keeps failing, or a
+    /// stranger who keeps trying, does not push everything else out of the log.
+    fn say(&mut self, text: String, now: Instant) {
+        self.said
+            .retain(|(_, at)| now.saturating_duration_since(*at) < SAY_AGAIN_AFTER);
+        if self.said.len() < MOST_SAID && self.said.iter().all(|(said, _)| *said != text) {
+            self.said.push((text.clone(), now));
+            self.log(text);
+        }
+    }
+
     /// Everything that depends on the time or on what is wanted.
     fn advance(&mut self, now: Instant) {
         match self.told {
@@ -337,6 +406,17 @@ impl MainLoop {
             }
             Some(told) if now.saturating_duration_since(told) >= ALIVE_EVERY => self.report(now),
             Some(_) => {}
+        }
+        if let Some(session) = &mut self.session
+            && now.saturating_duration_since(session.counts.since) >= COUNT_EVERY
+        {
+            let line = session.counts.line(now);
+            let encode_us = session.counts.encode_us;
+            session.counts = Counts {
+                encode_us,
+                ..Counts::new(now)
+            };
+            self.log(line);
         }
         if self.stopping {
             self.network.wanted = None;
@@ -391,6 +471,10 @@ struct Role<P> {
     wanted: Option<P>,
     state: State<P>,
     next_wait: Duration,
+    /// Why it failed last, so that the log says it once and not every few seconds.
+    last_why: String,
+    /// Log the next time that it works.
+    news: bool,
 }
 
 enum State<P> {
@@ -402,6 +486,8 @@ enum State<P> {
         place: P,
         started: Instant,
         silent_at: Instant,
+        /// It has said that it is alive.
+        heard: bool,
     },
     /// Told to stop. Nothing it says counts any more.
     Leaving {
@@ -423,6 +509,8 @@ impl<P: Copy + PartialEq> Role<P> {
             wanted: None,
             state: State::Down { start_at: now },
             next_wait: FIRST_WAIT,
+            last_why: String::new(),
+            news: true,
         }
     }
 
@@ -437,9 +525,20 @@ impl<P: Copy + PartialEq> Role<P> {
         matches!(self.state, State::Down { .. })
     }
 
-    fn alive(&mut self, now: Instant) {
-        if let State::Running { silent_at, .. } = &mut self.state {
+    fn is_heard(&self) -> bool {
+        matches!(self.state, State::Running { heard: true, .. })
+    }
+
+    fn alive(&mut self, now: Instant, actions: &mut Vec<Action>) {
+        if let State::Running {
+            silent_at, heard, ..
+        } = &mut self.state
+        {
             *silent_at = now + SILENT_FOR;
+            *heard = true;
+            if std::mem::take(&mut self.news) {
+                actions.push(Action::Log(format!("The {} works.", self.name)));
+            }
         }
     }
 
@@ -473,9 +572,15 @@ impl<P: Copy + PartialEq> Role<P> {
         now: Instant,
         actions: &mut Vec<Action>,
     ) {
-        actions.push(Action::Log(format!("The {} failed: {why}", self.name)));
+        let steady = now.saturating_duration_since(started) >= STEADY_AFTER;
+        if steady || self.last_why != why {
+            let text = format!("The {} failed and is started again: {why}", self.name);
+            actions.push(Action::Log(text));
+            self.last_why = why.into();
+            self.news = true;
+        }
         actions.push(Action::Kill { run });
-        if now.saturating_duration_since(started) >= STEADY_AFTER {
+        if steady {
             self.next_wait = FIRST_WAIT;
         }
         self.state = State::Down {
@@ -501,6 +606,7 @@ impl<P: Copy + PartialEq> Role<P> {
                     place,
                     started: now,
                     silent_at: now + START_WITHIN,
+                    heard: false,
                 };
                 Some(Change::Started { run, place })
             }
@@ -509,6 +615,7 @@ impl<P: Copy + PartialEq> Role<P> {
                     run,
                     kill_at: now + LEAVE_WITHIN,
                 };
+                self.news = true;
                 Some(Change::Leaving)
             }
             State::Running {

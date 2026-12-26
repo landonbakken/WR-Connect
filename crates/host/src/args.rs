@@ -1,5 +1,6 @@
 //! What the words on the command line ask for.
 
+use std::path::PathBuf;
 use wr_connect_update::contract::HOST_RUN_ARGUMENT;
 
 /// One thing the owner, a script or the keeper can ask for.
@@ -69,7 +70,39 @@ Run with no words for the menu, or with one of these:
   proof-report          show the screen proof's report
   proof-remove          remove the screen proof
   uninstall [--silent]  remove WR-Connect
+  console <folder> [--input]
+                        for developers: be a host for this PC only, without installing. The key
+                        and settings are in that folder. Input does nothing without --input.
 Exit codes: 0 done, 1 failed, 2 unknown words, 3 needs administrator rights.";
+
+/// The word for trying the host in a terminal.
+pub const CONSOLE: &str = "console";
+
+/// What comes after [`CONSOLE`].
+#[derive(Debug, PartialEq, Eq)]
+pub struct Console {
+    pub folder: PathBuf,
+    /// Let the client press keys and move the mouse. With the client on the same PC, everything
+    /// would come back to it.
+    pub input: bool,
+}
+
+impl Console {
+    pub fn parse(words: &[String]) -> Result<Self, String> {
+        let (folder, input) = match words {
+            [folder] => (folder, false),
+            [folder, word] if word == "--input" => (folder, true),
+            _ => return Err("Give a folder, and nothing else but \"--input\".".into()),
+        };
+        if folder.starts_with('-') {
+            return Err(format!("\"{folder}\" is not a folder."));
+        }
+        Ok(Self {
+            folder: folder.into(),
+            input,
+        })
+    }
+}
 
 pub fn parse(words: &[String]) -> Result<Request, String> {
     let request = |command| Request {

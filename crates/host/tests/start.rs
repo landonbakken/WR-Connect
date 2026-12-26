@@ -79,7 +79,7 @@ fn play_main() {
         return;
     }
     let exe = std::env::current_exe().unwrap();
-    let (_child, mut input, output) = start::network(&exe, Mode::Console).unwrap();
+    let (_child, mut input, output) = start::network(&exe, Mode::ConsoleWithInput).unwrap();
     writeln!(input, "hello").unwrap();
     let answer = answer(output);
     let agent = start_agent(&exe, std::process::id());
@@ -143,8 +143,8 @@ fn start_agent(exe: &Path, main: u32) -> Agent {
         pipe: "test1".into(),
         main,
     };
-    let session = Mode::Console.session().unwrap();
-    Agent::start(exe, Mode::Console, session, &words).unwrap()
+    let session = Mode::ConsoleWithInput.session().unwrap();
+    Agent::start(exe, Mode::ConsoleWithInput, session, &words).unwrap()
 }
 
 fn process(id: &str) -> Process {
@@ -155,7 +155,7 @@ fn process(id: &str) -> Process {
 #[test]
 fn piped_role_talks_both_ways_and_its_exit_is_noticed() {
     let copy = Copy::new("talk");
-    let (child, mut input, output) = start::network(&copy.exe(), Mode::Console).unwrap();
+    let (child, mut input, output) = start::network(&copy.exe(), Mode::ConsoleWithInput).unwrap();
     assert_eq!(child.process().wait(Some(Duration::ZERO)), None);
     writeln!(input, "hello").unwrap();
     let answer = answer(output);
@@ -193,7 +193,7 @@ fn both_roles_are_gone_when_ended_or_dropped() {
     let copy = Copy::new("end");
     let own_id = std::process::id();
     for drop_it in [false, true] {
-        let (child, _input, _output) = start::network(&copy.exe(), Mode::Console).unwrap();
+        let (child, _input, _output) = start::network(&copy.exe(), Mode::ConsoleWithInput).unwrap();
         let running = start_agent(&copy.exe(), own_id);
         let (first, second) = (child.process().clone(), running.process().clone());
         if drop_it {
@@ -215,7 +215,7 @@ fn neither_role_gets_a_handle_it_was_not_given() {
     let copy = Copy::new("handles");
     // Open for inheriting, like something that another part of main is about to give away.
     let (reader, writer) = pipe(Inherited::Writer).unwrap();
-    let (_child, _input, _output) = start::network(&copy.exe(), Mode::Console).unwrap();
+    let (_child, _input, _output) = start::network(&copy.exe(), Mode::ConsoleWithInput).unwrap();
     let _running = start_agent(&copy.exe(), std::process::id());
     drop(writer);
     // Reading ends only when nobody has the other end any more.
@@ -280,14 +280,14 @@ fn command_line_words_are_checked() {
         pipe: "a\" b".into(),
         ..good
     };
-    let why = Agent::start(Path::new("none.exe"), Mode::Console, 0, &bad).err();
+    let why = Agent::start(Path::new("none.exe"), Mode::ConsoleWithInput, 0, &bad).err();
     assert!(why.unwrap().contains("name of the agent's pipes"));
 }
 
 #[test]
 fn a_missing_program_is_explained() {
     let exe = std::env::temp_dir().join("wr-connect-no-such-program.exe");
-    let why = start::network(&exe, Mode::Console).err().unwrap();
+    let why = start::network(&exe, Mode::ConsoleWithInput).err().unwrap();
     assert!(
         why.starts_with("Failed while starting a program: "),
         "{why}"
@@ -296,7 +296,7 @@ fn a_missing_program_is_explained() {
 
 #[test]
 fn console_mode_stays_in_its_own_session() {
-    let session = Mode::Console.session();
+    let session = Mode::ConsoleWithInput.session();
     assert!(session.is_some());
-    assert_eq!(session, Mode::Console.session());
+    assert_eq!(session, Mode::ConsoleWithInput.session());
 }

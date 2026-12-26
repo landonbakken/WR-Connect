@@ -1,24 +1,33 @@
 //! Small questions for Windows: folders, rights, settings.
 
+use std::io::{PipeReader, PipeWriter};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, HANDLE,
     HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation,
 };
-use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+use windows::Win32::Security::{
+    CheckTokenMembership, CreateWellKnownSid, GetTokenInformation, PSID, SECURITY_MAX_SID_SIZE,
+    TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation, WinLocalSystemSid,
+};
 use windows::Win32::System::Com::CoTaskMemFree;
-use windows::Win32::System::Console::{GetStdHandle, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
+use windows::Win32::System::Console::{
+    CTRL_BREAK_EVENT, CTRL_C_EVENT, GetStdHandle, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    SetConsoleCtrlHandler,
+};
 use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetExitCodeProcess, INFINITE, OpenProcessToken, WaitForSingleObject,
+    GetCurrentProcess, GetExitCodeProcess, INFINITE, OpenProcessToken, TerminateProcess,
+    WaitForSingleObject,
 };
 use windows::Win32::UI::Shell::{
     KF_FLAG_DEFAULT, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
     SHGetKnownFolderPath, ShellExecuteExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-use windows::core::{GUID, HSTRING, PCWSTR, w};
+use windows::core::{BOOL, GUID, HSTRING, PCWSTR, w};
 use wr_connect_host::smart_app_control;
 use wr_connect_update::Outcome;
 
@@ -59,6 +68,58 @@ pub fn is_elevated() -> bool {
         let _ = CloseHandle(token);
         read.is_ok() && info.TokenIsElevated != 0
     }
+}
+
+/// Whether this program has the SYSTEM account, as everything that the keeper starts. True if it
+/// cannot tell, because nothing but the keeper should ask.
+pub fn is_system() -> bool {
+    // `usize` keeps it aligned.
+    let mut system = [0usize; SECURITY_MAX_SID_SIZE as usize / size_of::<usize>() + 1];
+    let mut size = size_of_val(&system) as u32;
+    let sid = PSID(system.as_mut_ptr().cast());
+    let mut member = BOOL(0);
+    // SAFETY: the buffer's real size and valid out pointers. No token means this program's own.
+    let asked = unsafe {
+        CreateWellKnownSid(WinLocalSystemSid, None, Some(sid), &mut size)
+            .and_then(|()| CheckTokenMembership(None, sid, &mut member))
+    };
+    asked.is_err() || member.as_bool()
+}
+
+/// Makes this program end as if it were killed. A normal end can wait for ever for a thread that
+/// hangs in a graphics driver.
+pub fn leave_at_once(code: u8) -> ! {
+    // SAFETY: ends this process, whatever state its threads are in.
+    let _ = unsafe { TerminateProcess(GetCurrentProcess(), code.into()) };
+    std::process::abort()
+}
+
+static STOP_WRITER: Mutex<Option<PipeWriter>> = Mutex::new(None);
+
+/// Returns something that ends when Ctrl+C or Ctrl+Break is pressed, in place of the end of the
+/// program.
+pub fn until_ctrl_c() -> Outcome<PipeReader> {
+    let what = |e: &dyn std::fmt::Display| format!("Could not prepare for Ctrl+C: {e}");
+    let (reader, writer) = std::io::pipe().map_err(|e| what(&e))?;
+    *STOP_WRITER.lock().unwrap_or_else(PoisonError::into_inner) = Some(writer);
+    // SAFETY: a plain function that stays valid.
+    unsafe { SetConsoleCtrlHandler(Some(on_ctrl), true) }.map_err(|e| what(&e))?;
+    Ok(reader)
+}
+
+/// Windows calls it on a thread of its own. When the window is closed there is no time for more,
+/// and the roles end by themselves.
+unsafe extern "system" fn on_ctrl(kind: u32) -> BOOL {
+    let ours = matches!(kind, CTRL_C_EVENT | CTRL_BREAK_EVENT);
+    if ours {
+        drop(
+            STOP_WRITER
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(),
+        );
+    }
+    ours.into()
 }
 
 /// Starts this program again through a UAC prompt. With `wait`, returns its exit code.

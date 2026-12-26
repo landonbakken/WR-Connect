@@ -3,14 +3,15 @@
 mod machine;
 mod processes;
 mod proof;
+mod roles;
 mod service;
 mod system;
 
 use std::io::{BufRead, Write};
 use std::process::ExitCode;
 use wr_connect_host::args::{self, After, Command, Request};
-use wr_connect_host::{firewall, key, run, security, smart_app_control};
-use wr_connect_update::contract::ALIVE_EVERY;
+use wr_connect_host::roles::start;
+use wr_connect_host::{firewall, key, security, smart_app_control};
 use wr_connect_update::layout::SERVICE_NAME;
 use wr_connect_update::{Outcome, PRODUCT};
 
@@ -23,27 +24,31 @@ pub fn main() -> ExitCode {
         .skip(1)
         .map(|word| word.to_string_lossy().into_owned())
         .collect();
+    let bad_words = |why| {
+        eprintln!("{why}\n\n{}", args::HELP);
+        ExitCode::from(BAD_WORDS)
+    };
+    // Only this program itself starts the first two.
+    match words.split_first() {
+        Some((word, _)) if word == start::NETWORK => return ExitCode::from(roles::network()),
+        Some((word, rest)) if word == start::AGENT => roles::agent(rest),
+        Some((word, rest)) if word == args::CONSOLE => {
+            return match args::Console::parse(rest) {
+                Ok(wanted) => ExitCode::from(report(roles::console(wanted))),
+                Err(why) => bad_words(why),
+            };
+        }
+        _ => {}
+    }
     let request = match args::parse(&words) {
         Ok(request) => request,
-        Err(why) => {
-            eprintln!("{why}\n\n{}", args::HELP);
-            return ExitCode::from(BAD_WORDS);
-        }
+        Err(why) => return bad_words(why),
     };
     ExitCode::from(match request.command {
-        Command::Run => run_host(),
+        Command::Run => roles::main(),
         Command::Menu => menu(),
         _ => command(request),
     })
-}
-
-/// Only contract messages may reach standard output from here on.
-fn run_host() -> u8 {
-    system::keep_pipes_to_ourselves();
-    match run::serve(std::io::stdin(), std::io::stdout(), ALIVE_EVERY) {
-        Ok(()) => 0,
-        Err(_) => FAILED,
-    }
 }
 
 /// Runs one command given on the command line.

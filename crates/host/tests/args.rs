@@ -96,3 +96,24 @@ fn smart_app_control_warns_unless_off() {
     assert!(warning(Some(2)).unwrap().contains("evaluation"));
     assert!(warning(Some(7)).is_some());
 }
+
+#[test]
+fn console_takes_a_folder_and_nothing_unknown() {
+    let parse = |list: &[&str]| {
+        let words: Vec<String> = list.iter().map(|word| word.to_string()).collect();
+        wr_connect_host::args::Console::parse(&words)
+    };
+    let plain = parse(&["a folder"]).unwrap();
+    assert_eq!(plain.folder.to_str(), Some("a folder"));
+    assert!(!plain.input);
+    assert!(parse(&["a folder", "--input"]).unwrap().input);
+    for bad in [
+        &[][..],
+        &["--input"],
+        &["a", "b"],
+        &["a", "--input", "b"],
+        &["--input", "a"],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+}

@@ -9,6 +9,10 @@ use std::process::{Command, Stdio};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW, TH32CS_SNAPMODULE,
 };
+use wr_connect_host::link::messages::{MainToNetwork, NetworkToMain};
+use wr_connect_host::link::{Receiver, Sender};
+use wr_connect_net::connect;
+use wr_connect_protocol::handshake::{HostKey, Request};
 use wr_connect_winproc::{own, raw};
 
 /// The names of the DLLs that a process has loaded, in lower case.
@@ -45,10 +49,43 @@ fn the_program_starts_without_a_desktop() {
     program.kill().unwrap();
     program.wait().unwrap();
     assert_eq!(read.unwrap(), 1);
+    no_desktop(&names);
+}
+
+fn no_desktop(names: &[String]) {
     assert!(names.iter().any(|name| name == "kernel32.dll"), "{names:?}");
     for unwanted in ["user32.dll", "gdi32.dll", "win32u.dll"] {
         assert!(!names.iter().any(|name| name == unwanted), "{names:?}");
     }
+}
+
+/// The real one, once clients can connect and one with the wrong key was refused.
+#[test]
+fn the_network_role_works_without_a_desktop() {
+    let mut program = Command::new(env!("CARGO_BIN_EXE_wr-connect-host"))
+        .arg("network")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut to = Sender::<_, MainToNetwork>::new(program.stdin.take().unwrap());
+    let mut from = Receiver::<_, NetworkToMain>::new(program.stdout.take().unwrap());
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let address = socket.local_addr().unwrap();
+    drop(socket);
+    let key = HostKey::from_random([1; 32]);
+    to.send(&MainToNetwork::Start { address, key }).unwrap();
+    let first = from.next_message().unwrap();
+    assert!(matches!(first, Some(NetworkToMain::Listening)));
+    let other = HostKey::from_random([2; 32]);
+    let refused = connect(address, &other, Request::Check).is_err();
+    let names = libraries(program.id());
+    // Its standard input closes, so main is gone.
+    drop(to);
+    let code = program.wait().unwrap().code();
+    assert!(refused);
+    assert_eq!(code, Some(0));
+    no_desktop(&names);
 }
 
 #[test]

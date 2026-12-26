@@ -1,10 +1,11 @@
-//! The message loop, through real pipes. Only `run` is started, never another command.
+//! The keeper's messages through real pipes, without any roles. Only `run` is started, never another command.
 
 use std::io::{self, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
-use wr_connect_host::run::serve;
+use wr_connect_host::roles::log::Log;
+use wr_connect_host::run::run;
 use wr_connect_update::contract::{ALIVE_EVERY, Receiver, STOP_WITHIN, ToKeeper};
 
 const SOON: Duration = Duration::from_secs(5);
@@ -31,11 +32,15 @@ struct Served {
     host: std::thread::JoinHandle<io::Result<()>>,
 }
 
+fn serve(input: io::PipeReader, output: io::PipeWriter) -> io::Result<()> {
+    let (log, _) = Log::new(|_| {}).unwrap();
+    run(None, input, output, &log)
+}
+
 fn served() -> Served {
     let (host_input, input) = io::pipe().unwrap();
     let (output, host_output) = io::pipe().unwrap();
-    let host =
-        std::thread::spawn(move || serve(host_input, host_output, Duration::from_millis(20)));
+    let host = std::thread::spawn(move || serve(host_input, host_output));
     Served {
         input,
         output: messages(output),
@@ -58,15 +63,14 @@ impl Served {
 }
 
 #[test]
-fn ready_once_then_alive_and_junk_is_ignored() {
+fn junk_is_ignored_and_stop_ends_it() {
     let mut host = served();
     assert_eq!(host.next(), Some(ToKeeper::Ready));
     host.input.write_all(JUNK).unwrap();
     host.input.write_all(&[b'x'; 5000]).unwrap();
     host.input.write_all(b"\n").unwrap();
-    for _ in 0..3 {
-        assert_eq!(host.next(), Some(ToKeeper::Alive));
-    }
+    let still_running = Duration::from_millis(300);
+    assert!(host.output.recv_timeout(still_running).is_err());
     host.input.write_all(b"STOP\r\n").unwrap();
     host.ends();
 }
@@ -92,7 +96,7 @@ fn a_keeper_that_stops_reading_ends_it() {
     let (host_input, _input) = io::pipe().unwrap();
     let (output, host_output) = io::pipe().unwrap();
     drop(output);
-    assert!(serve(host_input, host_output, Duration::from_millis(20)).is_err());
+    assert!(serve(host_input, host_output).is_err());
 }
 
 fn program() -> Child {

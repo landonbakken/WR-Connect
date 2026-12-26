@@ -80,6 +80,17 @@ impl Test {
         test
     }
 
+    /// Only the log.
+    fn logged(&mut self, event: Event) -> Vec<String> {
+        let actions = self.main.handle(event, self.now).into_iter();
+        actions
+            .filter_map(|action| match action {
+                Action::Log(text) => Some(text),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Without the log.
     fn event(&mut self, event: Event) -> Vec<String> {
         let actions = self.main.handle(event, self.now);
@@ -211,6 +222,12 @@ fn client_messages_count_only_while_it_is_connected() {
         test.network(1, NetworkToMain::Connected),
         ["keeper Busy", "agent: begin 15000", "agent: next 1"]
     );
+    // The agent has not said yet that it runs, so input would only wait for it.
+    assert_eq!(
+        test.network(1, NetworkToMain::Input(Input::ReleaseAll)),
+        [""; 0]
+    );
+    test.agent(2, AgentToMain::Alive);
     let passed: Vec<_> = messages()
         .into_iter()
         .flat_map(|message| test.network(1, message))
@@ -746,4 +763,68 @@ fn random_failures_never_leave_a_session_stuck() {
         assert!(world.exited, "seed {seed}");
     }
     assert!(frames_sent > 1000, "only {frames_sent} frames arrived");
+}
+
+#[test]
+fn the_log_says_what_happens_but_no_address() {
+    let mut test = Test::new();
+    let event = Event::Address(Some(address(1)));
+    assert_eq!(test.logged(event), ["Listening on port 1000."]);
+    test.event(Event::Console(Some(7)));
+    let agent = |message| Event::Agent { run: 2, message };
+    let network = |message| Event::Network { run: 1, message };
+    assert_eq!(
+        test.logged(agent(AgentToMain::Alive)),
+        ["The session agent works."]
+    );
+    assert_eq!(test.logged(agent(AgentToMain::Alive)), [""; 0]);
+    assert_eq!(
+        test.logged(network(NetworkToMain::Connected)),
+        ["A client connected."]
+    );
+    test.event(agent(frame(1)));
+    test.event(agent(AgentToMain::Stats { encode_us: 2_500 }));
+    test.now += COUNT_EVERY;
+    assert_eq!(
+        test.logged(Event::Tick),
+        ["Video in the last 60 s: 1 frames, 0 kbps, 2.5 ms to encode one."]
+    );
+    test.now += SECOND;
+    assert_eq!(
+        test.logged(network(NetworkToMain::Disconnected)),
+        [
+            "Video in the last 1 s: 0 frames, 0 kbps, 2.5 ms to encode one.",
+            "The client is disconnected."
+        ]
+    );
+}
+
+#[test]
+fn nobody_can_fill_the_log() {
+    let mut test = Test::running();
+    let problem = |text: String| Event::Network {
+        run: 1,
+        message: NetworkToMain::Problem(text),
+    };
+    let said = test.logged(problem("a wrong key".into()));
+    assert_eq!(said, ["Network process: a wrong key"]);
+    assert_eq!(test.logged(problem("a wrong key".into())), [""; 0]);
+    let count = (0..1000)
+        .flat_map(|i| test.logged(problem(format!("a wrong key from {i}"))))
+        .count();
+    assert!(count < 100, "{count}");
+    test.now += SAY_AGAIN_AFTER;
+    assert_eq!(test.logged(problem("a wrong key".into())).len(), 1);
+}
+
+#[test]
+fn a_role_that_keeps_failing_is_logged_once() {
+    let mut test = Test::running();
+    let mut lines = 0;
+    for run in 2..20 {
+        let why = "it crashed".into();
+        lines += test.logged(Event::Ended { run, why }).len();
+        test.wait(LONGEST_WAIT, &[1]);
+    }
+    assert_eq!(lines, 1);
 }
