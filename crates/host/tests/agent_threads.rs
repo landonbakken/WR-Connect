@@ -25,6 +25,10 @@ const SHIFT: Key = Key::Board(0xE1);
 #[derive(Default)]
 struct Pc {
     down: Vec<Press>,
+    /// Everything that was ever pressed.
+    pressed: Vec<Press>,
+    /// Windows holds up whoever presses something.
+    input_hangs: bool,
     /// Another desktop is showing than the one that the thread is on.
     moved: bool,
     /// The same, but it cannot be told.
@@ -50,7 +54,13 @@ struct FakeInput(Shared);
 
 impl Injector for FakeInput {
     fn inject(&mut self, event: Event) -> Outcome<()> {
+        while self.0.lock().unwrap().input_hangs {
+            thread::sleep(Duration::from_millis(2));
+        }
         let mut pc = self.0.lock().unwrap();
+        if let Event::Down(press) = event {
+            pc.pressed.push(press);
+        }
         if pc.moved || pc.secretly_moved {
             return Err("wrong desktop".into());
         }
@@ -130,6 +140,10 @@ impl Screen for FakeScreen {
 
     fn problem(&self) -> Option<String> {
         None
+    }
+
+    fn is_refused(&self) -> bool {
+        false
     }
 
     fn stop(&mut self) {}
@@ -300,6 +314,89 @@ fn a_hung_screen_stops_the_signs_of_life_but_not_the_input() {
     agent.send(MainToAgent::End);
     agent.until(|pc| pc.down.is_empty());
     agent.press();
+    agent.send(MainToAgent::Stop);
+    agent.ended().unwrap();
+}
+
+/// Holds up the input thread at one key, with these messages behind it.
+fn hung(behind: impl IntoIterator<Item = MainToAgent>) -> Agent {
+    let mut agent = Agent::holding();
+    {
+        let mut pc = agent.pc.lock().unwrap();
+        pc.input_hangs = true;
+        pc.pressed.clear();
+    }
+    agent.input(Input::Key { key: A, down: true });
+    // It is on its own when the thread takes it.
+    thread::sleep(Duration::from_millis(200));
+    for message in behind {
+        agent.send(message);
+    }
+    agent
+}
+
+fn stale_input() -> [MainToAgent; 3] {
+    [
+        MainToAgent::Input(Input::Key {
+            key: SHIFT,
+            down: true,
+        }),
+        MainToAgent::Input(Input::Button {
+            button: Button::Right,
+            down: true,
+        }),
+        MainToAgent::Input(Input::Heartbeat {
+            keys: vec![A, SHIFT],
+            buttons: vec![],
+        }),
+    ]
+}
+
+/// Waits a few seconds, because it is about what the threads do over time.
+#[test]
+fn hung_input_stops_the_signs_of_life_and_is_not_typed_later() {
+    let mut agent = hung(stale_input());
+    let start = Instant::now();
+    let mut last = start;
+    // Main replaces the agent after five seconds without a sign.
+    while last.elapsed() < ALIVE_EVERY * 2 {
+        assert!(start.elapsed() < SOON, "it still looks healthy");
+        if let Ok(AgentToMain::Alive) = agent.heard.recv_timeout(ALIVE_EVERY / 10) {
+            last = Instant::now();
+        }
+    }
+    agent.pc.lock().unwrap().input_hangs = false;
+    agent.until(|pc| pc.down.is_empty());
+    while !matches!(agent.heard.recv_timeout(SOON), Ok(AgentToMain::Alive)) {}
+    // Only what was under way.
+    assert_eq!(agent.pc.lock().unwrap().pressed.len(), 1);
+    agent.press();
+    agent.send(MainToAgent::Stop);
+    agent.ended().unwrap();
+}
+
+#[test]
+fn input_from_before_the_client_left_is_not_typed_after() {
+    let mut agent = hung(stale_input().into_iter().chain([MainToAgent::End]));
+    // The messages are on their way to the thread.
+    thread::sleep(Duration::from_millis(200));
+    agent.pc.lock().unwrap().input_hangs = false;
+    agent.until(|pc| pc.down.is_empty());
+    assert_eq!(agent.pc.lock().unwrap().pressed.len(), 1);
+    agent.press();
+    agent.send(MainToAgent::Stop);
+    agent.ended().unwrap();
+}
+
+/// Longer than the input thread may be silent. Nobody uses the mouse all the time.
+#[test]
+fn an_agent_with_nothing_to_do_stays_alive() {
+    let mut agent = Agent::start(Pc::default());
+    let start = Instant::now();
+    while start.elapsed() < ALIVE_EVERY * 5 {
+        let next = agent.heard.recv_timeout(ALIVE_EVERY * 2);
+        assert!(matches!(next, Ok(AgentToMain::Alive)));
+    }
     agent.send(MainToAgent::Stop);
     agent.ended().unwrap();
 }

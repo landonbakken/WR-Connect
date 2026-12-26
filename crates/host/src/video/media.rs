@@ -51,28 +51,30 @@ fn made<T>(what: &str, result: HRESULT, thing: Option<T>) -> Outcome<T> {
 }
 
 impl Media {
-    /// Starts Media Foundation once, for as long as the program runs.
+    /// Starts Media Foundation once, for as long as the program runs. If that fails, the next call
+    /// tries again.
     pub fn get() -> Outcome<&'static Self> {
-        static MEDIA: OnceLock<Outcome<Media>> = OnceLock::new();
-        let media = MEDIA.get_or_init(|| {
-            Self::load().map_err(|why| {
-                format!(
-                    "Video cannot be encoded, because Windows has no working Media Foundation. \
-                     On an \"N\" edition of Windows, install the Media Feature Pack. ({why})"
-                )
-            })
-        });
-        media.as_ref().map_err(Clone::clone)
+        static MEDIA: OnceLock<Media> = OnceLock::new();
+        if let Some(media) = MEDIA.get() {
+            return Ok(media);
+        }
+        let media = Self::load().map_err(|why| {
+            format!(
+                "Video cannot be encoded, because Windows has no working Media Foundation. On an \
+                 \"N\" edition of Windows, install the Media Feature Pack. ({why})"
+            )
+        })?;
+        Ok(MEDIA.get_or_init(|| media))
     }
 
     fn load() -> Outcome<Self> {
         const DLL: &str = "mfplat.dll";
         // SAFETY: each type matches the documentation of the function with that name.
         unsafe {
-            // Lets any thread use COM, without a call on each of them.
-            CoIncrementMTAUsage().explain("Starting COM")?;
             let start: unsafe extern "system" fn(u32, u32) -> HRESULT =
                 library::function(DLL, s!("MFStartup"))?;
+            // Lets any thread use COM, without a call on each of them.
+            CoIncrementMTAUsage().explain("Starting COM")?;
             start(MF_VERSION, MFSTARTUP_LITE)
                 .ok()
                 .explain("Starting Media Foundation")?;

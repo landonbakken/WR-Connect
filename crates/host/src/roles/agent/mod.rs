@@ -2,7 +2,7 @@
 //! on the monitor, and main tells it what to do through two pipes.
 //!
 //! One thread does the video and one the input, so that a slow picture never holds up a key. A
-//! third reads main's messages. When any of them ends, everything is released and the process ends:
+//! third reads main's messages. The video thread tells main that both are well. When any of them ends, everything is released and the process ends:
 //! main starts another if it wants one.
 
 pub mod input;
@@ -12,6 +12,7 @@ pub mod screen;
 pub mod video;
 
 use std::io::{Read, Write};
+use std::sync::Arc;
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -29,6 +30,9 @@ const WAITING: usize = 4096;
 /// How long each thread has to finish. Together less than main waits before it kills the agent.
 const RELEASE_WITHIN: Duration = Duration::from_secs(1);
 const CLOSE_WITHIN: Duration = Duration::from_millis(500);
+
+/// A message and when it came.
+pub type Timed = (Instant, MainToAgent);
 
 /// Runs the agent until main says stop or is gone. `words` are those after `agent` on the command
 /// line. End the process as soon as this returns, because a thread that hangs may be left.
@@ -83,6 +87,8 @@ where
             work();
         });
     };
+    let input_turn = Arc::new(input::LastTurn::new());
+    let video_sees = input_turn.clone();
     let (to_video, for_video) = mpsc::sync_channel(WAITING);
     let (to_input, for_input) = mpsc::sync_channel(WAITING);
     let (say, said) = mpsc::channel();
@@ -90,14 +96,14 @@ where
         Part::Input,
         Box::new(move || {
             let (injector, place) = input();
-            input::run(injector, place, &for_input, &say);
+            input::run(injector, place, &for_input, &say, &input_turn);
         }),
     );
     start(
         Part::Video,
         Box::new(move || {
             // An error means that main is gone, and nobody is left to tell.
-            let _ = video::run(screen(), &for_video, &said, &mut to_main);
+            let _ = video::run(screen(), &for_video, &said, &video_sees, &mut to_main);
         }),
     );
     let (video, input) = (to_video.clone(), to_input.clone());
@@ -105,14 +111,15 @@ where
         Part::Reader,
         Box::new(move || {
             while let Ok(Some(message)) = from_main.next_message() {
+                let now = Instant::now();
                 let passed = match message {
                     MainToAgent::Stop => break,
-                    MainToAgent::Input(_) => input.try_send(message).is_ok(),
+                    MainToAgent::Input(_) => input.try_send((now, message)).is_ok(),
                     MainToAgent::End => {
-                        input.try_send(MainToAgent::End).is_ok()
-                            && video.try_send(MainToAgent::End).is_ok()
+                        input.try_send((now, MainToAgent::End)).is_ok()
+                            && video.try_send((now, MainToAgent::End)).is_ok()
                     }
-                    _ => video.try_send(message).is_ok(),
+                    _ => video.try_send((now, message)).is_ok(),
                 };
                 if !passed {
                     break;
@@ -123,10 +130,10 @@ where
 
     let first = parts.recv().map_err(|_| "The agent did not start.")?;
     let mut ended = vec![first];
-    let mut finish = |part, to: &SyncSender<MainToAgent>, limit| {
+    let mut finish = |part, to: &SyncSender<Timed>, limit: Duration| {
         let end = Instant::now() + limit;
         // A full queue may still empty itself in time.
-        while let Err(TrySendError::Full(_)) = to.try_send(MainToAgent::Stop)
+        while let Err(TrySendError::Full(_)) = to.try_send((Instant::now(), MainToAgent::Stop))
             && Instant::now() < end
         {
             thread::sleep(Duration::from_millis(5));

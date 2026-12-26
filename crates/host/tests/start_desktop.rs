@@ -27,7 +27,8 @@ fn open_handles() -> u32 {
 fn a_thread_moves_there_and_back_without_leaving_handles_open() {
     thread::spawn(|| {
         let first = desktop_of_this_thread();
-        let mut place = ThreadDesktop::attach().unwrap();
+        let mut place = ThreadDesktop::default();
+        assert!(place.follow().unwrap());
         let attached = desktop_of_this_thread();
         assert_ne!(attached, first);
         assert!(!place.follow().unwrap());
@@ -39,7 +40,8 @@ fn a_thread_moves_there_and_back_without_leaving_handles_open() {
 
         let before = open_handles();
         for _ in 0..200 {
-            let mut place = ThreadDesktop::attach().unwrap();
+            let mut place = ThreadDesktop::default();
+            assert!(place.follow().unwrap());
             place.reattach().unwrap();
             assert!(!place.follow().unwrap());
         }
@@ -53,7 +55,8 @@ fn a_thread_moves_there_and_back_without_leaving_handles_open() {
 #[ignore = "needs a signed-in, unlocked screen; prints how long one look takes"]
 fn looking_for_a_change_is_cheap() {
     thread::spawn(|| {
-        let mut place = ThreadDesktop::attach().unwrap();
+        let mut place = ThreadDesktop::default();
+        assert!(place.follow().unwrap());
         let begin = std::time::Instant::now();
         for _ in 0..10_000 {
             assert!(!place.follow().unwrap());
