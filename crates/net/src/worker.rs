@@ -28,10 +28,7 @@ impl Worker {
         let work = work(stop.clone());
         let thread = thread::Builder::new()
             .name("network".into())
-            .spawn(move || {
-                let _timers = PreciseTimers::start();
-                runtime.block_on(work);
-            })?;
+            .spawn(move || runtime.block_on(work))?;
         Ok(Self {
             stop,
             thread: Some(thread),
@@ -48,8 +45,9 @@ impl Drop for Worker {
     }
 }
 
-/// Windows timers are otherwise up to 16 ms late, and QUIC spreads its packets out with them.
-struct PreciseTimers;
+/// Windows timers are otherwise up to 16 ms late, and QUIC spreads its packets out with them. It
+/// costs power, so hold it only during a session. The checks send too little to need it.
+pub struct PreciseTimers;
 
 #[cfg(windows)]
 #[link(name = "winmm")]
@@ -59,7 +57,7 @@ unsafe extern "system" {
 }
 
 impl PreciseTimers {
-    fn start() -> Self {
+    pub fn start() -> Self {
         #[cfg(windows)]
         // SAFETY: it only takes a number.
         unsafe {

@@ -15,7 +15,6 @@ use wr_connect_protocol::video::{HEADER_LEN, MAX_FRAME_LEN};
 
 use super::relay::{Conditions, Random, Relay};
 use super::*;
-use crate::NotConnected;
 use crate::client::say_goodbye;
 use crate::host::{MAX_WAITING, MAX_WAITING_EACH};
 use crate::tls::{SERVER_NAME, allow_streams, client_config, exported, server_config};
@@ -45,22 +44,31 @@ fn silent_clients() {
     };
     let mut silent: Vec<_> = fill(1).collect();
     thread::sleep(ms(300));
-    let busy = connect(address, &key(), Request::Check).err();
-    assert_eq!(busy, Some(NotConnected::Busy));
-    // Another address still gets in, until there are too many in total.
+    // One more from there takes the place of the oldest.
+    let connected = join(&host);
+    wait_connected(&mut events);
+    // So does one from anywhere else, once there are too many in total.
+    let others = (MAX_WAITING / MAX_WAITING_EACH) as u8;
+    silent.extend((2..=others).flat_map(fill));
+    silent.extend(fill(5).take(1));
+    thread::sleep(ms(300));
     play(async {
         let (endpoint, _connection) = session_from(from(9), address).await.unwrap();
         say_goodbye(&endpoint).await;
     });
-    let others = (MAX_WAITING / MAX_WAITING_EACH) as u8;
-    silent.extend((2..=others).flat_map(fill));
-    thread::sleep(ms(500));
-    assert!(play(session_from(from(8), address)).is_err());
 
-    for silent in silent {
+    let mut early = Vec::new();
+    for (index, silent) in silent.into_iter().enumerate() {
         let time = silent.join().unwrap();
-        assert!(time > ms(4000) && time < ms(7000), "{time:?}");
+        assert!(time < ms(7000), "{time:?}");
+        if time < ms(4000) {
+            early.push(index);
+        }
     }
+    assert_eq!(early.len(), 2, "{early:?}");
+    assert!(early.iter().all(|index| *index < MAX_WAITING_EACH));
+    drop(connected);
+    wait_disconnected(&mut events);
     let _connected = join(&host);
     wait_connected(&mut events);
 }

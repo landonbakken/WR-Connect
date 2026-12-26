@@ -1,6 +1,7 @@
 //! The host's side: lets in whoever knows the key, one at a time.
 
 use std::convert::Infallible;
+use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::pin;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -8,6 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use quinn::{Connection, Endpoint, Incoming, RecvStream, SendStream, VarInt};
+use tokio::runtime::Runtime;
 use tokio::sync::{Mutex as Seat, Notify, OwnedMutexGuard, mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
@@ -22,11 +24,11 @@ use wr_connect_update::state::Failure;
 use wr_connect_update::{VERSION, Version};
 
 use crate::tls::{allow_streams, endpoint, exported, server_config};
-use crate::wire::{STEP, close, cut, last_words, read, read_bytes, write, write_bytes};
-use crate::worker::{Worker, runtime};
+use crate::wire::{STEP, close, cut, ended, last_words, read, read_bytes, write, write_bytes};
+use crate::worker::{PreciseTimers, Worker, runtime};
 
-/// The most connections that have not passed the checks yet, in total and from one address, so
-/// that one computer cannot keep the others out.
+/// The most connections that have not shown the key yet, in total and from one address. A new one
+/// takes the place of the oldest, so that silent ones cannot keep the others out.
 pub const MAX_WAITING: usize = 16;
 pub const MAX_WAITING_EACH: usize = 4;
 /// It starts QUIC again soon after the network was gone, and shows that a still screen is alive.
@@ -34,6 +36,8 @@ const HEARTBEAT: Duration = Duration::from_millis(100);
 const ALIVE: Duration = Duration::from_secs(1);
 /// How long the goodbye may take when the host stops.
 const GOODBYE: Duration = Duration::from_millis(300);
+/// How often whoever is connected is told again to leave.
+const TELL_AGAIN: Duration = Duration::from_millis(100);
 /// How many events may wait. When they are full, the network waits too.
 const EVENTS: usize = 256;
 
@@ -49,7 +53,8 @@ pub enum HostEvent {
     /// Keyframe requests that come too often are left out.
     Control(ClientControl),
     /// There is room for the next frame. Every frame gets one, also if it was thrown away, unless
-    /// `Disconnected` comes first.
+    /// `Disconnected` comes first. Then the answer may come later, even after the next `Connected`,
+    /// so tell them apart by the ID.
     FrameSent {
         id: u32,
     },
@@ -64,19 +69,40 @@ pub enum HostEvent {
 
 /// Listens until it is dropped. Then it says goodbye, which takes at most 0.3 seconds.
 pub struct Host {
-    shared: Arc<Shared>,
-    frames: mpsc::UnboundedSender<Frame>,
+    told: Arc<Told>,
+    frames: mpsc::UnboundedSender<Given>,
     address: SocketAddr,
     _worker: Worker,
 }
 
-pub struct HostEvents(mpsc::Receiver<HostEvent>);
+pub struct HostEvents {
+    events: mpsc::Receiver<HostEvent>,
+    told: Arc<Told>,
+}
 
 impl HostEvents {
-    /// Waits for the next event. `None` once the [`Host`] is gone.
+    /// Waits for the next event. `None` once the [`Host`] is gone or cannot listen any more.
     pub fn wait(&mut self) -> Option<HostEvent> {
-        self.0.blocking_recv()
+        let event = self.events.blocking_recv();
+        if matches!(event, Some(HostEvent::Connected)) {
+            self.told.clients.fetch_add(1, Relaxed);
+        }
+        event
     }
+}
+
+/// A frame, and how many clients the caller knew of when it gave it.
+type Given = (u32, Frame);
+
+/// What the caller tells and knows. It holds no sender of events, so they end with the work.
+struct Told {
+    rolled_back: Mutex<Option<Failure>>,
+    /// Only the newest of each matters.
+    shape: watch::Sender<Option<Cursor>>,
+    place: watch::Sender<Option<Cursor>>,
+    encode_us: watch::Sender<u32>,
+    /// How many times the caller was told `Connected`.
+    clients: AtomicU32,
 }
 
 struct Shared {
@@ -84,17 +110,16 @@ struct Shared {
     version: Version,
     events: mpsc::Sender<HostEvent>,
     slow_down: Mutex<SlowDown>,
-    rolled_back: Mutex<Option<Failure>>,
-    /// Where the connections come from that have not passed the checks.
-    waiting: Mutex<Vec<IpAddr>>,
+    told: Arc<Told>,
+    /// Where the connections come from that have not shown the key, and what makes each give up.
+    /// The oldest is first.
+    waiting: Mutex<Vec<(IpAddr, Arc<Notify>)>>,
     /// Whoever holds it is the one client, and gets the frames.
-    seat: Arc<Seat<mpsc::UnboundedReceiver<Frame>>>,
+    seat: Arc<Seat<mpsc::UnboundedReceiver<Given>>>,
+    /// How many clients there have been, with the one that is connected.
+    clients: AtomicU32,
     /// Tells the one client to leave.
     leave: Notify,
-    /// Only the newest of each matters.
-    shape: watch::Sender<Option<Cursor>>,
-    place: watch::Sender<Option<Cursor>>,
-    encode_us: watch::Sender<u32>,
 }
 
 impl Host {
@@ -114,30 +139,47 @@ impl Host {
             let _inside = runtime.enter();
             endpoint(address, Some(server_config()?)).map_err(cannot)?
         };
-        let address = endpoint.local_addr().map_err(cannot)?;
+        Self::start(version, runtime, endpoint, key).map_err(cannot)
+    }
+
+    pub(crate) fn start(
+        version: Version,
+        runtime: Runtime,
+        endpoint: Endpoint,
+        key: HostKey,
+    ) -> io::Result<(Self, HostEvents)> {
+        let address = endpoint.local_addr()?;
         let (events, receiver) = mpsc::channel(EVENTS);
         let (frames, seat) = mpsc::unbounded_channel();
+        let told = Arc::new(Told {
+            rolled_back: Mutex::default(),
+            shape: watch::Sender::new(None),
+            place: watch::Sender::new(None),
+            encode_us: watch::Sender::new(0),
+            clients: AtomicU32::new(0),
+        });
         let shared = Arc::new(Shared {
             key,
             version,
             events,
             slow_down: Mutex::default(),
-            rolled_back: Mutex::default(),
+            told: told.clone(),
             waiting: Mutex::default(),
             seat: Arc::new(Seat::new(seat)),
+            clients: AtomicU32::new(0),
             leave: Notify::new(),
-            shape: watch::Sender::new(None),
-            place: watch::Sender::new(None),
-            encode_us: watch::Sender::new(0),
         });
-        let worker = Worker::start(runtime, |stop| serve(shared.clone(), endpoint, stop));
         let host = Self {
-            shared,
+            told: told.clone(),
             frames,
             address,
-            _worker: worker.map_err(cannot)?,
+            _worker: Worker::start(runtime, |stop| serve(shared, endpoint, stop))?,
         };
-        Ok((host, HostEvents(receiver)))
+        let events = HostEvents {
+            events: receiver,
+            told,
+        };
+        Ok((host, events))
     }
 
     pub fn address(&self) -> SocketAddr {
@@ -145,25 +187,28 @@ impl Host {
     }
 
     /// Give the next frame only after `FrameSent`: nothing else limits how many wait here. The ID
-    /// is the caller's own, for `FrameSent`. The client sees one that starts at 0.
+    /// is the caller's own, for `FrameSent`. The client sees one that starts at 0. A frame that is
+    /// given before [`HostEvents::wait`] returns `Connected` is never sent to that client.
     pub fn send_frame(&self, frame: Frame) {
-        let _ = self.frames.send(frame);
+        let _ = self.frames.send((self.told.clients.load(Relaxed), frame));
     }
 
+    /// Only for the client that is connected. The next one is not shown what was sent before it, so
+    /// send the shape and place again after each `Connected`.
     pub fn send_cursor(&self, cursor: Cursor) {
         match cursor {
-            Cursor::Shape(_) => self.shared.shape.send_replace(Some(cursor)),
-            Cursor::Place(_) => self.shared.place.send_replace(Some(cursor)),
+            Cursor::Shape(_) => self.told.shape.send_replace(Some(cursor)),
+            Cursor::Place(_) => self.told.place.send_replace(Some(cursor)),
         };
     }
 
     pub fn send_stats(&self, encode_us: u32) {
-        self.shared.encode_us.send_replace(encode_us);
+        self.told.encode_us.send_replace(encode_us);
     }
 
     /// The version that was rolled back, if any, to tell clients about.
     pub fn set_update_status(&self, rolled_back: Option<Failure>) {
-        *lock(&self.shared.rolled_back) = rolled_back;
+        *lock(&self.told.rolled_back) = rolled_back;
     }
 }
 
@@ -182,7 +227,11 @@ async fn serve(shared: Arc<Shared>, endpoint: Endpoint, stop: Arc<Notify>) {
                 // If the events are full, whoever reads them is behind and has enough to do.
                 let _ = shared.events.try_send(HostEvent::Alive);
             }
-            Some(incoming) = endpoint.accept() => admit(&shared, incoming),
+            incoming = endpoint.accept() => match incoming {
+                Some(incoming) => admit(&shared, incoming),
+                // The socket is gone. The events end too, so that the caller can start again.
+                None => break,
+            },
         }
     }
     endpoint.close(VarInt::from_u32(0), b"");
@@ -196,48 +245,51 @@ fn admit(shared: &Arc<Shared>, incoming: Incoming) {
         return;
     }
     let from = incoming.remote_address().ip().to_canonical();
-    let Some(waiting) = Waiting::new(shared.clone(), from) else {
-        incoming.refuse();
-        return;
-    };
+    let waiting = Waiting::new(shared.clone(), from);
     tokio::spawn(async move {
         let shared = waiting.shared.clone();
         // If anything goes wrong or takes too long, dropping the connection closes it.
-        if let Ok(Some(checked)) = timeout(STEP, check_key(&shared, incoming, from)).await
+        let checked = tokio::select! {
+            () = waiting.give_up.notified() => None,
+            checked = timeout(STEP, check_key(&shared, incoming, from)) => checked.ok().flatten(),
+        };
+        drop(waiting);
+        if let Some(checked) = checked
             && let Some((client, ready)) = check_version(&shared, checked).await
             && let Some(seated) = take_seat(&shared, client, ready).await
         {
-            drop(waiting);
             seated.run(&shared).await;
         }
     });
 }
 
-/// Counts a connection for as long as it has not passed the checks.
+/// Counts a connection for as long as it has not shown the key.
 struct Waiting {
     shared: Arc<Shared>,
-    from: IpAddr,
+    give_up: Arc<Notify>,
 }
 
 impl Waiting {
-    fn new(shared: Arc<Shared>, from: IpAddr) -> Option<Self> {
+    fn new(shared: Arc<Shared>, from: IpAddr) -> Self {
         let mut waiting = lock(&shared.waiting);
-        let same = waiting.iter().filter(|other| **other == from).count();
-        if waiting.len() >= MAX_WAITING || same >= MAX_WAITING_EACH {
-            return None;
+        let mut same = (0..waiting.len()).filter(|index| waiting[*index].0 == from);
+        let oldest = match same.clone().count() >= MAX_WAITING_EACH {
+            true => same.next(),
+            false => (waiting.len() >= MAX_WAITING).then_some(0),
+        };
+        if let Some(oldest) = oldest {
+            waiting.remove(oldest).1.notify_one();
         }
-        waiting.push(from);
+        let give_up = Arc::new(Notify::new());
+        waiting.push((from, give_up.clone()));
         drop(waiting);
-        Some(Self { shared, from })
+        Self { shared, give_up }
     }
 }
 
 impl Drop for Waiting {
     fn drop(&mut self) {
-        let mut waiting = lock(&self.shared.waiting);
-        if let Some(index) = waiting.iter().position(|other| *other == self.from) {
-            waiting.swap_remove(index);
-        }
+        lock(&self.shared.waiting).retain(|(_, other)| !Arc::ptr_eq(other, &self.give_up));
     }
 }
 
@@ -317,8 +369,8 @@ impl Shared {
         let _ = self.events.send(event).await;
     }
 
-    async fn sent(&self, frame: &Frame) {
-        self.emit(HostEvent::FrameSent { id: frame.info.id }).await;
+    async fn sent(&self, id: u32) {
+        self.emit(HostEvent::FrameSent { id }).await;
     }
 
     /// Left out if nobody reads the events, so that strangers cannot fill anything up.
@@ -326,33 +378,69 @@ impl Shared {
         let _ = self.events.try_send(HostEvent::Problem(text));
     }
 
-    async fn answer(&self, asked: Asked) -> Vec<u8> {
-        if asked.request() == Request::TakeOver {
+    /// Tells the one client to leave until the seat is free, which is after its `Disconnected`.
+    /// Others may be waiting for the seat too. Whoever gets it first must hear it as well, so once
+    /// is not enough. It can take for ever if nobody reads the events.
+    async fn free_seat(&self) -> OwnedMutexGuard<mpsc::UnboundedReceiver<Given>> {
+        let mut free = pin!(self.seat.clone().lock_owned());
+        loop {
             self.leave.notify_waiters();
-            // Free once `Disconnected` has been sent.
-            drop(self.seat.lock().await);
+            if let Ok(seat) = timeout(TELL_AGAIN, &mut free).await {
+                return seat;
+            }
         }
-        match asked.request() {
-            Request::Status => {}
-            Request::Check | Request::TakeOver => self.emit(HostEvent::Check).await,
-            Request::Retry => self.emit(HostEvent::Retry).await,
-        }
+    }
+
+    async fn answer(&self, asked: Asked) -> Vec<u8> {
+        let request = asked.request();
+        // If it takes too long it must not happen later, when nobody expects it any more.
+        let in_time = timeout(STEP, async {
+            match request {
+                Request::Status => {}
+                Request::Check => self.emit(HostEvent::Check).await,
+                Request::Retry => self.emit(HostEvent::Retry).await,
+                Request::TakeOver => {
+                    drop(self.free_seat().await);
+                    self.emit(HostEvent::Check).await;
+                }
+            }
+        });
+        let in_time = in_time.await.is_ok();
         if self.seat.try_lock().is_err() {
-            let text = "Another computer is connected, so the host cannot update yet.";
+            let text = match in_time || request != Request::TakeOver {
+                true => {
+                    "A computer is connected to the host, or was until a few seconds ago, so the \
+                     host cannot update yet."
+                }
+                false => {
+                    "The host could not disconnect the other computer yet. Try again in a few \
+                     seconds."
+                }
+            };
             return asked.answer(Status::InUse, text);
         }
-        let failure = lock(&self.rolled_back).clone();
+        if !in_time {
+            let text = "The host is too busy to look for an update. Try again in a minute.";
+            return asked.answer(Status::Failed, text);
+        }
+        let failure = lock(&self.told.rolled_back).clone();
         match failure {
-            Some(failure)
-                if failure.version >= asked.theirs() && asked.request() != Request::Retry =>
-            {
+            Some(failure) if failure.version >= asked.theirs() && request != Request::Retry => {
                 let text = format!(
                     "The host could not update to version {}: {}",
                     failure.version, failure.reason
                 );
                 asked.answer(Status::Failed, &text)
             }
-            _ => asked.answer(Status::Fine, "The host is updating. Try again in a minute."),
+            // Whether there is an update, and how far it is, is not known here.
+            _ if request == Request::Status => asked.answer(
+                Status::Fine,
+                "The host has not updated yet. Try again in a minute.",
+            ),
+            _ => asked.answer(
+                Status::Fine,
+                "The host is looking for an update. Try again in a minute.",
+            ),
         }
     }
 }
@@ -360,23 +448,19 @@ impl Shared {
 /// The one client.
 struct Seated {
     client: Client,
-    frames: OwnedMutexGuard<mpsc::UnboundedReceiver<Frame>>,
+    frames: OwnedMutexGuard<mpsc::UnboundedReceiver<Given>>,
 }
 
 async fn take_seat(shared: &Shared, mut client: Client, _ready: Ready) -> Option<Seated> {
     let opening: Opening = timeout(STEP, read(&mut client.receive)).await.ok()?.ok()?;
-    let seat = shared.seat.clone();
-    let frames = match seat.clone().try_lock_owned() {
-        Ok(frames) => frames,
-        Err(_) if opening.take_over => {
-            shared.leave.notify_waiters();
-            timeout(STEP, seat.lock_owned()).await.ok()?
-        }
-        Err(_) => {
-            let bytes = encode(&Welcome::InUse).ok()?;
-            last_words(&client.connection, &mut client.send, &bytes).await;
-            return None;
-        }
+    let frames = match opening.take_over {
+        true => timeout(STEP, shared.free_seat()).await.ok(),
+        false => shared.seat.clone().try_lock_owned().ok(),
+    };
+    let Some(frames) = frames else {
+        let bytes = encode(&Welcome::InUse).ok()?;
+        last_words(&client.connection, &mut client.send, &bytes).await;
+        return None;
     };
     Some(Seated { client, frames })
 }
@@ -387,29 +471,36 @@ impl Seated {
             mut client,
             mut frames,
         } = self;
+        let _timers = PreciseTimers::start();
         let mut leave = pin!(shared.leave.notified());
         leave.as_mut().enable();
-        // Meant for an earlier client.
-        while let Ok(frame) = frames.try_recv() {
-            shared.sent(&frame).await;
-        }
+        // Before `Connected`, or what the caller sends right after it would be missed. What is known
+        // already was meant for an earlier client, and is not shown to this one.
+        let news = News {
+            shape: shared.told.shape.subscribe(),
+            place: shared.told.place.subscribe(),
+            encode_us: shared.told.encode_us.subscribe(),
+        };
         // Dropping a stream ends it for the client too, which must not happen before it was told why.
         let (mut cursor, mut input) = (None, None);
         let session = Session {
             shared,
             connection: &client.connection,
             limit: Mutex::default(),
+            number: shared.clients.fetch_add(1, Relaxed) + 1,
             sent: AtomicU32::new(0),
         };
         shared.emit(HostEvent::Connected).await;
-        let problem = tokio::select! {
-                   biased;
-                   () = leave => None,
-                   Err(problem) = session.run(
-        &mut client.send, &mut client.receive, &mut cursor, &mut input, &mut frames) => {
-                       Some(problem)
-                   }
-               };
+        let problem = {
+            let streams = (&mut client.send, &mut client.receive);
+            let work = session.run(streams, &mut cursor, &mut input, &mut frames, news);
+            tokio::select! {
+                // The client must get its `Welcome` first, even if it has to leave at once.
+                biased;
+                Err(problem) = work => Some(problem),
+                () = leave => None,
+            }
+        };
         let Some(problem) = problem else {
             let why = "Another computer took over.".into();
             shared.emit(HostEvent::Disconnected { why }).await;
@@ -425,10 +516,19 @@ impl Seated {
     }
 }
 
+/// What the caller tells from now on.
+struct News {
+    shape: watch::Receiver<Option<Cursor>>,
+    place: watch::Receiver<Option<Cursor>>,
+    encode_us: watch::Receiver<u32>,
+}
+
 struct Session<'a> {
     shared: &'a Shared,
     connection: &'a Connection,
     limit: Mutex<KeyframeLimit>,
+    /// Which client this is, from 1.
+    number: u32,
     /// How many frames were sent, which is also the ID of the next one.
     sent: AtomicU32,
 }
@@ -439,24 +539,21 @@ type Broken = Result<Infallible, String>;
 impl Session<'_> {
     async fn run(
         &self,
-        send: &mut SendStream,
-        receive: &mut RecvStream,
+        (send, receive): (&mut SendStream, &mut RecvStream),
         cursor: &mut Option<SendStream>,
         input: &mut Option<RecvStream>,
-        frames: &mut mpsc::UnboundedReceiver<Frame>,
+        frames: &mut mpsc::UnboundedReceiver<Given>,
+        news: News,
     ) -> Broken {
-        // The cursor that is known now belongs to an earlier client. The new one is on its way.
-        let shape = self.shared.shape.subscribe();
-        let place = self.shared.place.subscribe();
         allow_streams(self.connection, 1);
         write(send, &Welcome::Started).await?;
-        let cursor = cursor.insert(self.connection.open_uni().await.map_err(cut)?);
+        let cursor = cursor.insert(self.connection.open_uni().await.map_err(ended)?);
         cursor.set_priority(1).map_err(cut)?;
         tokio::try_join!(
             self.control_in(receive),
             self.input_in(input),
-            self.control_out(send),
-            self.cursor_out(cursor, shape, place),
+            self.control_out(send, news.encode_us),
+            self.cursor_out(cursor, news.shape, news.place),
             self.video_out(frames),
         )
         .map(|(never, ..)| never)
@@ -475,15 +572,18 @@ impl Session<'_> {
     }
 
     async fn input_in(&self, stream: &mut Option<RecvStream>) -> Broken {
-        let stream = stream.insert(self.connection.accept_uni().await.map_err(cut)?);
+        let stream = stream.insert(self.connection.accept_uni().await.map_err(ended)?);
         loop {
             let input = read(stream).await?;
             self.shared.emit(HostEvent::Input(input)).await;
         }
     }
 
-    async fn control_out(&self, send: &mut SendStream) -> Broken {
-        let mut encode_us = self.shared.encode_us.subscribe();
+    async fn control_out(
+        &self,
+        send: &mut SendStream,
+        mut encode_us: watch::Receiver<u32>,
+    ) -> Broken {
         let mut heartbeat = interval(HEARTBEAT);
         heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
@@ -517,12 +617,12 @@ impl Session<'_> {
         }
     }
 
-    async fn video_out(&self, frames: &mut mpsc::UnboundedReceiver<Frame>) -> Broken {
+    async fn video_out(&self, frames: &mut mpsc::UnboundedReceiver<Given>) -> Broken {
         let mut pace = Pace::new(Instant::now(), self.connection.rtt());
         // Each task ends when the client has all of one frame.
         let mut arrivals = JoinSet::new();
         loop {
-            let frame = tokio::select! {
+            let (client, frame) = tokio::select! {
                 frame = frames.recv() => frame.ok_or("The host is stopping.")?,
                 Some(Ok(id)) = arrivals.join_next() => {
                     pace.acked(id);
@@ -530,9 +630,9 @@ impl Session<'_> {
                 }
             };
             let id = self.sent.load(Relaxed);
-            // It would be left over from an earlier client, and useless to this one.
-            if id == 0 && !frame.info.keyframe {
-                self.shared.sent(&frame).await;
+            // Left over from an earlier client. One without a keyframe first is useless too.
+            if client != self.number || (id == 0 && !frame.info.keyframe) {
+                self.shared.sent(frame.info.id).await;
                 continue;
             }
             let now = Instant::now();
@@ -560,9 +660,7 @@ impl Session<'_> {
                     () = sleep(HEARTBEAT) => {}
                 }
             }
-            self.shared
-                .emit(HostEvent::FrameSent { id: callers_id })
-                .await;
+            self.shared.sent(callers_id).await;
         }
     }
 
@@ -572,7 +670,7 @@ impl Session<'_> {
         id: u32,
         frame: Frame,
     ) -> Result<impl Future<Output = ()> + Send + 'static, String> {
-        let mut stream = self.connection.open_uni().await.map_err(cut)?;
+        let mut stream = self.connection.open_uni().await.map_err(ended)?;
         // The oldest first, because the later ones need it.
         stream
             .set_priority((id as i32).wrapping_neg())
