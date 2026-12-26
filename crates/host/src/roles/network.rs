@@ -5,6 +5,7 @@
 //! thread of its own in [`Host`], whose `Alive` main waits for.
 
 use std::io::{Read, Write};
+use std::sync::{Arc, mpsc};
 use std::thread;
 
 use wr_connect_net::{Host, HostEvent, HostEvents};
@@ -17,7 +18,7 @@ use crate::link::{Receiver, Sender};
 
 /// Runs until main says stop or is gone. An error is for nobody but a person who started this by
 /// hand, because main has heard it already.
-pub fn run(input: impl Read, output: impl Write + Send + 'static) -> Outcome<()> {
+pub fn run(input: impl Read + Send + 'static, output: impl Write + Send + 'static) -> Outcome<()> {
     let mut from_main = Receiver::<_, MainToNetwork>::new(input);
     let mut to_main = Sender::<_, NetworkToMain>::new(output);
     let Ok(Some(MainToNetwork::Start { address, key })) = from_main.next_message() else {
@@ -30,10 +31,28 @@ pub fn run(input: impl Read, output: impl Write + Send + 'static) -> Outcome<()>
             return Err(why);
         }
     };
-    // Never waited for: main reads all the time, or it is gone and this process ends too.
-    thread::Builder::new()
-        .spawn(move || tell_main(events, to_main))
-        .map_err(|e| format!("Could not start a thread: {e}."))?;
+    let host = Arc::new(host);
+    let (end, ended) = mpsc::channel();
+    let start = |work: Box<dyn FnOnce() -> Outcome<()> + Send>| {
+        let end = end.clone();
+        thread::Builder::new()
+            .spawn(move || {
+                let _ = end.send(work());
+            })
+            .map_err(|e| format!("Could not start a thread: {e}."))
+    };
+    start(Box::new(move || tell_main(events, to_main)))?;
+    let hears = host.clone();
+    start(Box::new(move || hear_main(from_main, &hears)))?;
+    // Whichever ends first. The other one may wait for ever, and ends with the process.
+    let result = ended.recv().unwrap_or(Ok(()));
+    // Dropping the host says goodbye to the client.
+    drop(host);
+    result
+}
+
+/// Until main says stop or is gone.
+fn hear_main(mut from_main: Receiver<impl Read, MainToNetwork>, host: &Host) -> Outcome<()> {
     while let Ok(Some(message)) = from_main.next_message() {
         match message {
             MainToNetwork::Frame(frame) => host.send_frame(Frame {
@@ -51,11 +70,14 @@ pub fn run(input: impl Read, output: impl Write + Send + 'static) -> Outcome<()>
             MainToNetwork::Start { .. } => return Err("It was started twice.".into()),
         }
     }
-    // Dropping the host says goodbye to the client.
     Ok(())
 }
 
-fn tell_main(mut events: HostEvents, mut to_main: Sender<impl Write, NetworkToMain>) {
+/// Until the network does not work any more, so that main starts this role again, or main is gone.
+fn tell_main(
+    mut events: HostEvents,
+    mut to_main: Sender<impl Write, NetworkToMain>,
+) -> Outcome<()> {
     let mut send = |message| to_main.send(&message);
     let mut result = send(NetworkToMain::Listening);
     // An error means that main is gone.
@@ -78,6 +100,10 @@ fn tell_main(mut events: HostEvents, mut to_main: Sender<impl Write, NetworkToMa
             HostEvent::Problem(text) => NetworkToMain::Problem(one_line(&text)),
             HostEvent::Alive => NetworkToMain::Alive,
         });
+    }
+    match result {
+        Ok(()) => Err("The network stopped working.".into()),
+        Err(_) => Ok(()),
     }
 }
 
