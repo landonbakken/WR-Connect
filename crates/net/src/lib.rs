@@ -1,0 +1,36 @@
+//! The QUIC connection between the host and the client, on both Windows and Linux.
+//!
+//! The host's network process uses [`Host`] and the client [`connect`]. Both can be used from
+//! ordinary threads: whatever waits says so, and everything else returns at once. Each has one
+//! thread of its own that does all of the network's work.
+//!
+//! # The streams
+//!
+//! | Stream | Opened by | Priority | Carries |
+//! |---|---|---|---|
+//! | the first two-way one | client | 2 | the checks in [`wr_connect_protocol::handshake`], then `Opening` and `Welcome`, then control messages |
+//! | the first one-way one | client | 3 | `Input` |
+//! | the first one-way one | host | 1 | `Cursor` |
+//! | every later one-way one | host | -(frame ID) | one video frame, as in [`wr_connect_protocol::video`] |
+//!
+//! Neither side lets the other open a one-way stream before both checks have passed, and QUIC
+//! itself ends the connection of one that tries. It does the same for every datagram.
+//!
+//! # What QUIC may not do
+//!
+//! - No early data (0-RTT): TLS sessions are never resumed, so there is no key to send it with.
+//! - No migration: a connection belongs to the two addresses it began with. Tailscale addresses
+//!   stay the same when a computer changes networks. On a LAN the client has to connect again.
+
+mod client;
+mod host;
+#[cfg(test)]
+mod tests;
+mod tls;
+mod wire;
+mod worker;
+
+pub use client::{
+    Client, ClientEvent, ClientEvents, Connected, Ended, NotConnected, Video, connect,
+};
+pub use host::{Host, HostEvent, HostEvents};

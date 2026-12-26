@@ -1,0 +1,517 @@
+//! The client's side: finds the host, checks that it is the right one, and stays connected.
+
+use std::convert::Infallible;
+use std::fmt;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use quinn::{
+    Connection, ConnectionError, Endpoint, RecvStream, SendStream, TransportErrorCode, VarInt,
+};
+use tokio::sync::{Notify, mpsc, watch};
+use tokio::task::JoinSet;
+use tokio::time::{Instant, sleep_until, timeout};
+use wr_connect_protocol::handshake::{
+    Answer, HostKey, Mismatch, Refused, Request, Versions, start_client,
+};
+use wr_connect_protocol::messages::{
+    ClientControl, Cursor, HostControl, Input, InputQueue, MAX_BITRATE_KBPS, MIN_BITRATE_KBPS,
+    Opening, Welcome,
+};
+use wr_connect_protocol::video::{Frame, FrameInfo, MAX_FRAME_LEN, Ordered};
+use wr_connect_update::{VERSION, Version};
+
+use crate::tls::{SERVER_NAME, allow_streams, client_config, endpoint, exported};
+use crate::wire::{STEP, close, cut, read, read_bytes, write, write_bytes};
+use crate::worker::{Worker, runtime};
+
+/// The most frames on their way at once, plus the cursor's stream. The host skips captures long
+/// before that.
+const STREAMS: u32 = 64;
+/// How many frames may wait for the decoder, half a second. If it is slower than that, everything
+/// up to the next keyframe is thrown away.
+const FRAMES: usize = 30;
+const EVENTS: usize = 256;
+/// How often an unanswered keyframe request is repeated.
+const ASK_AGAIN: Duration = Duration::from_millis(250);
+/// How long the goodbye may take. Without it the host takes this computer for connected for 10
+/// more seconds.
+const GOODBYE: Duration = Duration::from_millis(300);
+
+/// Why there is no connection. None of them is a reason to delete the saved key: until the host
+/// has proved itself, anyone could have answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotConnected {
+    /// Nothing answered in 5 seconds.
+    Unreachable(SocketAddr),
+    /// Too many other connections are being checked right now.
+    Busy,
+    Refused(Refused),
+    /// Another computer is connected. Ask the owner whether to connect with
+    /// [`Request::TakeOver`].
+    InUse,
+    /// If the host is newer, this computer must update, and nothing was asked. If it is older,
+    /// this is its answer to the request.
+    OtherVersion {
+        host: Version,
+        answer: Option<Answer>,
+    },
+    Failed(String),
+}
+
+impl fmt::Display for NotConnected {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Self::Unreachable(address) => write!(
+                f,
+                "The host at {address} does not answer. Check that it is on, that Tailscale is \
+                 connected on both computers, and that the address is right."
+            ),
+            Self::Busy => write!(
+                f,
+                "The host is busy with other connections. Try again in a few seconds."
+            ),
+            Self::Refused(refused) => refused.fmt(f),
+            Self::InUse => write!(f, "Another computer is connected to the host."),
+            Self::OtherVersion { host, answer } => match answer {
+                None => write!(
+                    f,
+                    "The host has the newer version {host}, so this computer must update first."
+                ),
+                Some(answer) => write!(
+                    f,
+                    "The host still has version {host}, so it must update first. {}",
+                    answer.text
+                ),
+            },
+            Self::Failed(text) => f.write_str(text),
+        }
+    }
+}
+
+impl std::error::Error for NotConnected {}
+
+/// Everything the client needs of a connection, in parts that can go to different threads.
+pub struct Connected {
+    pub client: Client,
+    pub video: Video,
+    pub events: ClientEvents,
+}
+
+/// Stays connected until it is dropped. That says goodbye, which takes at most 0.3 seconds.
+pub struct Client {
+    shared: Arc<Shared>,
+    connection: Connection,
+    _worker: Worker,
+}
+
+pub struct Video {
+    frames: mpsc::Receiver<Frame>,
+    shared: Arc<Shared>,
+}
+
+pub struct ClientEvents(mpsc::Receiver<ClientEvent>);
+
+pub enum ClientEvent {
+    Cursor(Cursor),
+    /// 10 times a second. A still screen sends no frames, so this shows that the host is there.
+    Heartbeat {
+        last_frame: Option<u32>,
+    },
+    /// How long the host takes to encode a frame.
+    Stats {
+        encode_us: u32,
+    },
+    /// Always the last one.
+    Ended(Ended),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ended {
+    /// Do not connect again unless the owner asks for it, or two computers would keep throwing
+    /// each other out.
+    TakenOver,
+    /// Connecting again may help. Why is plain English.
+    Lost(String),
+}
+
+impl From<String> for Ended {
+    fn from(why: String) -> Self {
+        Self::Lost(why)
+    }
+}
+
+struct Shared {
+    input: Mutex<InputQueue>,
+    input_waits: Notify,
+    bitrate_kbps: watch::Sender<u32>,
+    wants_keyframe: watch::Sender<bool>,
+}
+
+impl Client {
+    /// Never waits. The queue drops old mouse moves, but no key or button on its own.
+    pub fn input(&self, input: Input) {
+        let mut queue = self.shared.input.lock();
+        queue
+            .as_deref_mut()
+            .unwrap_or_else(|poisoned| poisoned.get_mut())
+            .push(input);
+        self.shared.input_waits.notify_one();
+    }
+
+    /// The most video that the host may send.
+    pub fn set_bitrate(&self, kbps: u32) {
+        let kbps = kbps.clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS);
+        self.shared.bitrate_kbps.send_replace(kbps);
+    }
+
+    pub fn round_trip(&self) -> Duration {
+        self.connection.rtt()
+    }
+}
+
+impl Video {
+    /// Waits for the next frame to decode. `None` once the connection is over.
+    pub fn wait(&mut self) -> Option<Frame> {
+        self.frames.blocking_recv()
+    }
+
+    /// Call it for every frame that cannot be decoded. It asks again until a keyframe comes.
+    pub fn request_keyframe(&self) {
+        self.shared.wants_keyframe.send_replace(true);
+    }
+}
+
+impl ClientEvents {
+    /// Waits for the next event. `None` once the connection is over.
+    pub fn wait(&mut self) -> Option<ClientEvent> {
+        self.0.blocking_recv()
+    }
+}
+
+/// Connects and does both checks. Waits for that, usually for some round trips, and in the worst
+/// case for about 15 seconds.
+///
+/// `request` is what to ask of a host that is older than this client: [`Request::Check`] the first
+/// time, then [`Request::Status`] to follow the update. [`Request::TakeOver`] also disconnects
+/// another computer if the versions match, so use it only when the owner has agreed.
+pub fn connect(
+    address: SocketAddr,
+    key: &HostKey,
+    request: Request,
+) -> Result<Connected, NotConnected> {
+    connect_as(VERSION, address, key, request)
+}
+
+pub(crate) fn connect_as(
+    version: Version,
+    address: SocketAddr,
+    key: &HostKey,
+    request: Request,
+) -> Result<Connected, NotConnected> {
+    let cannot = |e| NotConnected::Failed(format!("The network cannot be used: {e}."));
+    let runtime = runtime().map_err(cannot)?;
+    let (endpoint, checked) = runtime.block_on(async {
+        let endpoint = endpoint(from(address), None).map_err(cannot)?;
+        let checked = check(&endpoint, version, address, key, request).await;
+        if checked.is_err() {
+            say_goodbye(&endpoint).await;
+        }
+        Ok::<_, NotConnected>((endpoint, checked))
+    })?;
+    let (connection, send, receive) = checked?;
+
+    let shared = Arc::new(Shared {
+        input: Mutex::default(),
+        input_waits: Notify::new(),
+        bitrate_kbps: watch::Sender::new(0),
+        wants_keyframe: watch::Sender::new(false),
+    });
+    let (frames, video) = mpsc::channel(FRAMES);
+    let (events, receiver) = mpsc::channel(EVENTS);
+    let session = Session {
+        shared: shared.clone(),
+        connection: connection.clone(),
+        frames,
+        events,
+    };
+    let worker = Worker::start(runtime, |stop| session.run(endpoint, send, receive, stop));
+    Ok(Connected {
+        client: Client {
+            shared: shared.clone(),
+            connection,
+            _worker: worker.map_err(cannot)?,
+        },
+        video: Video {
+            frames: video,
+            shared,
+        },
+        events: ClientEvents(receiver),
+    })
+}
+
+/// Any free port, but only on this PC if the host is on it too.
+fn from(host: SocketAddr) -> SocketAddr {
+    let v4 = |ip: Ipv4Addr| SocketAddr::from((ip, 0));
+    let v6 = |ip: Ipv6Addr| SocketAddr::from((ip, 0));
+    match (host.is_ipv4(), host.ip().is_loopback()) {
+        (true, true) => v4(Ipv4Addr::LOCALHOST),
+        (true, false) => v4(Ipv4Addr::UNSPECIFIED),
+        (false, true) => v6(Ipv6Addr::LOCALHOST),
+        (false, false) => v6(Ipv6Addr::UNSPECIFIED),
+    }
+}
+
+pub(crate) async fn say_goodbye(endpoint: &Endpoint) {
+    endpoint.close(VarInt::from_u32(0), b"");
+    let _ = timeout(GOODBYE, endpoint.wait_idle()).await;
+}
+
+pub(crate) type Checked = (Connection, SendStream, RecvStream);
+
+pub(crate) async fn check(
+    endpoint: &Endpoint,
+    version: Version,
+    address: SocketAddr,
+    key: &HostKey,
+    request: Request,
+) -> Result<Checked, NotConnected> {
+    let failed = NotConnected::Failed;
+    let connecting = endpoint
+        .connect_with(client_config().map_err(failed)?, address, SERVER_NAME)
+        .map_err(|e| failed(format!("The address {address} cannot be used: {e}.")))?;
+    let connection = match timeout(STEP, connecting).await {
+        Err(_) | Ok(Err(ConnectionError::TimedOut)) => {
+            return Err(NotConnected::Unreachable(address));
+        }
+        Ok(Err(ConnectionError::ConnectionClosed(closed)))
+            if closed.error_code == TransportErrorCode::CONNECTION_REFUSED =>
+        {
+            return Err(NotConnected::Busy);
+        }
+        Ok(connected) => connected.map_err(|e| failed(cut(e)))?,
+    };
+    // Everything after the TLS handshake is a few round trips.
+    let checks = async {
+        let (send, receive) = check_host(&connection, version, key, request).await?;
+        Ok((connection.clone(), send, receive))
+    };
+    timeout(STEP, checks).await.unwrap_or_else(|_| {
+        Err(failed(
+            "The host stopped answering while it checked the host key.".into(),
+        ))
+    })
+}
+
+impl From<String> for NotConnected {
+    fn from(text: String) -> Self {
+        Self::Failed(text)
+    }
+}
+
+async fn check_host(
+    connection: &Connection,
+    version: Version,
+    key: &HostKey,
+    request: Request,
+) -> Result<(SendStream, RecvStream), NotConnected> {
+    let (proof, wait) = start_client(key, &exported(connection)?);
+    let (mut send, mut receive) = connection.open_bi().await.map_err(cut)?;
+    send.set_priority(2).map_err(cut)?;
+    write_bytes(&mut send, &proof).await?;
+    let wait = wait
+        .result(read_bytes(&mut receive).await?)
+        .map_err(NotConnected::Refused)?;
+    let proved = wait
+        .host_proof(&read_bytes(&mut receive).await?)
+        .map_err(NotConnected::Refused)?;
+
+    let (ours, wait) = proved.send_version(version);
+    write_bytes(&mut send, &ours).await?;
+    let _ready = match wait.version(&read_bytes(&mut receive).await?) {
+        Versions::Same(ready) => ready,
+        Versions::Different(mismatch) => {
+            let host = mismatch.theirs();
+            let answer = match host < version {
+                true => Some(ask(&mut send, &mut receive, mismatch, request).await?),
+                false => None,
+            };
+            return Err(NotConnected::OtherVersion { host, answer });
+        }
+    };
+
+    allow_streams(connection, STREAMS);
+    let take_over = request == Request::TakeOver;
+    write(&mut send, &Opening { take_over }).await?;
+    match read(&mut receive).await? {
+        Welcome::Started => Ok((send, receive)),
+        Welcome::InUse => Err(NotConnected::InUse),
+    }
+}
+
+async fn ask(
+    send: &mut SendStream,
+    receive: &mut RecvStream,
+    mismatch: Mismatch,
+    request: Request,
+) -> Result<Answer, String> {
+    let (byte, wait) = mismatch.ask(request);
+    write_bytes(send, &byte).await?;
+    let wait = wait.header(read_bytes(receive).await?)?;
+    let mut text = vec![0; wait.length()];
+    receive.read_exact(&mut text).await.map_err(cut)?;
+    wait.text(&text)
+}
+
+struct Session {
+    shared: Arc<Shared>,
+    connection: Connection,
+    frames: mpsc::Sender<Frame>,
+    events: mpsc::Sender<ClientEvent>,
+}
+
+/// Goes on until something ends it, so only the error matters.
+type Broken<E = String> = Result<Infallible, E>;
+
+impl Session {
+    async fn run(
+        self,
+        endpoint: Endpoint,
+        mut send: SendStream,
+        mut receive: RecvStream,
+        stop: Arc<Notify>,
+    ) {
+        let work = async {
+            tokio::try_join!(
+                self.control_in(&mut receive),
+                async { self.control_out(&mut send).await.map_err(Ended::Lost) },
+                async { self.input_out().await.map_err(Ended::Lost) },
+                async { self.streams_in().await.map_err(Ended::Lost) },
+            )
+        };
+        let ended = tokio::select! {
+            () = stop.notified() => None,
+            Err(ended) = work => Some(ended),
+        };
+        let ended = ended.map(|ended| match ended {
+            Ended::Lost(problem) => Ended::Lost(close(&self.connection, problem)),
+            Ended::TakenOver => ended,
+        });
+        say_goodbye(&endpoint).await;
+        drop(self.frames);
+        if let Some(ended) = ended {
+            // If nobody reads the events, this must still stop.
+            tokio::select! {
+                () = stop.notified() => {}
+                _ = self.events.send(ClientEvent::Ended(ended)) => {}
+            }
+        }
+    }
+
+    async fn emit(&self, event: ClientEvent) {
+        // An error means that nobody wants to know.
+        let _ = self.events.send(event).await;
+    }
+
+    async fn control_in(&self, receive: &mut RecvStream) -> Broken<Ended> {
+        loop {
+            let event = match read(receive).await? {
+                HostControl::Heartbeat { last_frame } => ClientEvent::Heartbeat { last_frame },
+                HostControl::Stats { encode_us } => ClientEvent::Stats { encode_us },
+                HostControl::TakenOver => return Err(Ended::TakenOver),
+            };
+            self.emit(event).await;
+        }
+    }
+
+    async fn control_out(&self, send: &mut SendStream) -> Broken {
+        // Whatever was set before this started counts too.
+        let mut bitrate = self.shared.bitrate_kbps.subscribe();
+        bitrate.mark_changed();
+        let mut wanted = self.shared.wants_keyframe.subscribe();
+        let mut ask_at = Instant::now();
+        loop {
+            tokio::select! {
+                _ = bitrate.changed() => {
+                    let bitrate_kbps = *bitrate.borrow_and_update();
+                    if bitrate_kbps > 0 {
+                        write(send, &ClientControl::Settings { bitrate_kbps }).await?;
+                    }
+                }
+                () = async {
+                    let _ = wanted.wait_for(|wanted| *wanted).await;
+                    sleep_until(ask_at).await;
+                } => {
+                    // A keyframe may have come in the meantime.
+                    if *wanted.borrow() {
+                        write(send, &ClientControl::KeyframeRequest).await?;
+                        ask_at = Instant::now() + ASK_AGAIN;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn input_out(&self) -> Broken {
+        let mut stream = self.connection.open_uni().await.map_err(cut)?;
+        stream.set_priority(3).map_err(cut)?;
+        loop {
+            let queue = &self.shared.input;
+            let next = queue.lock().unwrap_or_else(PoisonError::into_inner).pop();
+            match next {
+                Some(input) => write(&mut stream, &input).await?,
+                None => self.shared.input_waits.notified().await,
+            }
+        }
+    }
+
+    async fn streams_in(&self) -> Broken {
+        let cursor = self.connection.accept_uni().await.map_err(cut)?;
+        tokio::try_join!(self.cursor_in(cursor), self.video_in()).map(|(never, _)| never)
+    }
+
+    async fn cursor_in(&self, mut stream: RecvStream) -> Broken {
+        loop {
+            let cursor = read(&mut stream).await?;
+            self.emit(ClientEvent::Cursor(cursor)).await;
+        }
+    }
+
+    async fn video_in(&self) -> Broken {
+        let mut arriving = JoinSet::new();
+        let mut ordered = Ordered::default();
+        loop {
+            let frame = tokio::select! {
+                stream = self.connection.accept_uni() => {
+                    arriving.spawn(read_frame(stream.map_err(cut)?));
+                    continue;
+                }
+                Some(frame) = arriving.join_next() => frame.map_err(cut)??,
+            };
+            for frame in ordered.add(frame) {
+                let keyframe = frame.info.keyframe;
+                if self.frames.try_send(frame).is_err() {
+                    ordered.lose();
+                    break;
+                }
+                if keyframe {
+                    self.shared.wants_keyframe.send_replace(false);
+                }
+            }
+            if ordered.needs_keyframe() {
+                self.shared.wants_keyframe.send_replace(true);
+            }
+        }
+    }
+}
+
+async fn read_frame(mut stream: RecvStream) -> Result<Frame, String> {
+    let info = FrameInfo::from_bytes(read_bytes(&mut stream).await?);
+    let info = info.ok_or("The host sent a video frame with a damaged header.")?;
+    let data = stream.read_to_end(MAX_FRAME_LEN).await.map_err(cut)?;
+    if data.is_empty() {
+        return Err("The host sent an empty video frame.".into());
+    }
+    Ok(Frame { info, data })
+}

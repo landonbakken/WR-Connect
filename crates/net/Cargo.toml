@@ -1,0 +1,20 @@
+[package]
+name = "wr-connect-net"
+description = "The QUIC connection between the WR-Connect host and client"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+# Makes the host's throwaway certificate.
+rcgen = { version = "0.14.12", default-features = false, features = ["ring"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std"] }
+# Sets the size of the socket's buffers.
+socket2 = "0.6.7"
+tokio = { version = "1.55.0", features = ["macros", "net", "rt", "sync", "time"] }
+wr-connect-protocol = { path = "../protocol" }
+wr-connect-update.workspace = true
