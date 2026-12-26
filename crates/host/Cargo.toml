@@ -9,6 +9,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+wr-connect-protocol = { path = "../protocol" }
 wr-connect-update.workspace = true
 
 [target.'cfg(windows)'.dependencies]

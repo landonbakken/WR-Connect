@@ -4,6 +4,7 @@
 pub mod args;
 pub mod embedded;
 pub mod files;
+pub mod input;
 pub mod install;
 pub mod proof_steps;
 pub mod run;
