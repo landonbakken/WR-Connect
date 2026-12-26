@@ -11,6 +11,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use wr_connect_protocol::framing::{Error, Message};
 use wr_connect_protocol::handshake::{HostKey, MAX_TEXT};
 use wr_connect_protocol::messages::{Cursor, Input, MAX_STAT_US, check_target};
+use wr_connect_protocol::sound::{FULL_KBPS, LOW_KBPS, Packet};
 use wr_connect_update::state::{Failure, MAX_REASON_BYTES};
 
 /// The largest encoded video frame.
@@ -34,6 +35,7 @@ pub enum MainToNetwork {
     /// Answer each one with `FrameSent`, even if it was thrown away.
     Frame(Frame),
     Cursor(Cursor),
+    Sound(Packet),
     Stats {
         encode_us: u32,
     },
@@ -51,6 +53,7 @@ impl Message for MainToNetwork {
             Self::Start { address, .. } => in_range(address.port() != 0),
             Self::Frame(frame) => frame.check(),
             Self::Cursor(cursor) => cursor.check(),
+            Self::Sound(packet) => packet.check(),
             Self::Stats { encode_us } => in_range(*encode_us <= MAX_STAT_US),
             Self::UpdateStatus(failure) => in_range(
                 failure
@@ -175,6 +178,12 @@ impl Message for AgentToMain {
 
 #[derive(Serialize, Deserialize)]
 pub enum MainToHelper {
+    /// A client is there.
+    Begin { sound_kbps: u32 },
+    /// How much sound to send from now on.
+    SoundBitrate { kbps: u32 },
+    /// The client is gone.
+    End,
     /// Exit.
     Stop,
 }
@@ -184,7 +193,10 @@ impl Message for MainToHelper {
 
     fn check(&self) -> Result<(), Error> {
         match self {
-            Self::Stop => Ok(()),
+            Self::Begin { sound_kbps: kbps } | Self::SoundBitrate { kbps } => {
+                in_range([LOW_KBPS, FULL_KBPS].contains(kbps))
+            }
+            Self::End | Self::Stop => Ok(()),
         }
     }
 }
@@ -193,6 +205,10 @@ impl Message for MainToHelper {
 /// of it without checking.
 #[derive(Serialize, Deserialize)]
 pub enum HelperToMain {
+    /// What the PC plays, between `Begin` and `End`.
+    Sound(Packet),
+    /// Something for the log.
+    Problem(String),
     /// Every second, from the loop that does the work, so that a hang shows.
     Alive,
 }
@@ -202,6 +218,8 @@ impl Message for HelperToMain {
 
     fn check(&self) -> Result<(), Error> {
         match self {
+            Self::Sound(packet) => packet.check(),
+            Self::Problem(text) => check_text(text),
             Self::Alive => Ok(()),
         }
     }

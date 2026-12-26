@@ -1,9 +1,9 @@
 [workspace]
 resolver = "3"
-members = ["crates/client", "crates/host", "crates/keeper", "crates/net", "crates/protocol", "crates/release", "crates/update", "crates/winproc"]
+members = ["crates/client", "crates/host", "crates/keeper", "crates/net", "crates/protocol", "crates/release", "crates/sound", "crates/update", "crates/winproc"]
 # Everything except the client, which does not build until its libraries are fetched.
 # `--workspace` includes it.
-default-members = ["crates/host", "crates/keeper", "crates/net", "crates/protocol", "crates/release", "crates/update", "crates/winproc"]
+default-members = ["crates/host", "crates/keeper", "crates/net", "crates/protocol", "crates/release", "crates/sound", "crates/update", "crates/winproc"]
 # The M0 proof is a separate throwaway program with its own Cargo.lock.
 exclude = ["proof"]
 
@@ -32,6 +32,7 @@ features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
     "Win32_Media_MediaFoundation",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
@@ -43,6 +44,7 @@ features = [
     "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
     "Win32_System_Console",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Environment",

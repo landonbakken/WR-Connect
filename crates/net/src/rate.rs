@@ -11,6 +11,9 @@
 //! much bad Wi-Fi varies by itself, and a new route, or the queue of somebody else's download.
 //!
 //! Lost packets are sent again and are no sign of a slow network, unless there are very many.
+//!
+//! The rate is for everything together. Sound takes its part first and never waits for its share, so
+//! the video gets the rest, from the first packet of sound to a little after the last one.
 
 use std::any::Any;
 use std::collections::VecDeque;
@@ -19,7 +22,10 @@ use std::time::{Duration, Instant};
 
 use quinn::congestion::{Controller, ControllerFactory};
 use wr_connect_protocol::messages::{FIRST_LIMIT_KBPS, MIN_VIDEO_KBPS};
+use wr_connect_protocol::sound::PACKET_US;
 
+/// The least video, in bits a second.
+const LEAST: f64 = MIN_VIDEO_KBPS as f64 * 1000.0;
 /// What a connection starts with. It takes about two seconds to reach the first limit from here.
 pub const START_KBPS: u32 = 5_000;
 
@@ -80,10 +86,19 @@ const BEHIND: Duration = Duration::from_millis(75);
 const FULL_WINDOW: u64 = 512 * 1024;
 const MIN_WINDOW: u64 = 16 * 1024;
 
+/// What QUIC adds to a datagram: its own two headers and the check at the end.
+const AROUND_SOUND: usize = 32;
+/// Without sound for this long, the video gets its part.
+const SOUND_ENDS: Duration = Duration::from_millis(500);
+
 pub struct Rate {
-    /// In bits a second, as is `target`.
+    /// The most video, in bits a second.
     limit: f64,
+    /// For video and sound together, in bits a second.
     target: f64,
+    /// What sound costs now, in bits a second, and when the last of it was sent.
+    sound: f64,
+    sound_at: Instant,
     /// The round trips of [`REMEMBER`] that had no queue of ours in them.
     usual: VecDeque<(Instant, Duration)>,
     /// When packets were sent that will measure that.
@@ -155,6 +170,8 @@ impl Rate {
         Self {
             limit: f64::from(FIRST_LIMIT_KBPS) * 1000.0,
             target: f64::from(START_KBPS) * 1000.0,
+            sound: 0.0,
+            sound_at: now,
             usual: VecDeque::new(),
             alone: VecDeque::new(),
             late: None,
@@ -175,11 +192,45 @@ impl Rate {
 
     pub fn set_limit(&mut self, kbps: u32) {
         self.limit = f64::from(kbps) * 1000.0;
-        self.target = self.target.min(self.limit);
+        self.target = self.target.min(self.most());
     }
 
+    /// For the video alone.
     pub fn target_kbps(&self) -> u32 {
-        (self.target / 1000.0) as u32
+        (self.video() / 1000.0) as u32
+    }
+
+    /// What sound leaves to the video, in bits a second. Never less than the least video.
+    fn video(&self) -> f64 {
+        (self.target - self.sound).max(LEAST)
+    }
+
+    /// Video at the limit, and sound.
+    fn most(&self) -> f64 {
+        self.limit + self.sound
+    }
+
+    /// A packet of sound with this many bytes is sent. There is one every 10 ms.
+    pub fn sound_sent(&mut self, now: Instant, bytes: usize) {
+        self.sound_at = now;
+        self.set_sound(speed(
+            (bytes + AROUND_SOUND) as u64,
+            Duration::from_micros(PACKET_US),
+        ));
+    }
+
+    fn set_sound(&mut self, sound: f64) {
+        let enough = self.is_enough();
+        self.sound = sound;
+        // A network that carried all the video that is wanted is not in doubt because of sound.
+        if enough || self.target > self.most() {
+            self.target = self.most();
+        }
+    }
+
+    /// No more than this on its way is no queue of ours.
+    fn nothing(&self) -> u64 {
+        NOTHING + (self.sound / 8.0 * self.usual().as_secs_f64()) as u64
     }
 
     /// The shortest round trip without a queue of ours, plus how much it varies.
@@ -195,7 +246,7 @@ impl Rate {
     }
 
     pub fn packets_sent(&mut self, now: Instant, bytes: u64) {
-        if self.in_flight <= NOTHING {
+        if self.in_flight <= self.nothing() {
             self.alone.push_back(now);
         }
         self.in_flight += bytes;
@@ -242,7 +293,7 @@ impl Rate {
             && is_late
         {
             // The queue is not ours, or the way is longer now. Less video changes nothing.
-            self.target = before.min(self.limit);
+            self.target = before.min(self.most());
             self.usual.clear();
             self.remember(now, trip);
         }
@@ -273,10 +324,11 @@ impl Rate {
     /// Everything that arrived at once was passed to [`Self::packet_arrived`].
     pub fn arrived_with(&mut self, now: Instant, in_flight: u64) {
         self.in_flight = in_flight;
+        let nothing = self.nothing();
         let Some(late) = &mut self.late else {
             return;
         };
-        if in_flight <= 3 * NOTHING {
+        if in_flight <= 3 * nothing {
             // There may be no queue left, so what arrives is only what was sent.
             (late.since, late.busy, late.arrived) = (now, Duration::ZERO, 0);
             return;
@@ -299,14 +351,13 @@ impl Rate {
     fn full(&mut self, now: Instant, carries: f64) {
         self.full_at = Some(now);
         if carries < self.target {
-            let least = f64::from(MIN_VIDEO_KBPS) * 1000.0;
             self.draining.get_or_insert(Draining {
                 before: self.target,
                 since: now,
                 fastest: Duration::MAX,
                 faster_at: now,
             });
-            self.target = (carries * USE).max(least);
+            self.target = (carries * USE).max(LEAST + self.sound);
         }
     }
 
@@ -317,11 +368,14 @@ impl Rate {
             self.end_window(now, time);
         }
         let since = std::mem::replace(&mut self.ticked, now);
+        if self.sound > 0.0 && now.saturating_duration_since(self.sound_at) >= SOUND_ENDS {
+            self.set_sound(0.0);
+        }
         if self.late.is_some() || self.draining.is_some() {
             return;
         }
         let rise = match self.full_at {
-            _ if self.arrived < self.target * USED => {
+            _ if self.arrived - self.sound < self.video() * USED => {
                 if self.target_kbps() >= START_KBPS {
                     return;
                 }
@@ -334,7 +388,7 @@ impl Rate {
             None => RISE_FIRST,
         };
         let time = now.saturating_duration_since(since).as_secs_f64().min(1.0);
-        self.target = (self.target * (1.0 + rise * time)).min(self.limit);
+        self.target = (self.target * (1.0 + rise * time)).min(self.most());
     }
 
     fn end_window(&mut self, now: Instant, time: Duration) {
@@ -367,18 +421,25 @@ impl Rate {
 
     fn settle(&mut self, now: Instant) {
         let time = now.saturating_duration_since(self.owed_at);
-        self.owed = (self.owed - self.carries(time)).max(0.0);
+        self.owed = (self.owed - self.video() / 8.0 * time.as_secs_f64()).max(0.0);
         self.owed_at = now;
     }
 
-    /// Bytes in this time.
+    /// Bytes in this time, of everything. With sound that is never less than the least video and the
+    /// sound, which are sent whatever the target is. It is not raised to that for good, or each
+    /// start of sound could leave a slow link with more video than before.
     fn carries(&self, time: Duration) -> f64 {
-        self.target / 8.0 * time.as_secs_f64()
+        let least = if self.sound > 0.0 {
+            LEAST + self.sound
+        } else {
+            0.0
+        };
+        self.target.max(least) / 8.0 * time.as_secs_f64()
     }
 
     /// Whether everything that is wanted gets through.
     pub fn is_enough(&self) -> bool {
-        self.target >= self.limit
+        self.target >= self.most()
     }
 
     /// Ask before each capture.
@@ -387,10 +448,10 @@ impl Rate {
         let usual = self.usual();
         let oldest = self.unanswered.front();
         self.draining.is_some()
-            || (self.owed > self.carries(SOON) && !self.is_enough())
+            || (self.owed > self.video() / 8.0 * SOON.as_secs_f64() && !self.is_enough())
             || (self.in_flight + self.waiting) as f64 > self.carries(usual + AHEAD)
             || oldest.is_some_and(|(_, sent, bytes)| {
-                let own = Duration::from_secs_f64(*bytes as f64 * 8.0 / self.target);
+                let own = Duration::from_secs_f64(*bytes as f64 * 8.0 / self.video());
                 now.saturating_duration_since(*sent) > usual + BEHIND + own
             })
     }

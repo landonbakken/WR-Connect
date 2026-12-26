@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Instant;
 
-use quinn::{Connection, SendDatagramError, SendStream};
+use quinn::{Connection, SendStream};
 use tokio::time::timeout;
 use wr_connect_protocol::framing::{Message, encode};
 use wr_connect_protocol::handshake::{
@@ -127,7 +127,7 @@ fn too_many_streams() {
     play(async {
         let endpoint = endpoint(ANY, None).unwrap();
         let mut config = client_config().unwrap();
-        // One that would like to send datagrams.
+        // One that asks for no limits of its own.
         config.transport_config(Arc::default());
         let connecting = endpoint
             .connect_with(config, host.address(), SERVER_NAME)
@@ -136,8 +136,6 @@ fn too_many_streams() {
         let _first = connection.open_bi().await.unwrap();
         assert!(timeout(ms(200), connection.open_bi()).await.is_err());
         assert!(timeout(ms(200), connection.open_uni()).await.is_err());
-        let datagram = connection.send_datagram(vec![1].into());
-        assert_eq!(datagram, Err(SendDatagramError::UnsupportedByPeer));
         drop(connection);
 
         let (_endpoint, (connection, _send, _receive)) = joined(host.address()).await;

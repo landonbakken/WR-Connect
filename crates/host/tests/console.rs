@@ -134,7 +134,7 @@ fn starts_all_four_and_ctrl_break_ends_them() {
 /// `cargo test -p wr-connect-host --test console -- --ignored --nocapture`
 #[test]
 #[ignore = "needs a monitor and a graphics card"]
-fn real_video_and_cursor_for_each_client() {
+fn real_video_cursor_and_sound_for_each_client() {
     let host = Host::start("real");
     let key = host.key();
     let address = ([127, 0, 0, 1], host.port).into();
@@ -144,6 +144,7 @@ fn real_video_and_cursor_for_each_client() {
         let Connected {
             client,
             mut video,
+            mut sound,
             mut events,
         } = until("a connection", LIMIT, || {
             connect(address, &key, Request::Check).ok()
@@ -155,6 +156,16 @@ fn real_video_and_cursor_for_each_client() {
                 frames.push((began.elapsed(), frame.info.keyframe, frame.data.len()));
             }
             frames
+        });
+        let sound = spawn(move || {
+            let (mut sounds, mut silences) = (0, 0);
+            while let Some(packet) = sound.wait() {
+                match packet.data {
+                    Some(_) => sounds += 1,
+                    None => silences += 1,
+                }
+            }
+            (sounds, silences)
         });
         let cursor = spawn(move || {
             let (mut shapes, mut places) = (0, 0);
@@ -180,6 +191,9 @@ fn real_video_and_cursor_for_each_client() {
         );
         assert!(first.1, "the first must be a keyframe");
         assert!(places > 0, "the cursor did not come");
+        let (sounds, silences) = sound.join().unwrap();
+        println!("{sounds} packets of sound, {silences} of silence");
+        assert!(sounds + silences > 0, "no word about the sound came");
     }
     let (_, text) = host.stop();
     println!("{text}");

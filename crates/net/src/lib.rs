@@ -13,8 +13,12 @@
 //! | the first one-way one | host | 1 | `Cursor` |
 //! | every later one-way one | host | -(frame ID) | one video frame, as in [`wr_connect_protocol::video`] |
 //!
+//! Datagrams from the host carry sound, as in [`wr_connect_protocol::sound`]. QUIC puts them into the
+//! next packet, before any stream, and they count for the congestion control like everything else.
+//!
 //! Neither side lets the other open a one-way stream before both checks have passed, and QUIC
-//! itself ends the connection of one that tries. It does the same for every datagram.
+//! itself ends the connection of one that tries. It does the same for every datagram from a client.
+//! The client looks at those from the host only after both checks.
 //!
 //! # What QUIC may not do
 //!
@@ -32,7 +36,7 @@ mod wire;
 mod worker;
 
 pub use client::{
-    Client, ClientEvent, ClientEvents, Connected, Ended, NotConnected, Video, connect,
+    Client, ClientEvent, ClientEvents, Connected, Ended, NotConnected, Sound, Video, connect,
 };
 pub use host::{Host, HostEvent, HostEvents};
 pub use rate::START_KBPS;

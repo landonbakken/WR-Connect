@@ -38,6 +38,11 @@ const CLIENT_WINDOW: u32 = 64 * 1024;
 /// The most that the client has on its way without an answer. Beyond this input waits in its
 /// queue, where a newer mouse move replaces an older one.
 const CLIENT_UNANSWERED: u64 = 4 * 1024;
+/// How much sound may wait in QUIC on the host, with 32 bytes that it counts for each packet: about
+/// 40 ms, or twice that on a slow connection. After that the oldest is thrown away.
+const SOUND_WAITS: usize = 1000;
+/// How much may wait for the client to look. It does so all the time.
+const SOUND_ARRIVES: usize = 16 * 1024;
 
 #[expect(
     deprecated,
@@ -60,8 +65,7 @@ fn transport() -> TransportConfig {
         .initial_mtu(PACKET)
         .mtu_discovery_config(None)
         .max_idle_timeout(IdleTimeout::try_from(SILENT_FOR).ok())
-        .max_concurrent_uni_streams(0u32.into())
-        .datagram_receive_buffer_size(None);
+        .max_concurrent_uni_streams(0u32.into());
     transport
 }
 
@@ -91,7 +95,12 @@ pub fn server_config() -> Result<ServerConfig, String> {
         .congestion_controller_factory(Arc::new(rate::Factory))
         .max_concurrent_bidi_streams(1u32.into())
         .stream_receive_window(CLIENT_WINDOW.into())
-        .receive_window(CLIENT_WINDOW.into());
+        .receive_window(CLIENT_WINDOW.into())
+        // QUIC sends none if it takes none. quinn-proto counts each datagram as its length and 32
+        // bytes more against this, so every one is too big and ends the connection, even an empty
+        // one. `tests/datagrams.rs` checks that.
+        .datagram_receive_buffer_size(Some(1))
+        .datagram_send_buffer_size(SOUND_WAITS);
     let crypto = QuicServerConfig::try_from(tls).map_err(explain_setup)?;
     let mut config = ServerConfig::with_crypto(Arc::new(crypto));
     config
@@ -120,7 +129,8 @@ pub fn client_config() -> Result<ClientConfig, String> {
     transport
         .congestion_controller_factory(Arc::new(control))
         .max_concurrent_bidi_streams(0u32.into())
-        .send_window(CLIENT_UNANSWERED);
+        .send_window(CLIENT_UNANSWERED)
+        .datagram_receive_buffer_size(Some(SOUND_ARRIVES));
     let crypto = QuicClientConfig::try_from(tls).map_err(explain_setup)?;
     let mut config = ClientConfig::new(Arc::new(crypto));
     config.transport_config(Arc::new(transport));

@@ -10,7 +10,8 @@ workspace = true
 
 [dependencies]
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
-# Names a type in quinn's interface for congestion control that quinn itself does not export.
+# Names a type in quinn's interface for congestion control that quinn itself does not export. Do not
+# lower the version: `tls.rs` relies on how it counts datagrams.
 quinn-proto = { version = "0.11.19", default-features = false }
 # Makes the host's throwaway certificate.
 rcgen = { version = "0.14.12", default-features = false, features = ["ring"] }
