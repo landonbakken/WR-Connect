@@ -1,9 +1,8 @@
 //! Made-up desktop images and a look at the result. Only tests copy pictures to normal memory.
 
-use windows::Win32::Foundation::HMODULE;
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory4};
 use wr_connect_host::video::capture::Image;
 use wr_connect_host::video::gpu;
 
@@ -22,24 +21,19 @@ pub const PATCHES: [(Rgb, [u8; 3]); 8] = [
     ([200, 100, 50], [117, 96, 174]),
 ];
 
-pub fn device(kind: D3D_DRIVER_TYPE) -> ID3D11Device {
-    let mut device = None;
-    // SAFETY: valid out pointer, checked below.
-    unsafe {
-        D3D11CreateDevice(
-            None,
-            kind,
-            HMODULE::default(),
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-            None,
-            D3D11_SDK_VERSION,
-            Some(&mut device),
-            None,
-            None,
-        )
-        .unwrap();
-    }
-    device.unwrap()
+/// The card of the main monitor, opened like the host does it.
+pub fn real_device() -> ID3D11Device {
+    gpu::open_device(&gpu::main_monitor().unwrap().adapter).unwrap()
+}
+
+/// Microsoft's graphics card in software, which every Windows has. It has no hardware encoder.
+pub fn software_device() -> ID3D11Device {
+    // SAFETY: plain COM calls.
+    let adapter = unsafe {
+        let factory: IDXGIFactory4 = CreateDXGIFactory1().unwrap();
+        factory.EnumWarpAdapter().unwrap()
+    };
+    gpu::open_device(&adapter).unwrap()
 }
 
 /// Which patch a pixel is in: four across, two down.

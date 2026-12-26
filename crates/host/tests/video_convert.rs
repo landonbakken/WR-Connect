@@ -4,17 +4,11 @@
 
 mod common;
 
-use common::{Nv12, PATCHES, desktop, patch_at, patches};
-use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
+use common::{Nv12, PATCHES, desktop, patch_at, patches, software_device};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use wr_connect_host::video::convert::{Converter, MAX_SIZE, output_size};
 use wr_connect_host::video::gpu;
-
-/// Microsoft's graphics card in software, which every Windows has.
-fn software_device() -> ID3D11Device {
-    common::device(D3D_DRIVER_TYPE_WARP)
-}
 
 /// Copies a texture into normal memory.
 fn read(device: &ID3D11Device, texture: &ID3D11Texture2D) -> Nv12 {
@@ -167,7 +161,7 @@ fn an_unknown_format_is_refused() {
 #[test]
 #[ignore = "needs a graphics card"]
 fn a_real_card_gives_the_same_colours() {
-    let device = common::device(D3D_DRIVER_TYPE_HARDWARE);
+    let device = common::real_device();
     let mut converter = Converter::new();
     for size in [(1920, 1080), (3840, 2160)] {
         let nv12 = converter.convert(&patches(&device, size)).unwrap();

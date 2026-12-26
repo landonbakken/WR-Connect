@@ -12,6 +12,7 @@ pub mod capture;
 pub mod convert;
 pub mod cursor;
 pub mod encode;
+pub mod fallback;
 pub mod gpu;
 pub mod h264;
 mod hdr;

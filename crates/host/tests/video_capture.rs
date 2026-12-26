@@ -148,26 +148,68 @@ fn attempts_start_at_once_and_slow_down_to_twice_a_second() {
     assert_eq!(attempts.wait(now), Duration::ZERO);
 }
 
+/// Images taken per second, and the longest time from an image being shown to it being taken, from
+/// a monitor that changes on every refresh. Everything is in microseconds: the work on each image,
+/// and how much too long each sleep takes.
+fn taken(hz: f64, work: u64, overshoot: u64) -> (f64, u64) {
+    const SECONDS: u64 = 20;
+    let shown_at = |refresh: u64| 1_000_000 + (refresh as f64 * 1e6 / hz) as u64;
+    let mut pacer = Pacer::default();
+    let (mut now, mut next, mut count, mut slowest) = (1_000_000, 0, 0, 0);
+    while now < (SECONDS + 1) * 1_000_000 {
+        let pause = pacer.wait(now).as_micros() as u64;
+        if pause > 0 {
+            now += pause + overshoot;
+        }
+        // Windows gives the newest image, or waits for the next one.
+        while shown_at(next + 1) <= now {
+            next += 1;
+        }
+        let shown = shown_at(next);
+        now = now.max(shown);
+        slowest = slowest.max(now - shown);
+        pacer.took_image(shown);
+        next += 1;
+        count += 1;
+        now += work;
+    }
+    (f64::from(count) / SECONDS as f64, slowest)
+}
+
 #[test]
-fn a_fast_monitor_is_held_to_60_and_a_60_hz_one_is_not_held() {
-    /// Images taken in one second from a monitor that changes on every refresh.
-    fn taken(hz: u64) -> u32 {
-        let start = Instant::now();
-        let mut pacer = Pacer::default();
-        let mut count = 0;
-        for refresh in 0..hz {
-            let shown = start + Duration::from_micros(refresh * 1_000_000 / hz);
-            if pacer.wait(shown).is_zero() {
-                pacer.took_image(shown);
-                count += 1;
+fn a_60_hz_monitor_is_never_held_back() {
+    for hz in [30.0, 50.0, 59.94, 60.0, 60.5, 62.0] {
+        for work in [0, 1_000, 8_000, 15_000] {
+            for overshoot in [0, 500, 2_000] {
+                let (rate, slowest) = taken(hz, work, overshoot);
+                assert!((rate - hz).abs() < 0.2, "{hz} {work} {overshoot}: {rate}");
+                assert_eq!(slowest, 0, "{hz} {work} {overshoot}");
             }
         }
-        count
     }
-    assert_eq!(taken(60), 60);
-    assert_eq!(taken(30), 30);
-    assert!((45..=63).contains(&taken(144)));
-    assert!((45..=63).contains(&taken(240)));
+}
+
+#[test]
+fn a_fast_monitor_is_held_to_about_60() {
+    for hz in [75.0, 120.0, 144.0, 165.0, 240.0, 500.0] {
+        for work in [0, 1_000, 8_000] {
+            for overshoot in [0, 500, 2_000] {
+                let (rate, slowest) = taken(hz, work, overshoot);
+                let what = format!("{hz} {work} {overshoot}: {rate}, {slowest}");
+                assert!((56.0..63.0).contains(&rate), "{what}");
+                assert!(slowest as f64 <= 1e6 / hz, "{what}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_pause_does_not_lead_to_a_burst() {
+    let mut pacer = Pacer::default();
+    pacer.took_image(1_000_000);
+    pacer.took_image(9_000_000);
+    pacer.took_image(9_004_000);
+    assert_eq!(pacer.wait(9_004_000), Duration::from_micros(12_000));
 }
 
 /// Only counts and sizes are printed. The picture stays on the graphics card.
@@ -178,6 +220,7 @@ fn real_screen_is_captured_and_comes_back_after_a_restart() {
     for round in 0..3 {
         let start = Instant::now();
         let (mut images, mut places, mut shapes) = (0, 0, 0);
+        let mut ages = Vec::new();
         while start.elapsed() < Duration::from_secs(1) {
             let update = capture.next(Duration::from_millis(50));
             assert_eq!(capture.problem(), None);
@@ -190,9 +233,16 @@ fn real_screen_is_captured_and_comes_back_after_a_restart() {
                 images += 1;
                 let age = now_us() - image.captured_us;
                 assert!(age < 60_000_000, "the clock does not match: {age} us");
+                ages.push(age);
             }
         }
-        println!("round {round}: {images} images, {places} cursor places, {shapes} shapes");
+        ages.sort_unstable();
+        println!(
+            "round {round}: {images} images, {places} cursor places, {shapes} shapes; from shown \
+             to taken p50 {} us, slowest {} us",
+            ages[ages.len() / 2],
+            ages[ages.len() - 1]
+        );
         assert!((1..=66).contains(&images));
         assert!(places >= 1);
         assert!(capture.latest().is_some());

@@ -9,6 +9,10 @@ const SPS: u8 = 7;
 const PPS: u8 = 8;
 /// Marks the start of a frame. It is optional.
 const DELIMITER: u8 = 9;
+/// Padding, which some hardware encoders add until each frame has the size that the bitrate
+/// allows. With it Microsoft's decoder shows each picture one late, and a still desktop would
+/// use the whole bitrate.
+const FILLER: u8 = 12;
 
 /// The units (NALs) of an Annex B stream, without their start codes. None of them is empty.
 pub fn units(stream: &[u8]) -> impl Iterator<Item = &[u8]> {
@@ -37,7 +41,7 @@ fn kind(unit: &[u8]) -> u8 {
 }
 
 /// Remembers the headers (SPS and PPS) and makes sure that every keyframe starts with them. Some
-/// encoders write them only once.
+/// encoders write them only once. It also takes out padding.
 #[derive(Default)]
 pub struct Headers {
     sps: Vec<u8>,
@@ -51,26 +55,34 @@ impl Headers {
             return Err("The encoder's output is not H.264 with start codes.".into());
         }
         self.learn(&frame);
-        if !units(&frame).any(|unit| kind(unit) == KEYFRAME) {
-            return Ok((frame, false));
-        }
-        if self.sps.is_empty() || self.pps.is_empty() {
-            return Err("The encoder gave a keyframe without the headers it needs.".into());
-        }
-        let others = units(&frame).filter(|unit| !matches!(kind(unit), SPS | PPS | DELIMITER));
+        let keyframe = units(&frame).any(|unit| kind(unit) == KEYFRAME);
         let mut whole = Vec::with_capacity(frame.len() + 128);
-        for unit in [&self.sps[..], &self.pps].into_iter().chain(others) {
+        let mut add = |unit: &[u8]| {
             whole.extend_from_slice(&[0, 0, 0, 1]);
             whole.extend_from_slice(unit);
+        };
+        if keyframe {
+            if self.sps.is_empty() || self.pps.is_empty() {
+                return Err("The encoder gave a keyframe without the headers it needs.".into());
+            }
+            add(&self.sps);
+            add(&self.pps);
         }
-        Ok((whole, true))
+        for unit in units(&frame) {
+            match kind(unit) {
+                DELIMITER | FILLER => {}
+                SPS | PPS if keyframe => {}
+                _ => add(unit),
+            }
+        }
+        Ok((whole, keyframe))
     }
 
     /// Takes headers from a frame, or ones that the encoder gives apart from the video.
     pub fn learn(&mut self, stream: &[u8]) {
         for unit in units(stream) {
             match kind(unit) {
-                SPS => self.sps = sps::with_colours(unit).unwrap_or_else(|| unit.to_vec()),
+                SPS => self.sps = sps::completed(unit).unwrap_or_else(|| unit.to_vec()),
                 PPS => self.pps = unit.to_vec(),
                 _ => {}
             }

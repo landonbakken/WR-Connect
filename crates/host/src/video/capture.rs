@@ -18,6 +18,9 @@ use wr_connect_update::Outcome;
 /// Far more than the largest cursor needs.
 const MAX_CURSOR_BYTES: u32 = 4 * 1024 * 1024;
 
+/// How often to look whether the owner moved the brightness slider for HDR.
+const WHITE_AGE: Duration = Duration::from_secs(3);
+
 /// The desktop, without the cursor.
 #[derive(Clone)]
 pub struct Image {
@@ -52,6 +55,7 @@ struct Running {
     duplication: IDXGIOutputDuplication,
     monitor: Monitor,
     white: f32,
+    white_read: Instant,
     /// No image has been taken since the start.
     first: bool,
 }
@@ -85,7 +89,7 @@ impl Capture {
         let now = Instant::now();
         let end = now + wait;
         let pause = if self.running.is_some() {
-            self.pacer.wait(now)
+            self.pacer.wait(now_us())
         } else {
             self.attempts.wait(now)
         };
@@ -139,6 +143,16 @@ impl Capture {
         let Some((_, device)) = &self.device else {
             return Err("The graphics card is not open.".to_string().into());
         };
+        if let Some(latest) = &mut self.latest
+            && running.white_changed(latest)
+        {
+            latest.white = running.white;
+            latest.captured_us = now_us();
+            return Ok(Update {
+                image: Some(latest.clone()),
+                ..Default::default()
+            });
+        }
         let duplication = &running.duplication;
         let wait = end.saturating_duration_since(Instant::now());
         let wait_ms = wait.as_millis().min(60_000) as u32;
@@ -163,7 +177,7 @@ impl Capture {
         let first = running.first;
         let image = if changed || first {
             let captured_us = if changed {
-                ticks_to_us(info.LastPresentTime)
+                ticks_to_us(info.LastPresentTime).min(now_us())
             } else {
                 now_us()
             };
@@ -182,18 +196,18 @@ impl Capture {
         let released = unsafe { duplication.ReleaseFrame() };
 
         let image = image?;
-        if image.is_some() {
+        if let Some(image) = &image {
             running.first = false;
-            self.latest.clone_from(&image);
-            self.pacer.took_image(Instant::now());
+            self.latest = Some(image.clone());
+            self.pacer.took_image(image.captured_us);
         }
         if released.is_err() {
             // What was taken is good, but the capture is not.
             self.running = None;
         }
         let place = info.PointerPosition;
-        // Told at the start too, so that a cursor hidden in the meantime does not stay in view.
-        let moved = first || info.LastMouseUpdateTime != 0;
+        // Without a time the place means nothing. Windows gives one at the start too.
+        let moved = info.LastMouseUpdateTime != 0;
         Ok(Update {
             image,
             cursor: moved.then_some(CursorPlace {
@@ -203,6 +217,20 @@ impl Capture {
             }),
             cursor_shape,
         })
+    }
+}
+
+impl Running {
+    /// Reads the brightness of white again if it is time and the image is an HDR one.
+    fn white_changed(&mut self, latest: &Image) -> bool {
+        if self.white_read.elapsed() < WHITE_AGE
+            || gpu::describe(&latest.texture).Format != DXGI_FORMAT_R16G16B16A16_FLOAT
+        {
+            return false;
+        }
+        self.white_read = Instant::now();
+        self.white = hdr::white_level(&self.monitor.name).unwrap_or(self.white);
+        self.white != latest.white
     }
 }
 
@@ -243,7 +271,8 @@ fn start(device: &mut Option<(LUID, ID3D11Device)>) -> Result<Running, Failed> {
     }
     Ok(Running {
         duplication,
-        white: hdr::white_level(&monitor.name),
+        white: hdr::white_level(&monitor.name).unwrap_or(hdr::USUAL_WHITE),
+        white_read: Instant::now(),
         monitor,
         first: true,
     })

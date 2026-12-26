@@ -4,7 +4,7 @@
 use std::time::Instant;
 use wr_connect_host::video::encode::Inside;
 use wr_connect_host::video::h264::{Headers, units};
-use wr_connect_host::video::sps::with_colours;
+use wr_connect_host::video::sps::completed;
 
 const SPS: [u8; 3] = [0x67, 1, 2];
 const PPS: [u8; 2] = [0x68, 3];
@@ -90,6 +90,25 @@ fn headers_can_come_apart_from_the_video() {
 }
 
 #[test]
+fn padding_is_taken_out() {
+    let padding = [0x0c, 0xff, 0xff, 0x80];
+    let mut headers = Headers::default();
+    assert_eq!(
+        headers.complete(stream(&[&SPS, &PPS, &KEY, &padding])),
+        Ok((stream(&[&SPS, &PPS, &KEY]), true))
+    );
+    assert_eq!(
+        headers.complete(stream(&[&[0x09, 0x30], &OTHER, &padding])),
+        Ok((stream(&[&OTHER]), false))
+    );
+    // New headers between keyframes are not lost.
+    assert_eq!(
+        headers.complete(stream(&[&PPS, &OTHER])),
+        Ok((stream(&[&PPS, &OTHER]), false))
+    );
+}
+
+#[test]
 fn a_stream_without_start_codes_is_refused() {
     let with_lengths = [0, 0, 0, 3, 0x65, 4, 5];
     assert!(Headers::default().complete(with_lengths.into()).is_err());
@@ -150,44 +169,94 @@ fn bits(unit: &[u8]) -> String {
     text[..end].into()
 }
 
-/// "Colours are described", then no particular format.
-const PRESENT: &str = "1101";
+/// The end of the header: the limits are there, motion may leave the picture, two sizes have no
+/// limit, the longest motion both ways, no picture is shown later than its place.
+const LIMITS: &str = "11110000100000000100001";
+
+/// The opposite of [`bits`].
+fn unit(bits: &str) -> Vec<u8> {
+    let mut bits = format!("{bits}1");
+    while bits.len() % 8 != 0 {
+        bits.push('0');
+    }
+    let mut out: Vec<u8> = Vec::new();
+    for byte in bits.as_bytes().chunks(8) {
+        let byte = u8::from_str_radix(std::str::from_utf8(byte).unwrap(), 2).unwrap();
+        if out.ends_with(&[0, 0]) && byte <= 3 {
+            out.push(3);
+        }
+        out.push(byte);
+    }
+    out
+}
+
+/// The colours as bits: they are described, no particular format, limited range, BT.709.
+fn colours() -> String {
+    format!("110101{}", "00000001".repeat(3))
+}
+
+/// The same as [`WITH_COLOURS`] says them.
+fn component_colours() -> String {
+    format!("100001{}", "00000001".repeat(3))
+}
 
 #[test]
-fn colours_are_added_and_nothing_else_changes() {
-    let old = units(&[&[0, 0, 1], &WITHOUT_COLOURS[..]].concat())
-        .next()
-        .unwrap()
-        .to_vec();
-    let new = with_colours(&old).unwrap();
-    let signal = format!("{PRESENT}01{}", "00000001".repeat(3));
-    let (old, new_bits) = (bits(&old), bits(&new));
-    assert_eq!(new_bits.len(), old.len() + signal.len() - 1);
+fn colours_and_order_are_added_and_nothing_else_changes() {
+    let old = &WITHOUT_COLOURS[..28];
+    let new = completed(old).unwrap();
+    let (old_bits, new_bits) = (bits(old), bits(&new));
     // The one bit that said "nothing about colours" is replaced by them.
-    let at = new_bits.find(&signal).unwrap();
-    assert_eq!(new_bits[..at], old[..at]);
-    assert_eq!(&old[at..at + 1], "0");
-    assert_eq!(new_bits[at + signal.len()..], old[at + 1..]);
+    let at = new_bits.find(&colours()).unwrap();
+    assert_eq!(new_bits[..at], old_bits[..at]);
+    assert_eq!(&old_bits[at..at + 1], "0");
+    // One picture is kept, because one is referred to.
+    let kept = "010";
+    let rest = new_bits[at + colours().len()..].strip_suffix(&format!("{LIMITS}{kept}"));
+    assert!(old_bits[at + 1..].starts_with(rest.unwrap()));
     // Doing it again changes nothing.
-    assert_eq!(with_colours(&new), None);
+    assert_eq!(completed(&new), Some(new.clone()));
     // No start code appeared.
     assert_eq!(units(&[&[0, 0, 1], &new[..]].concat()).count(), 1);
 }
 
 #[test]
-fn right_colours_are_left_alone_and_wrong_ones_are_replaced() {
+fn right_colours_do_not_keep_the_order_from_being_added() {
     let right = &WITH_COLOURS[..34];
-    assert_eq!(with_colours(right), None);
-    // Full range instead of limited: the bit after the three of the format.
-    let text = bits(right);
-    let signal = text.rfind(&format!("01{}", "00000001".repeat(3)));
-    let at = signal.unwrap();
+    // It says "component video", which decoders ignore, where "no particular format" is written.
+    let text = bits(right).replacen(&component_colours(), &colours(), 1);
+    let new = bits(&completed(right).unwrap());
+    // Four pictures are referred to.
+    let kept = "00101";
+    let same = new.strip_suffix(&format!("{LIMITS}{kept}")).unwrap();
+    assert!(text.starts_with(same) && same.contains(&colours()));
+    // An encoder that leaves the limits out ends with a zero in their place.
+    let without = completed(&unit(&format!("{same}0"))).unwrap();
+    assert_eq!(bits(&without), new);
+}
+
+#[test]
+fn wrong_colours_are_replaced() {
+    let right = &WITH_COLOURS[..34];
+    // Full range instead of limited: the bit after the format.
+    let at = bits(right).find(&component_colours()).unwrap() + 4;
     // No protection bytes come before this place, so bits and bytes line up.
     let mut wrong = right.to_vec();
     wrong[at / 8] |= 0x80 >> (at % 8);
-    let fixed = bits(&with_colours(&wrong).unwrap());
-    assert_eq!(fixed[at..], text[at..]);
-    assert_eq!(fixed.len(), text.len());
+    assert_ne!(wrong, right);
+    assert_eq!(completed(&wrong), completed(right));
+}
+
+#[test]
+fn a_description_of_buffering_is_kept() {
+    // The last bits before the limits: no buffering twice, no picture structure.
+    let new = bits(&completed(&WITH_COLOURS[..34]).unwrap());
+    let same = new.strip_suffix(&format!("{LIMITS}00101")).unwrap();
+    let start = same.strip_suffix("000").unwrap();
+    // One buffer of the first kind, with made-up sizes.
+    let buffering = format!("1 1 00010010 010 011 1 {} 0 1 0", "10110".repeat(4));
+    let with = format!("{start}{}", buffering.replace(' ', ""));
+    let done = completed(&unit(&format!("{with}0"))).unwrap();
+    assert_eq!(bits(&done), format!("{with}{LIMITS}00101"));
 }
 
 #[test]
@@ -195,20 +264,10 @@ fn a_header_without_the_display_part_gets_one() {
     // Baseline, 16 by 16 pixels: 66, no flags, level 10, then the shortest fields.
     let short = "01000010 00000000 00001010 1 1 1 1 010 0 1 1 1 1 0 0";
     let text = short.replace(' ', "");
-    let bytes: Vec<u8> = format!("{text}1000000")
-        .as_bytes()
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .map(|c| u8::from_str_radix(std::str::from_utf8(c).unwrap(), 2).unwrap())
-        .collect();
-    let new = with_colours(&[&[0x67], &bytes[..]].concat()).unwrap();
+    let new = completed(&unit(&format!("01100111{text}"))).unwrap();
     let start = &text[..text.len() - 1];
-    let expected = format!(
-        "01100111{start}1001{}01{}000000",
-        "101",
-        "00000001".repeat(3)
-    );
+    // Display part, no pixel shape or overscan. One picture is referred to.
+    let expected = format!("01100111{start}100{}00000{LIMITS}010", colours());
     assert_eq!(bits(&new), expected);
 }
 
@@ -216,18 +275,18 @@ fn a_header_without_the_display_part_gets_one() {
 fn a_broken_header_is_left_alone() {
     // Cut off before the part about display.
     for length in 0..12 {
-        assert_eq!(with_colours(&WITHOUT_COLOURS[..length]), None, "{length}");
+        assert_eq!(completed(&WITHOUT_COLOURS[..length]), None, "{length}");
     }
-    assert_eq!(with_colours(&[0; 40]), None);
+    assert_eq!(completed(&[0; 40]), None);
     // Anything else must only not panic.
     for good in [&WITHOUT_COLOURS[..], &WITH_COLOURS] {
         for length in 12..good.len() {
-            let _ = with_colours(&good[..length]);
+            let _ = completed(&good[..length]);
         }
         for at in 0..good.len() * 8 {
             let mut bad = good.to_vec();
             bad[at / 8] ^= 0x80 >> (at % 8);
-            let _ = with_colours(&bad);
+            let _ = completed(&bad);
         }
     }
 }

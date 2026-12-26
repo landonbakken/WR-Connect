@@ -1,4 +1,4 @@
-//! Real encoders, run by hand:
+//! Microsoft's software encoder on any Windows, and real encoders, which are run by hand:
 //! `cargo test --release -p wr-connect-host --test video_encode -- --ignored --nocapture --test-threads 1`
 #![cfg(windows)]
 
@@ -6,20 +6,24 @@ mod common;
 #[path = "common/decoder.rs"]
 mod decoder;
 
-use common::{Nv12, desktop, patches};
+use common::{desktop, patches};
 use decoder::Decoder;
 use std::time::{Duration, Instant};
-use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::Media::MediaFoundation::{MFNominalRange_16_235, MFVideoTransferMatrix_BT709};
+use windows::Win32::Media::MediaFoundation::{
+    CLSID_MSH264DecoderMFT, CLSID_MSH264EncoderMFT, MFNominalRange_16_235,
+    MFVideoTransferMatrix_BT709,
+};
 use wr_connect_host::video::capture::{Capture, Image};
 use wr_connect_host::video::convert::Converter;
 use wr_connect_host::video::encode::{Encoded, Encoder, MediaFoundation};
 use wr_connect_host::video::h264::units;
+use wr_connect_host::video::media::Media;
 use wr_connect_host::video::now_us;
 
 const SIZE: (u32, u32) = (1920, 1080);
+const SIZES: [(u32, u32); 3] = [SIZE, (1280, 720), (2560, 1600)];
 /// Longer than any encoder should need for one frame.
 const LONG: Duration = Duration::from_millis(500);
 
@@ -54,15 +58,13 @@ fn one(encoder: &mut dyn Encoder, converter: &mut Converter, image: &Image) -> E
     frame
 }
 
-fn check_stream(hardware: bool) {
-    let device = common::device(D3D_DRIVER_TYPE_HARDWARE);
+fn check_stream(device: &ID3D11Device, hardware: bool, sizes: &[(u32, u32)]) {
     let mut encoder = encoder(hardware);
     let mut converter = Converter::new();
-    for size in [SIZE, (1280, 720), (2560, 1600)] {
-        let image = patches(&device, size);
+    for &size in sizes {
+        let image = patches(device, size);
         let sent = wr_connect_host::video::convert::output_size(size);
         let mut decoder = Decoder::new(sent);
-        let mut last: Option<Nv12> = None;
         for number in 0..40 {
             if number == 20 {
                 encoder.request_keyframe();
@@ -78,12 +80,15 @@ fn check_stream(hardware: bool) {
             assert_eq!(frame.keyframe, expected, "{number}: {kinds:?}");
             assert_eq!(kinds.contains(&5), expected);
             assert_eq!(kinds.contains(&7) && kinds.contains(&8), expected);
-            // Microsoft's decoder may hold back one picture, but never collects more.
+            // No padding.
+            assert!(!kinds.contains(&12), "{number}: {kinds:?}");
+            // Each picture comes out as soon as its frame goes in.
             let pictures = decoder.decode(&frame);
-            assert!(number == 0 || pictures.len() == 1, "{number}");
-            last = pictures.into_iter().last().or(last);
+            assert_eq!(pictures.len(), 1, "{number}");
+            if number % 20 == 19 {
+                pictures[0].check_patches(2.0);
+            }
         }
-        last.unwrap().check_patches(2.0);
         assert_eq!(
             decoder.colours,
             Some((
@@ -98,19 +103,40 @@ fn check_stream(hardware: bool) {
 #[test]
 #[ignore = "needs a graphics card with a hardware encoder"]
 fn hardware_stream_is_right() {
-    check_stream(true);
+    check_stream(&common::real_device(), true, &SIZES);
 }
 
 #[test]
 #[ignore = "needs a graphics card and Media Foundation"]
 fn software_stream_is_right() {
-    check_stream(false);
+    check_stream(&common::real_device(), false, &SIZES);
+}
+
+/// False, with a message, on a Windows without Microsoft's encoder or decoder.
+fn has_media_foundation() -> bool {
+    let found = Media::get().and_then(|media| {
+        media.microsoft(&CLSID_MSH264EncoderMFT)?;
+        media.microsoft(&CLSID_MSH264DecoderMFT)
+    });
+    if let Err(why) = &found {
+        eprintln!("SKIPPED: this test needs Media Foundation. {why}");
+    }
+    found.is_ok()
 }
 
 #[test]
-#[ignore = "needs Media Foundation"]
+fn software_stream_is_right_without_a_graphics_card() {
+    if has_media_foundation() {
+        check_stream(&common::software_device(), false, &[(640, 360), (320, 240)]);
+    }
+}
+
+#[test]
 fn a_card_without_an_encoder_uses_the_software_one() {
-    let device = common::device(D3D_DRIVER_TYPE_WARP);
+    if !has_media_foundation() {
+        return;
+    }
+    let device = common::software_device();
     let mut encoder = encoder(true);
     let image = patches(&device, (640, 360));
     let frame = one(&mut encoder, &mut Converter::new(), &image);
@@ -169,7 +195,7 @@ fn flickering(device: &ID3D11Device, count: u32) -> Vec<Image> {
 }
 
 fn bitrate_changes(hardware: bool) {
-    let device = common::device(D3D_DRIVER_TYPE_HARDWARE);
+    let device = common::real_device();
     let images = flickering(&device, 24);
     let mut encoder = encoder(hardware);
     let mut converter = Converter::new();
@@ -214,7 +240,7 @@ fn software_bitrate_changes_while_running() {
 #[ignore = "a benchmark; needs a graphics card"]
 fn benchmark() {
     const FRAMES: u32 = 120;
-    let device = common::device(D3D_DRIVER_TYPE_HARDWARE);
+    let device = common::real_device();
     let images = moving(&device, 24);
     for hardware in [true, false] {
         let mut encoder = encoder(hardware);

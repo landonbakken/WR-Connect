@@ -63,21 +63,24 @@ impl Attempts {
 }
 
 /// Keeps a fast monitor from giving more than about 60 images per second.
+///
+/// Times are in microseconds. They are the times at which Windows showed the images, not the ones
+/// at which they were taken, so the work on an image and late wake-ups add no delay.
 #[derive(Default)]
 pub struct Pacer {
-    not_before: Option<Instant>,
+    next: u64,
 }
 
 impl Pacer {
-    /// Just under one frame at 60 Hz, so that a 60 Hz monitor is never held back.
-    const GAP: Duration = Duration::from_millis(16);
+    /// Under one frame at 60 Hz, so that a monitor with about 60 Hz is never held back.
+    const GAP: u64 = 16_000;
 
-    pub fn wait(&self, now: Instant) -> Duration {
-        self.not_before
-            .map_or(Duration::ZERO, |t| t.saturating_duration_since(now))
+    pub fn wait(&self, now: u64) -> Duration {
+        Duration::from_micros(self.next.saturating_sub(now))
     }
 
-    pub fn took_image(&mut self, now: Instant) {
-        self.not_before = Some(now + Self::GAP);
+    /// The gaps are right on average: after a late image the next may come sooner.
+    pub fn took_image(&mut self, shown: u64) {
+        self.next = shown.max(self.next + Self::GAP);
     }
 }

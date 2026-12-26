@@ -52,29 +52,37 @@ pub fn main_monitor() -> Outcome<Monitor> {
     Err("No monitor is connected and on.".into())
 }
 
+/// Opens a card so that a hardware encoder can use it too. A card without video support still
+/// works, with the software encoder.
 pub fn open_device(adapter: &IDXGIAdapter1) -> Outcome<ID3D11Device> {
     let what = "Starting the graphics card";
-    let mut device = None;
-    // SAFETY: valid out pointer; checked before use.
-    unsafe {
-        D3D11CreateDevice(
-            adapter,
-            D3D_DRIVER_TYPE_UNKNOWN,
-            HMODULE::default(),
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-            None,
-            D3D11_SDK_VERSION,
-            Some(&mut device),
-            None,
-            None,
-        )
-        .explain(what)?;
-        let device: ID3D11Device = device.ok_or("The graphics card gave no device.")?;
-        // A hardware encoder uses the device from its own threads.
-        let threads: ID3D11Multithread = context(&device)?.cast().explain(what)?;
-        let _ = threads.SetMultithreadProtected(true);
-        Ok(device)
-    }
+    let open = |flags| {
+        let mut device = None;
+        // SAFETY: valid out pointer; checked before use.
+        unsafe {
+            D3D11CreateDevice(
+                adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                HMODULE::default(),
+                flags,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                None,
+            )
+        }
+        .map(|()| device)
+    };
+    let device = open(D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT)
+        .or_else(|_| open(D3D11_CREATE_DEVICE_BGRA_SUPPORT))
+        .explain(what)?
+        .ok_or("The graphics card gave no device.")?;
+    // A hardware encoder uses the device from its own threads.
+    let threads: ID3D11Multithread = context(&device)?.cast().explain(what)?;
+    // SAFETY: a live object.
+    let _ = unsafe { threads.SetMultithreadProtected(true) };
+    Ok(device)
 }
 
 pub fn context(device: &ID3D11Device) -> Outcome<ID3D11DeviceContext> {

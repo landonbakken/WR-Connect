@@ -3,13 +3,13 @@
 use windows::Win32::Devices::Display::*;
 use windows::Win32::Foundation::{ERROR_SUCCESS, LUID};
 
-/// Used if Windows does not say. It is near the middle of the range that Windows offers.
-const USUAL: f32 = 2.5;
+/// For when Windows does not say. It is near the middle of the range that Windows offers.
+pub const USUAL_WHITE: f32 = 2.5;
 
 /// The value that ordinary white has in an HDR desktop image, where 1.0 is 80 nits. The owner
 /// sets it with "SDR content brightness" in Windows.
-pub fn white_level(monitor: &[u16; 32]) -> f32 {
-    ask(monitor).filter(|level| *level > 0.0).unwrap_or(USUAL)
+pub fn white_level(monitor: &[u16; 32]) -> Option<f32> {
+    ask(monitor).filter(|level| *level > 0.0)
 }
 
 fn ask(monitor: &[u16; 32]) -> Option<f32> {
