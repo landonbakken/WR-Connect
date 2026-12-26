@@ -49,7 +49,7 @@ $Code = Invoke-Checks 'The real times' {
         [void](Wait-Log 0 (Get-Text Works '0.1.2') 330)
         [void](Wait-Until 'version 0.1.1 to be deleted' 10 { -not (Test-Path "$ProgramFolder\versions\0.1.1") })
         Assert-State '0.1.2' '0.1.0' '0.1.2'
-        Assert-Equal @(Get-Hosts).Count 1 'The number of hosts'
+        Assert-Equal @(Get-Mains).Count 1 'The number of hosts'
         Assert-Equal @(Get-KeeperEvents | Where-Object Id -in 7031, 7034).Count 0 'The number of crashes of the keeper'
     }
     Invoke-Check 'uninstall' { [void](Uninstall-Host) }

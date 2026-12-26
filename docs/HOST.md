@@ -19,7 +19,7 @@ Commands are for PowerShell. "Laptop" is where you build and sign. "Host" is the
 4. **Smart App Control on the host.** Look in **Windows Security** > **App & browser control** > **Smart App Control settings**.
    - **Off**, or not there: go on.
    - **On** or **Evaluation**: stop. It can block these unsigned programs, now or later. Do not turn it off for this. Decide what to do before you plan the visit.
-5. **Keep your other remote access to the host.** WR-Connect has no remote control yet, and later it still needs a fallback.
+5. **Keep your other remote access to the host.** WR-Connect's remote control is new, and it always needs a fallback.
 
 ## 2. Make the signing keys
 
@@ -228,7 +228,7 @@ If you give up, type `6` to uninstall. The PC is then as before, apart from the 
 
 **Test one rollback on purpose,** while your other remote access works:
 
-1. In `crates/host/src/win/mod.rs`, add this as the first lines inside `fn run_host() -> u8 {`:
+1. In `crates/host/src/win/roles.rs`, add this as the first lines inside `pub fn main() -> u8 {`:
 
    ```rust
        if std::env::args().count() == 2 {
@@ -246,18 +246,35 @@ If you give up, type `6` to uninstall. The PC is then as before, apart from the 
 **Logs** need an administrator:
 
 - `C:\ProgramData\WR-Connect\logs\keeper.log`, and `keeper.old.log` for older lines
+- `host.log` and `host.old.log` in the same folder: when a computer connected and left, how the video was, and what went wrong. If nobody can connect, look here first
 - If they are missing or old, look in `C:\Program Files\WR-Connect\data\logs`. The service uses that folder when it cannot trust the normal one.
 - If the service itself fails: Event Viewer > Windows Logs > Application, source `WR-Connect`
 
 **The host key** is what lets your other computers in. **Anyone who has it and can reach the host over the network controls the whole PC**, also when nobody is signed in. Treat it like the PC's administrator password:
 
-1. On the host, start the newest `wr-connect-host.exe` and choose **Show the host key**. It needs administrator rights. The first time, it makes the key.
+1. On the host, start the newest `wr-connect-host.exe` and choose **Show the host key**. It needs administrator rights.
 2. Type or paste the 72 digits into WR-Connect on each computer that may control the host. Mistakes are noticed. Then close the window.
 3. Do not send the key in a message or keep a photo of it. You can always show it again.
 
 - **If somebody else may have it:** delete `C:\ProgramData\WR-Connect\host.key` as an administrator, restart the PC, show the new key and enter it on each computer again. The old one then opens nothing.
 - **If it says that this installation did not make the key,** somebody put that file there. Do the same.
 - Uninstalling deletes the key. Repairing and updating keep it.
+
+**Who can connect.** Normally only your computers in Tailscale. To let computers in the same network connect without it, make the file `C:\ProgramData\WR-Connect\host.json` as an administrator with this in it:
+
+```json
+{"lan": true}
+```
+
+A `"port"` can be there too. Without one it is 47850. The host notices a change within seconds, and corrects its firewall rule itself.
+
+**Try the host without installing it,** on a PC with a monitor, for a client on that same PC:
+
+```powershell
+cargo run -p wr-connect-host -- console target\console
+```
+
+The key is in `host.key` in that folder. The client's keyboard and mouse do nothing, because they would come back to the client. Add `--input` to let them. Ctrl+C ends it.
 
 **Repair:** download the **newest** release on the host, start it and choose `1`. It replaces damaged files and turns the service back on. An older file also works, but it puts back the older service and signing keys. The host program then updates itself again. The service does not.
 

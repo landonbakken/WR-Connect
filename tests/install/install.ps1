@@ -31,6 +31,27 @@ function Wait-RolesReport([string]$Old = '') {
     }
 }
 
+# The host's own log. Unlike the keeper's, no other check waits for its texts.
+function Wait-HostLog([string]$Wanted, [double]$Seconds = 30) {
+    [void](Wait-Until "'$Wanted' in the host's log" $Seconds {
+        $Text = Read-Shared "$DataFolder\logs\host.log"
+        $Text -and $Text.Contains($Wanted)
+    })
+}
+
+# The process that plays this role now, unless it is $Old, which must be gone.
+function Wait-Role([string]$Role, [int]$Old = 0, [double]$Seconds = 20) {
+    Wait-Until "the $Role role" $Seconds {
+        $Found = @(Get-Hosts | Where-Object { $_.CommandLine -match "`" $Role\b" })
+        if ($Found.Count -eq 1 -and $Found[0].Id -ne $Old) { $Found[0] }
+    }
+}
+
+# Connects as a client on this PC. The key stays in its file.
+function Invoke-Client([string]$Words = '') {
+    Invoke-Program "$Programs\connect.exe" "127.0.0.1:47850 `"$DataFolder\host.key`" $Words"
+}
+
 $Code = Invoke-Checks 'Install, update and uninstall' {
     $Before = @(Get-Surroundings)
     Invoke-Check 'the test server starts, and the PC trusts it' -Vital { Add-TestTrust; Start-UpdateServer }
@@ -78,7 +99,7 @@ $Code = Invoke-Checks 'Install, update and uninstall' {
             @('write to', "$Version\wr-connect-host.exe"), @('write to', "$Version\host.sha256"),
             @('list', $DataFolder), @('add a file to', $DataFolder), @('rename', $DataFolder),
             @('read', "$DataFolder\state.json"), @('write to', "$DataFolder\state.json"),
-            @('list', "$DataFolder\logs"), @('add a file to', "$DataFolder\logs"), @('read', "$DataFolder\logs\keeper.log")
+            @('list', "$DataFolder\logs"), @('add a file to', "$DataFolder\logs"), @('read', "$DataFolder\logs\keeper.log"), @('read', "$DataFolder\logs\host.log")
         )
         $Problems = foreach ($Try in $Tries) {
             $Action, $Path = $Try
@@ -87,16 +108,18 @@ $Code = Invoke-Checks 'Install, update and uninstall' {
         }
         Assert-That (-not $Problems) ($Problems -join '; ')
     }
-    Invoke-Check 'show-key makes the host key once, and only administrators can read it' {
+    Invoke-Check 'the host makes its key at start, show-key shows it, and only administrators can read it' {
         $Exe = "$Programs\fast\host-0.1.0.exe"
         $KeyFile = "$DataFolder\host.key"
-        Assert-That (-not (Test-Path $KeyFile)) 'There is a key before anything asked for one.'
+        [void](Wait-Until 'the key' 30 { Test-Path $KeyFile })
+        Wait-HostLog 'a new one was made'
         $First = Invoke-Program $Exe 'show-key'
         Assert-Equal $First.Code 0 'The exit code'
         $Key = [IO.File]::ReadAllText($KeyFile)
         # The key itself is never written to the output of this test.
         Assert-That ($Key -match '^[0-9a-f]{8}( [0-9a-f]{8}){8}$') 'The file does not hold a key.'
-        Assert-That ($First.Text.Contains($Key) -and $First.Text.Contains('a new one was made')) 'It does not show the new key.'
+        Assert-That ($First.Text.Contains($Key) -and -not $First.Text.Contains('a new one was made')) 'It does not show the key of the host.'
+        Assert-That (-not (Read-Shared "$DataFolder\logs\host.log").Contains($Key)) 'The key is in the log.'
         $Second = Invoke-Program $Exe 'show-key'
         Assert-That ($Second.Text.Contains($Key) -and -not $Second.Text.Contains('a new one was made')) 'It does not show the same key again.'
         Assert-That (-not (Test-Path "$KeyFile.new")) 'The temporary file is still there.'
@@ -106,8 +129,9 @@ $Code = Invoke-Checks 'Install, update and uninstall' {
         Assert-Permissions $ProgramFolder $true
         foreach ($Action in 'read', 'write to') { Assert-Equal (Invoke-AsUser $Action $KeyFile) 'denied' "A normal user trying to $Action the key" }
     }
-    Invoke-Check 'the firewall rule is added once, repaired, and never doubled' {
-        # The host does not add its rule at start yet, so a test program calls the same code.
+    Invoke-Check 'the host adds its firewall rule at start; it is repaired, and never doubled' {
+        Wait-HostLog 'The firewall rule was added or corrected.'
+        # The host looks again only after minutes, so a test program calls the same code.
         $HostExe = "$ProgramFolder\versions\0.1.0\wr-connect-host.exe"
         $Name = 'WR-Connect (UDP-In)'
         $Policy = New-Object -ComObject HNetCfg.FwPolicy2
@@ -120,7 +144,6 @@ $Code = Invoke-Checks 'Install, update and uninstall' {
             Assert-Equal ($Done.Text -split '\r?\n')[0] $Expected 'What it did'
             Assert-Equal @(& $Ours).Count 1 'The number of rules'
         }
-        & $Ensure 'changed'
         & $Ensure 'unchanged'
         $Rule = @(& $Ours)[0]
         Assert-Equal $Rule.ApplicationName $HostExe 'The program'
@@ -174,6 +197,12 @@ $Code = Invoke-Checks 'Install, update and uninstall' {
         Assert-Equal ([IO.File]::ReadAllText("$ProgramFolder\versions\0.1.1\host.sha256")) (Get-FileHash "$Programs\fast\host-0.1.1.exe").Hash.ToLower() 'The hash file'
         Assert-Equal (Get-FailureCount 0) 0 'The number of failures'
         Assert-NoLeftovers
+    }
+    Invoke-Check 'the firewall rule is for the new version now' {
+        [void](Wait-Until 'the rule for 0.1.1' 30 {
+            $Rules = @((New-Object -ComObject HNetCfg.FwPolicy2).Rules | Where-Object Name -eq 'WR-Connect (UDP-In)')
+            $Rules.Count -eq 1 -and $Rules[0].ApplicationName -eq "$ProgramFolder\versions\0.1.1\wr-connect-host.exe"
+        })
     }
     Invoke-Check 'state.json is right after the update, and once it is proven' {
         Assert-Equal (Get-State).previous '0.1.0' 'previous'
@@ -237,7 +266,9 @@ $Code = Invoke-Checks 'Install, update and uninstall' {
         $Aside = @(Get-ChildItem "$env:ProgramData\WR-Connect.refused-*")
         Assert-Equal $Aside.Count 1 'The number of folders moved aside'
         Assert-That (Test-Path "$($Aside[0].FullName)\host.key") 'The planted key is not in it.'
-        foreach ($File in 'host.key', 'host.json') { Assert-That (-not (Test-Path "$DataFolder\$File")) "The planted $File is in use." }
+        Assert-That (-not (Test-Path "$DataFolder\host.json")) 'The planted host.json is in use.'
+        [void](Wait-Until 'a key of its own' 30 { Test-Path "$DataFolder\host.key" })
+        Assert-That ([IO.File]::ReadAllText("$DataFolder\host.key") -ne $Place.OldKey) 'The planted key is in use.'
         Assert-Permissions $DataFolder $false
         Remove-Item -Recurse -Force $Aside[0].FullName
     }
@@ -270,6 +301,78 @@ $Code = Invoke-Checks 'Install, update and uninstall' {
         Assert-Permissions $DataFolder $false
     }
 
+    # The real roles, below the real keeper.
+    Invoke-Check 'without Tailscale the host is healthy, with an agent but no network role' {
+        $Main = Wait-Running '0.1.1' 5
+        Wait-HostLog 'Tailscale'
+        Assert-Equal (Wait-Role agent).Parent $Main.Id 'The parent of the agent'
+        Assert-Equal @(Get-Hosts | Where-Object { $_.CommandLine -match '" network' }).Count 0 'The number of network roles'
+        [void](Wait-Log 0 (Get-Text Works '0.1.1') 60)
+        Assert-Equal (Wait-Running '0.1.1' 5).Id $Main.Id 'The process number of main'
+        Assert-Equal (Get-FailureCount 0) 0 'The number of failures'
+    }
+    Invoke-Check 'with "lan" on, all three real roles run with the right accounts' -Vital {
+        [IO.File]::WriteAllText("$DataFolder\host.json", '{"lan": true}')
+        $Main = Wait-Running '0.1.1' 5
+        Assert-Equal (Wait-Role network).Parent $Main.Id 'The parent of network'
+        Wait-HostLog 'Clients can connect.'
+        $Report = "$Out\rights-real-roles.txt"
+        Start-Inspection $Report '-Now'
+        [void](Wait-Until 'the report about the running programs' 60 { Test-Path $Report })
+        $Lines = @(Get-Content $Report)
+        $Lines | ForEach-Object { Write-Note "      $_" }
+        $Network = @($Lines | Where-Object { $_ -like '*wr-connect-host.exe" network*' })
+        $Agent = @($Lines | Where-Object { $_ -like '*wr-connect-host.exe" agent *' })
+        Assert-Equal "$($Network.Count) $($Agent.Count)" '1 1' 'The number of network roles and agents'
+        Assert-That $Network[0].StartsWith('host: account S-1-5-19, integrity S-1-16-4096, privileges SeChangeNotifyPrivilege, session 0,') 'Network has other rights.'
+        Assert-That $Agent[0].StartsWith('host: account S-1-5-18, integrity S-1-16-16384,') 'The agent is not SYSTEM.'
+        Assert-That (-not $Agent[0].Contains('session 0,')) 'The agent is not on the monitor.'
+        Assert-That (-not $Agent[0].Contains('no-input')) 'The agent ignores input.'
+    }
+    Invoke-Check 'a client with the key gets in, and one with another key does not' {
+        $Done = Invoke-Client
+        Assert-Equal "$($Done.Code) $($Done.Text)" '0 connected' 'What a client got'
+        Wait-HostLog 'A client connected.'
+        Wait-HostLog 'The client is disconnected.'
+        $Done = Invoke-Client wrong
+        Assert-That ($Done.Code -eq 1 -and $Done.Text.Contains('refused:')) 'A wrong key was not refused.'
+    }
+    Invoke-Check 'a role that is killed is back within 10 seconds, and the keeper sees no failure' {
+        $Main = Wait-Running '0.1.1' 5
+        foreach ($Role in 'agent', 'network') {
+            $Old = (Wait-Role $Role).Id
+            (Get-Process -Id $Old).Kill()
+            [void](Wait-Role $Role $Old 10)
+        }
+        # The new one listens after it has started.
+        [void](Wait-Until 'a client to connect again' 20 { (Invoke-Client).Code -eq 0 })
+        Assert-Equal (Wait-Running '0.1.1' 5).Id $Main.Id 'The process number of main'
+        Assert-Equal (Get-FailureCount 0) 0 'The number of failures'
+    }
+    Invoke-Check 'an agent that hangs when main is killed is ended by the next main' {
+        $Main, $Agent = (Wait-Running '0.1.1' 5), (Wait-Role agent)
+        $Mark = Get-LogMark
+        [WrConnectTest.Native]::Suspend($Agent.Id)
+        (Get-Process -Id $Main.Id).Kill()
+        [void](Wait-Running '0.1.1' 30 $Mark)
+        [void](Wait-Role agent $Agent.Id)
+        Wait-HostLog 'of an earlier start.'
+        Assert-Equal (Get-FailureCount $Mark) 1 'The number of failures'
+    }
+    Invoke-Check 'stopping the service ends all three roles' {
+        [void](Wait-Role agent)
+        [void](Wait-Role network)
+        $Mark = Get-LogMark
+        # Waits until no program is left.
+        Stop-Keeper 15
+        Assert-Equal (Get-LogCount $Mark (Get-Text StoppedLate '0.1.1')) 0 'The number of late stops'
+        Start-Keeper
+        [void](Wait-Running '0.1.1' 30 $Mark)
+        [void](Wait-Role agent)
+        [void](Wait-Role network)
+        $Place.RolesMark = Get-LogMark
+    }
+
     # Played by a stand-in, but started by the host's own code, below the real keeper.
     Invoke-Check 'the host can start its network and agent roles' -Vital {
         Publish-StandIn '0.1.2' roles
@@ -277,6 +380,10 @@ $Code = Invoke-Checks 'Install, update and uninstall' {
         $Roles | ForEach-Object { Write-Note "      $_" }
         Assert-That (-not ($Roles -like 'failed: *')) 'A role could not be started.'
         [void](Wait-Log 0 (Get-Text Works '0.1.2') 60)
+    }
+    Invoke-Check 'the update left nothing of the real roles of the old version' {
+        Assert-Equal @(Get-Hosts '0.1.1').Count 0 'The number of old programs'
+        Assert-Equal (Get-LogCount $Place.RolesMark (Get-Text StoppedLate '0.1.1')) 0 'The number of late stops'
     }
     Invoke-Check 'network can use UDP, and the agent is in no job' {
         Assert-That ($Roles -contains 'network says: UDP works') 'Network cannot use UDP.'
@@ -286,8 +393,8 @@ $Code = Invoke-Checks 'Install, update and uninstall' {
         $Line = "$($Roles -like 'real host as network: *')"
         Assert-That $Line 'It was not tried.'
         # Windows ends a program with an error like 0xc0000142 if one of its DLLs cannot load.
-        # 0x2 means that it ran and did not know the word, until the network role is built in.
-        Assert-That ($Line -like '*: 0x2') "It did not start as it should: $Line"
+        # 0x1 means that it ran and got no first message, because its input was closed at once.
+        Assert-That ($Line -like '*: 0x1') "It did not start as it should: $Line"
     }
     Invoke-Check 'network is LocalService with almost no rights, the agent is SYSTEM on the monitor' {
         $Report = "$Out\rights-roles.txt"

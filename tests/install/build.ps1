@@ -8,7 +8,7 @@
 #   fast\host-0.1.0.exe  fast\host-0.1.1.exe    short times
 #   real\host-0.1.0.exe  real\host-0.1.2.exe    the shipped times
 #   and the keeper inside each, as keeper-<version>.exe
-#   stand-in.exe  publish.exe  console-keeper.exe  firewall-rule.exe  main.testkey  backup.testkey
+#   stand-in.exe  publish.exe  console-keeper.exe  firewall-rule.exe  connect.exe  main.testkey  backup.testkey
 param(
     [Parameter(Mandatory)][string]$Work,
     # Only the fast programs, for selftest.ps1.
@@ -146,7 +146,7 @@ try {
     $env:WR_CONNECT_RELEASE = $null
     Invoke-Build $Fast "$Fast\tests\install\tools\Cargo.toml" 'wr-connect-install-test'
     $env:WR_CONNECT_RELEASE = '1'
-    foreach ($Name in 'stand-in', 'publish', 'console-keeper', 'firewall-rule') {
+    foreach ($Name in 'stand-in', 'publish', 'console-keeper', 'firewall-rule', 'connect') {
         Copy-Item "$Built\$Name.exe" $Programs
     }
     Copy-Item "$Fast\crates\release\tests\keys\*.testkey" $Programs

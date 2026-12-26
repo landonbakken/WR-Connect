@@ -15,6 +15,8 @@ namespace WrConnectTest
     {
         [DllImport("kernel32.dll", SetLastError = true)]
         static extern IntPtr OpenProcess(uint access, bool inherit, int id);
+        [DllImport("ntdll.dll")]
+        static extern int NtSuspendProcess(IntPtr process);
         [DllImport("kernel32.dll")]
         static extern bool CloseHandle(IntPtr handle);
         [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
@@ -54,6 +56,16 @@ namespace WrConnectTest
         }
 
         // The rights of a running program: "account S-1-5-19, integrity S-1-16-4096, privileges a b".
+        // It then stands still, like a program that hangs. It can still be ended.
+        public static void Suspend(int id)
+        {
+            var process = OpenProcess(0x0800, false, id);
+            if (process == IntPtr.Zero) throw new Win32Exception();
+            var status = NtSuspendProcess(process);
+            CloseHandle(process);
+            if (status != 0) throw new InvalidOperationException("It could not be suspended: 0x" + status.ToString("x"));
+        }
+
         public static string DescribeProcess(int id)
         {
             var process = OpenProcess(0x1000, false, id);

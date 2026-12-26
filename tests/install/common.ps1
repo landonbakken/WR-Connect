@@ -148,7 +148,7 @@ function Save-Evidence([string]$Why) {
     $Number = 0
     foreach ($Data in @($Place.Data, "$($Place.Program)\data") | Select-Object -Unique) {
         $Number++
-        foreach ($File in 'state.json', 'logs\keeper.log', 'logs\keeper.old.log') {
+        foreach ($File in 'state.json', 'logs\keeper.log', 'logs\keeper.old.log', 'logs\host.log', 'logs\host.old.log') {
             $Text = Read-Shared "$Data\$File"
             if ($null -ne $Text) {
                 [IO.File]::WriteAllText("$Folder\data$Number-$(Split-Path -Leaf $File)", $Text)
@@ -247,6 +247,9 @@ function Get-Hosts([string]$Version = '') {
     @(Get-Processes | Where-Object { $_.Path.StartsWith($Folder, 'OrdinalIgnoreCase') })
 }
 
+# The one that the keeper starts. It starts the others, which are the host's roles.
+function Get-Mains { @(Get-Hosts | Where-Object { $_.CommandLine -match '" run$' }) }
+
 function Get-LogLines {
     $Text = Read-Shared "$($Place.Data)\logs\keeper.log"
     if ($null -eq $Text) { return @() }
@@ -292,14 +295,16 @@ function Get-State {
     $Text | ConvertFrom-Json
 }
 
-# Waits until this version runs and is ready, with one keeper and nothing else. Returns the host.
+# Waits until this version runs and is ready, with one keeper and one main, and nothing of any other
+# version. Returns main.
 function Wait-Running([string]$Version, [double]$Seconds, [int]$Mark = 0) {
     [void](Wait-Log $Mark (Get-Text Ready $Version) $Seconds)
     Wait-Until "only version $Version running" 20 {
-        $Hosts = @(Get-Hosts)
+        $Mains = @(Get-Mains)
+        $Others = @(Get-Hosts | Where-Object { $_.Path -notlike "*\versions\$Version\*" })
         $State = Get-State
-        if ($Hosts.Count -eq 1 -and @(& $Place.Keeper).Count -eq 1 -and $State -and
-            $State.current -eq $Version -and $Hosts[0].Path -like "*\versions\$Version\*") { $Hosts[0] }
+        if ($Mains.Count -eq 1 -and -not $Others.Count -and @(& $Place.Keeper).Count -eq 1 -and $State -and
+            $State.current -eq $Version) { $Mains[0] }
     }
 }
 

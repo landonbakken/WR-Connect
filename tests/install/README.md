@@ -23,7 +23,7 @@ tests\install\selftest.ps1 -Work target\install-test            # server, update
 
 | Set | What it covers |
 |---|---|
-| `install` | Silent install, service settings, permissions, a normal user's attempts, the download helper's rights, updates, deleting old versions, the host key's file, a key planted before the install, the firewall rule, uninstall, reinstall, and the rights and ending of the network and agent roles, played by a stand-in |
+| `install` | Silent install, service settings, permissions, a normal user's attempts, the download helper's rights, updates, deleting old versions, the host key's file, a key planted before the install, the firewall rule, uninstall, reinstall, the real roles (rights, killed, hung, stopped, updated, without Tailscale, and a client that connects on that PC), and the same rights with roles played by a stand-in |
 | `refusals` | Wrong key, changed manifest, wrong size or hash, older version, untrusted certificate, redirect to HTTP, broken and stalled downloads, server down |
 | `rollbacks` | Crash, never ready, hang, a child left behind, two bad releases in a row, then a good one |
 | `kills` | Keeper killed at eight moments; `state.json` damaged, deleted or locked; programs quarantined |
@@ -43,4 +43,5 @@ The job's summary lists every check. Each failed one saves the log, `state.json`
 - Smart App Control and SmartScreen
 - Wi-Fi that connects late, sleep and Fast Startup
 - Downloads from the real GitHub
+- Video, keyboard and mouse, and a connection from another PC or through Tailscale
 - What the proof finds on the UAC, lock and login screens
