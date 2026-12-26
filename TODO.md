@@ -54,13 +54,8 @@ Everything on the clipboard works both ways, host to client and client to host: 
 
 ### Hotkeys
 
-- Add immersive mode: fullscreen, mouse confined, and system shortcuts sent to the host. Done when the shortcuts below act on the host only and Ctrl+Shift+I always gives control back. (§7)
-  To the host: Alt+Tab, Alt+Shift+Tab, Alt+Esc, Alt+F4, Win alone, Win with other keys (Tab, D, E, R, V, arrows, Shift+S), Ctrl+Esc, Ctrl+Shift+Esc and Print Screen.
-  Ctrl+Shift+I toggles it and is never sent. On by default when connecting; remember the last choice. Each toggle releases all held keys and shows a message for about 2 seconds with the hotkey. When off, these shortcuts stay on the client.
-  Windows does not let a program take Win+L or Ctrl+Alt+Del. Those come with the session menu in Stage 4.
 - Make the volume up, volume down and mute keys change only the client's volume. `(?)`
   Best guess: that is the sound the owner hears, and the host's speakers stay as they are. Today the keys may act on both computers. Check that sound still arrives when the host itself is muted.
-- Make play/pause, stop, next and previous act on the host only while immersive mode is on. after: Add immersive mode
 
 - Owner try-out, then stop: sound, text and images both ways, and the hotkeys above.
 
@@ -90,7 +85,7 @@ Works both ways. The estimated transfer time decides what happens:
 
 ### Advanced screenshot
 
-- Make Win+Shift+S in immersive mode take the screenshot on the host and put it on the client's clipboard at full quality. Done when it can be pasted on the client both as a picture and as a file. (§8) after: Sync clipboard images, Add immersive mode
+- Make Win+Shift+S in immersive mode take the screenshot on the host and put it on the client's clipboard at full quality. Done when it can be pasted on the client both as a picture and as a file. (§8) after: Sync clipboard images
   Use the picture that the host's Snipping Tool puts on the clipboard, sent as lossless PNG and not taken from the video.
   A path on the host means nothing on the client. So the client saves the PNG in the same temporary folder as small copied files and puts both the picture and that file on its clipboard. It then pastes into chats and documents as a picture, into folders as a file, and into a terminal as a path that works.
   Treat a picture as a screenshot only when it comes from the Snipping Tool. Other copied pictures stay ordinary pictures. Try it in the owner's usual programs, since each chooses between picture and file itself.
