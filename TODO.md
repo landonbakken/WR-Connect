@@ -2,7 +2,7 @@
 
 WR-Connect, a personal remote desktop: a Windows host and a client for Windows and Ubuntu, over Tailscale. The full plan, including the owner's setup and decisions, is in [docs/PLAN.md](docs/PLAN.md); `§` numbers below point to its sections. Finished items are deleted from this file, so the plan is where the full spec stays.
 
-**Status: the owner approved starting M0 on 2026-12-24.** Later sections still wait for the owner test before them.
+**Status:** M0 is built and released. The owner let M1 start on 2026-12-25, before the restart and proof on the host, which are still to be done. Later sections wait for the owner test before them.
 
 **Tags:** `[design]` needs the owner's approval on a choice first. `[alone]` can't run beside other work. `after:` needs that item merged first. `(?)` is unclear; the text holds the best guess.
 
@@ -43,7 +43,6 @@ The owner approved this design on 2026-12-24 (§3, §10): a small keeper service
   Designed in `crates/update/src/contract.rs`. Until it exists, a keeper fix or new signing keys need an installer run on the host.
 - Set up building on Ubuntu, and install what SDL3 and FFmpeg need on both OSes, after the owner agrees. Done when an empty project builds on Ubuntu.
   Moved here from M0 by the owner. WSL on the laptop has no Linux distribution; the other choice is the owner's Ubuntu computer.
-- Add `crates/protocol` and `crates/client` to the workspace. Done when the client builds on Windows and Ubuntu. `[alone]` after: Set up building on Ubuntu
 - Define the message types and handshake in `crates/protocol`, with round-trip and malformed-message tests. `[design]` after: Add `crates/protocol`
   Control: reliable stream (handshake, settings, keyframe requests, stats). Input: reliable stream, highest priority, queued absolute mouse moves coalesced. Video and sound: datagrams. Cursor shape and state: reliable stream. Clipboard: reliable stream, lowest priority, never delays input. The version check comes right after the host key check, in a fixed format that never changes.
 - Add video packetizing to `crates/protocol`, with tests for lost, duplicated and reordered packets. after: Define the message types

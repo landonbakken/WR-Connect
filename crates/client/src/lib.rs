@@ -4,4 +4,5 @@
 
 pub mod decode;
 pub mod letterbox;
+pub mod picture;
 pub mod window;
