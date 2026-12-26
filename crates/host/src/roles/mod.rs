@@ -7,6 +7,7 @@ pub mod agent;
 pub mod desktop;
 #[cfg(windows)]
 pub mod leftovers;
+#[cfg(windows)]
 pub mod log;
 pub mod main_loop;
 pub mod network;

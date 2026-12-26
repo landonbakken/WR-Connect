@@ -9,6 +9,11 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, SyncSender};
 use std::thread::{Builder, JoinHandle};
 
+use windows::Win32::System::SystemInformation::GetLocalTime;
+use wr_connect_update::layout::Layout;
+
+use crate::key;
+
 /// The file is renamed to [`OLD_LOG_FILE`] when it reaches this size, so both together stay under
 /// about twice as much.
 pub const MAX_LOG_BYTES: u64 = 512 * 1024;
@@ -75,33 +80,22 @@ impl Once {
     }
 }
 
-#[cfg(windows)]
-pub use windows_only::{local_time, logs_folder};
+/// The same folder as the keeper's log, or the keeper's spare one if somebody else made the
+/// data folder.
+pub fn logs_folder(layout: &Layout) -> PathBuf {
+    let folder = match key::data_folder(layout) {
+        Ok(data) => data.join("logs"),
+        Err(_) => layout.program_folder.join(r"data\logs"),
+    };
+    let _ = fs::create_dir_all(&folder);
+    folder
+}
 
-#[cfg(windows)]
-mod windows_only {
-    use super::{PathBuf, fs};
-    use crate::key;
-    use windows::Win32::System::SystemInformation::GetLocalTime;
-    use wr_connect_update::layout::Layout;
-
-    /// The same folder as the keeper's log, or the keeper's spare one if somebody else made the
-    /// data folder.
-    pub fn logs_folder(layout: &Layout) -> PathBuf {
-        let folder = match key::data_folder(layout) {
-            Ok(data) => data.join("logs"),
-            Err(_) => layout.program_folder.join(r"data\logs"),
-        };
-        let _ = fs::create_dir_all(&folder);
-        folder
-    }
-
-    pub fn local_time() -> String {
-        // SAFETY: no arguments.
-        let t = unsafe { GetLocalTime() };
-        format!(
-            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-            t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
-        )
-    }
+pub fn local_time() -> String {
+    // SAFETY: no arguments.
+    let t = unsafe { GetLocalTime() };
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
+    )
 }

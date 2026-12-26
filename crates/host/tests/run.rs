@@ -1,4 +1,5 @@
 //! The keeper's messages through real pipes, without any roles. Only `run` is started, never another command.
+#![cfg(windows)]
 
 use std::io::{self, Write};
 use std::process::{Child, Command, Stdio};

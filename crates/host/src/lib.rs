@@ -13,6 +13,7 @@ pub mod key;
 pub mod link;
 pub mod proof_steps;
 pub mod roles;
+#[cfg(windows)]
 pub mod run;
 pub mod security;
 pub mod smart_app_control;

@@ -1,4 +1,5 @@
 //! The log file's limit, and that a slow disk holds up nobody.
+#![cfg(windows)]
 
 use std::fs;
 use std::sync::mpsc;
