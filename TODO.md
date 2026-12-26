@@ -43,8 +43,6 @@ The owner approved this design on 2026-12-24 (§3, §10): a small keeper service
   Designed in `crates/update/src/contract.rs`. Until it exists, a keeper fix or new signing keys need an installer run on the host.
 - Set up building on Ubuntu, and install what SDL3 and FFmpeg need on both OSes, after the owner agrees. Done when an empty project builds on Ubuntu.
   Moved here from M0 by the owner. WSL on the laptop has no Linux distribution; the other choice is the owner's Ubuntu computer.
-- Define the message types and handshake in `crates/protocol`, with round-trip and malformed-message tests. `[design]` after: Add `crates/protocol`
-  Control: reliable stream (handshake, settings, keyframe requests, stats). Input: reliable stream, highest priority, queued absolute mouse moves coalesced. Video and sound: datagrams. Cursor shape and state: reliable stream. Clipboard: reliable stream, lowest priority, never delays input. The version check comes right after the host key check, in a fixed format that never changes.
 - Add video packetizing to `crates/protocol`, with tests for lost, duplicated and reordered packets. after: Define the message types
   Header: frame ID, packet index, packet count, flags, capture timestamp. Read the maximum datagram size from QUIC at runtime (Tailscale normally has a 1280-byte MTU) and never rely on IP fragmentation. Drop late frames, never queue them. Discard incomplete frames once newer ones arrive, then send a rate-limited keyframe request.
 - Add fuzz targets for every network parser in `crates/protocol`. Done when a short fuzz run finds no panic. after: Add video packetizing
