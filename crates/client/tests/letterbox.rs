@@ -141,3 +141,31 @@ fn every_pixel_round_trips() {
         }
     }
 }
+
+/// The host takes pixel `position * width / 65536`, rounded down.
+#[test]
+fn the_host_finds_every_pixel() {
+    let map = plain(HD, HD);
+    for x in 0..HD.0 {
+        let (place, _) = map.to_host(x as f32, 0.0).unwrap();
+        assert_eq!(u32::from(place) * HD.0 / 65536, x);
+    }
+    for y in 0..HD.1 {
+        let (_, place) = map.to_host(0.0, y as f32).unwrap();
+        assert_eq!(u32::from(place) * HD.1 / 65536, y);
+    }
+}
+
+#[test]
+fn a_scaled_window_gives_the_pixel_that_is_drawn_under_the_mouse() {
+    for width in [640_u32, 1280, 2560, 3840] {
+        let height = width * 9 / 16;
+        let map = plain((width, height), HD);
+        // The first and last are the picture's first and last, to keep the corners.
+        for x in 1..width - 1 {
+            let (place, _) = map.to_host(x as f32, 0.0).unwrap();
+            let drawn = (2 * x + 1) * HD.0 / (2 * width);
+            assert_eq!(u32::from(place) * HD.0 / 65536, drawn, "{width} {x}");
+        }
+    }
+}
