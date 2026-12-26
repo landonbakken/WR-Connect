@@ -15,4 +15,4 @@ Plain `cargo build` and `cargo test` cover everything except the client. The cli
 - **Windows:** `powershell -ExecutionPolicy Bypass -File crates\client\fetch-libraries.ps1`
 - **Ubuntu:** `sudo apt install libsdl3-dev`, then `sh crates/client/fetch-libraries.sh`
 
-Then `cargo run -p wr-connect-client` starts the client, and `cargo test --workspace` tests everything.
+Then `cargo run -p wr-connect-client -- --help` says how to start the client, and `cargo test --workspace` tests everything.
