@@ -36,8 +36,10 @@ These are standing rules, not tasks.
 
 Windows client first. Ubuntu follows in Stage 4, so keep code that depends on the OS in its own files.
 
-Everything is built and passes the automatic tests, but none of it has been used between two computers yet.
+Everything is built, but none of it has been used between two computers yet. One automatic test fails about once in six runs, which is the first item below.
 
+- Keep the host's pointer from lagging on a very slow link while something is copied. Done when `a_megabyte_hardly_shows` in `crates/net/src/tests/clipboard.rs` passes 60 times in a row.
+  At 1 Mbps with 1 MB of text going both ways, the latest pointer update of a run was 163 to 389 ms late, against 125 to 140 ms without a copy. The test allows 150 ms more than without. Input, sound and video stay within their limits, and so does everything at 4 and 20 Mbps. The cause is not known yet. Fix it in the code if possible, rather than only raising the limit.
 - Owner try-out, then stop. It needs a release first, because the host and client must match.
   Sound: a video plays cleanly and in time for several minutes; headphones unplugged or switched; the laptop asleep and awake; the host muted.
   Hotkeys: with immersive mode on, Alt+Tab, Alt+Shift+Tab, Alt+Esc, Alt+F4, Win alone and with Tab, D, E, R, V, arrows and Shift+S, Ctrl+Esc, Ctrl+Shift+Esc and Print Screen act on the host only; with it off, on the client only. Ctrl+Shift+I always toggles and leaves no key stuck.
