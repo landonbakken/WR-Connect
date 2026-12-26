@@ -12,12 +12,12 @@ use std::time::{Duration, Instant};
 
 use sdl3::Sdl;
 use sdl3::event::{Event, WindowEvent};
-use sdl3::keyboard::{Mod, Scancode};
 use wr_connect_net::{Client, ClientEvent, ClientEvents, Connected, Ended, Video};
 use wr_connect_protocol::messages::InputQueue;
 
 use crate::cursor::CursorSender;
 use crate::decode::{Decoder, SoftwareDecoder};
+use crate::immersive::{MESSAGE_TIME, is_toggle, message};
 use crate::input::Controls;
 use crate::stats::{Report, Stats};
 use crate::window::{PictureSender, Window};
@@ -34,8 +34,12 @@ const MOST_EVENTS: u32 = 1000;
 const KEYFRAMES_TRIED: u32 = 3;
 
 pub struct Options<'a> {
-    /// Send no input at all.
+    /// Send no input at all, and never use immersive mode.
     pub view_only: bool,
+    /// Whether to start in immersive mode.
+    pub immersive: bool,
+    /// Called when the user turns immersive mode on or off.
+    pub immersive_changed: &'a mut dyn FnMut(bool),
     /// How often to report statistics, and to whom. There is a last report at the end.
     pub stats: Option<(Duration, &'a mut dyn FnMut(Report))>,
 }
@@ -79,6 +83,8 @@ pub fn run(sdl: &Sdl, connected: Connected, mut options: Options) -> Result<End,
         });
         scope.spawn(move || read_events(events, &cursors, stats, &tell));
         let end = show(&mut window, title, &client, &ended, stats, &mut options);
+        // What follows may take a while, and nothing handles keys then.
+        window.let_go();
         if let Some((_, report)) = options.stats {
             report(stats.report(Instant::now(), window.shown()));
         }
@@ -225,6 +231,9 @@ fn show(
     if !window.sdl_window().has_input_focus() {
         controls.focus(false, &mut queue);
     }
+    if options.immersive && !view_only {
+        set_immersive(true, window, &mut controls, &mut queue)?;
+    }
     let mut waiting = true;
     let mut reported = now;
     let end = 'session: loop {
@@ -248,14 +257,25 @@ fn show(
             report(stats.report(now, window.shown()));
         }
 
+        window.expire_message(now)?;
         let mut timeout = controls.next_heartbeat().saturating_duration_since(now);
+        if let Some(end) = window.message_end() {
+            timeout = timeout.min(end.saturating_duration_since(now));
+        }
         // Everything that is waiting goes first, so that a heartbeat never names a key whose
         // release is still queued, as after the system has held up this loop.
         for _ in 0..MOST_EVENTS {
             match window.wait(timeout) {
                 Ok(None) => {}
                 Ok(Some(event)) if closes(&event) => break 'session Ok(End::Closed),
-                Ok(Some(event)) if is_alt_f4(&event) => {}
+                Ok(Some(event)) if !view_only && is_toggle(&event) => {
+                    let on = !controls.immersive();
+                    if let Err(why) = set_immersive(on, window, &mut controls, &mut queue) {
+                        break 'session Err(why);
+                    }
+                    send(&mut queue);
+                    (options.immersive_changed)(on);
+                }
                 // Nobody should type into a screen that they cannot see.
                 Ok(Some(Event::KeyDown { .. })) if window.shown() == 0 => {}
                 Ok(Some(event)) => {
@@ -279,11 +299,24 @@ fn show(
     controls.release_all(&mut queue);
     send(&mut queue);
     if !view_only {
+        window.let_go();
         // Closing the connection throws away whatever has not arrived yet.
         let time = client.round_trip() * 2 + Duration::from_millis(50);
         thread::sleep(time.min(LAST_INPUT));
     }
     end
+}
+
+/// The I of the hotkey is never sent. Its Ctrl and Shift were, and are released with the rest.
+fn set_immersive(
+    on: bool,
+    window: &mut Window,
+    controls: &mut Controls,
+    queue: &mut InputQueue,
+) -> Result<(), String> {
+    controls.set_immersive(on, queue);
+    window.set_immersive(on);
+    window.show_message(message(on), Instant::now() + MESSAGE_TIME)
 }
 
 fn closes(event: &Event) -> bool {
@@ -294,18 +327,5 @@ fn closes(event: &Event) -> bool {
                 win_event: WindowEvent::CloseRequested,
                 ..
             }
-    )
-}
-
-/// SDL closes this window for it, but also reports the key. The host must not get that, or it
-/// would close a program there too.
-fn is_alt_f4(event: &Event) -> bool {
-    matches!(
-        event,
-        Event::KeyDown {
-            scancode: Some(Scancode::F4),
-            keymod,
-            ..
-        } if keymod.intersects(Mod::LALTMOD | Mod::RALTMOD)
     )
 }

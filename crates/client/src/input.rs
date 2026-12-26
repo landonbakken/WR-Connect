@@ -6,12 +6,13 @@
 use std::time::{Duration, Instant};
 
 use sdl3::event::{Event, WindowEvent};
-use sdl3::keyboard::Scancode;
+use sdl3::keyboard::{Mod, Scancode};
 use sdl3::mouse::MouseButton;
 use wr_connect_protocol::messages::{
     Button, FIRST_KEY, Input, InputQueue, Key, LAST_KEY, MAX_HELD_KEYS, MAX_SCROLL,
 };
 
+use crate::immersive::stays_here;
 use crate::letterbox::Letterbox;
 
 /// How often the host is told what is held. It releases everything after one second without
@@ -66,17 +67,30 @@ pub struct Controls {
     // What the host has been told is down, and not yet told is up.
     keys: Vec<Key>,
     buttons: Vec<Button>,
+    /// While immersive mode is off: an Alt that is down, and modifiers pressed after it, that the
+    /// host has not been told about.
+    waiting: Vec<Key>,
+    immersive: bool,
     /// Scrolling not yet sent, sideways and up.
     scroll: (f64, f64),
     focused: bool,
     heartbeat_at: Instant,
 }
 
+const ALTS: [Key; 2] = [Key::Board(0xE2), Key::Board(0xE6)];
+
+fn is_modifier(key: Key) -> bool {
+    matches!(key, Key::Board(0xE0..=0xE7))
+}
+
 impl Controls {
+    /// Immersive mode starts off.
     pub fn new(now: Instant) -> Self {
         Self {
             keys: Vec::new(),
             buttons: Vec::new(),
+            waiting: Vec::new(),
+            immersive: false,
             scroll: (0.0, 0.0),
             focused: true,
             heartbeat_at: now,
@@ -88,9 +102,10 @@ impl Controls {
         match *event {
             Event::KeyDown {
                 scancode: Some(scancode),
+                keymod,
                 repeat,
                 ..
-            } => self.key(scancode, true, repeat, queue),
+            } => self.press(scancode, keymod, repeat, queue),
             Event::KeyUp {
                 scancode: Some(scancode),
                 ..
@@ -133,6 +148,36 @@ impl Controls {
         }
     }
 
+    pub fn immersive(&self) -> bool {
+        self.immersive
+    }
+
+    /// Everything is released on the host. A key that is still down here does nothing there until
+    /// it is pressed again.
+    pub fn set_immersive(&mut self, on: bool, queue: &mut InputQueue) {
+        self.immersive = on;
+        self.release_all(queue);
+    }
+
+    fn press(&mut self, scancode: Scancode, keymod: Mod, repeat: bool, queue: &mut InputQueue) {
+        if !self.immersive && stays_here(scancode, keymod) {
+            // The Alt was part of it.
+            self.waiting.clear();
+        } else {
+            self.key(scancode, true, repeat, queue);
+        }
+    }
+
+    /// Tells the host about the modifiers that were kept waiting.
+    fn send_waiting(&mut self, queue: &mut InputQueue) {
+        for key in self.waiting.drain(..) {
+            self.keys.push(key);
+            queue.push(Input::Key { key, down: true });
+        }
+    }
+
+    /// While immersive mode is off, Alt waits for what comes next. Alone, as before an Alt+Tab
+    /// that stays here, it would open a menu on the host.
     pub fn key(&mut self, scancode: Scancode, down: bool, repeat: bool, queue: &mut InputQueue) {
         let Some(key) = key_for(scancode) else {
             return;
@@ -141,14 +186,25 @@ impl Controls {
         if down {
             // A repeat of a key that is not held is left over from before the window lost focus.
             // A key past the most a heartbeat names would be released by the next one.
-            if !self.focused || (!held && (repeat || self.keys.len() >= MAX_HELD_KEYS)) {
+            let count = self.keys.len() + self.waiting.len();
+            if !self.focused || (!held && (repeat || count >= MAX_HELD_KEYS)) {
                 return;
             }
+            let waits = ALTS.contains(&key) || (is_modifier(key) && !self.waiting.is_empty());
+            if !held && !self.immersive && waits {
+                if !self.waiting.contains(&key) {
+                    self.waiting.push(key);
+                }
+                return;
+            }
+            self.send_waiting(queue);
             if !held {
                 self.keys.push(key);
             }
         } else {
-            if !held {
+            if self.waiting.contains(&key) {
+                self.send_waiting(queue);
+            } else if !held {
                 return;
             }
             self.keys.retain(|other| *other != key);
@@ -187,6 +243,7 @@ impl Controls {
             if !self.focused || held || !on_picture {
                 return;
             }
+            self.send_waiting(queue);
             // So the click lands where it was made.
             self.mouse_move(at, map, queue);
             self.buttons.push(button);
@@ -215,6 +272,7 @@ impl Controls {
         let x = steps(&mut self.scroll.0, notches.0);
         let y = steps(&mut self.scroll.1, notches.1);
         if (x, y) != (0, 0) {
+            self.send_waiting(queue);
             self.mouse_move(at, map, queue);
             queue.push(Input::Scroll { x, y });
         }
@@ -231,6 +289,7 @@ impl Controls {
     pub fn release_all(&mut self, queue: &mut InputQueue) {
         self.keys.clear();
         self.buttons.clear();
+        self.waiting.clear();
         self.scroll = (0.0, 0.0);
         queue.push(Input::ReleaseAll);
     }
