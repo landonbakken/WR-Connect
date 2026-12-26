@@ -1,6 +1,6 @@
 //! The supervisor's connection to the real PC.
 
-use super::child::{Child, start_host};
+use super::child::start_host;
 use crate::log::Log;
 use crate::supervisor::{Event, World};
 use crate::update::{self, Fetch, Verify};
@@ -16,6 +16,7 @@ use wr_connect_update::Outcome;
 use wr_connect_update::contract::{self, ToHost, send};
 use wr_connect_update::layout::Layout;
 use wr_connect_update::state::State;
+use wr_connect_winproc::Child;
 
 /// Lets another thread stop the supervisor.
 #[derive(Clone)]

@@ -701,6 +701,7 @@ dependencies = [
  "windows",
  "wr-connect-protocol",
  "wr-connect-update",
+ "wr-connect-winproc",
 ]
 
 [[package]]
@@ -711,6 +712,7 @@ dependencies = [
  "serde_json",
  "windows",
  "wr-connect-update",
+ "wr-connect-winproc",
 ]
 
 [[package]]
@@ -744,6 +746,14 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "wr-connect-winproc"
+version = "0.1.1"
+dependencies = [
+ "windows",
+ "wr-connect-update",
 ]
 
 [[package]]

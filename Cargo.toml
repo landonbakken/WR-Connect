@@ -1,9 +1,9 @@
 [workspace]
 resolver = "3"
-members = ["crates/client", "crates/host", "crates/keeper", "crates/protocol", "crates/release", "crates/update"]
+members = ["crates/client", "crates/host", "crates/keeper", "crates/protocol", "crates/release", "crates/update", "crates/winproc"]
 # Everything except the client, which does not build until its libraries are fetched.
 # `--workspace` includes it.
-default-members = ["crates/host", "crates/keeper", "crates/protocol", "crates/release", "crates/update"]
+default-members = ["crates/host", "crates/keeper", "crates/protocol", "crates/release", "crates/update", "crates/winproc"]
 # The M0 proof is a separate throwaway program with its own Cargo.lock.
 exclude = ["proof"]
 
@@ -15,6 +15,7 @@ publish = false
 
 [workspace.dependencies]
 wr-connect-update = { path = "crates/update" }
+wr-connect-winproc = { path = "crates/winproc" }
 minisign = "0.11.0"
 minisign-verify = "0.3.2"
 serde = { version = "1.0.230", features = ["derive"] }
@@ -53,6 +54,7 @@ features = [
     "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
     "Win32_System_Services",
+    "Win32_System_StationsAndDesktops",
     "Win32_System_SystemInformation",
     "Win32_System_SystemServices",
     "Win32_System_Threading",
