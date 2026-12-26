@@ -1,1 +1,261 @@
-//! The input, control and cursor messages.
+//! The input, control and cursor messages, and the client's queue of input waiting to be sent.
+//!
+//! Types that hold keys or keystrokes have no `Debug`, so they cannot end up in a log.
+
+use std::collections::VecDeque;
+
+use serde::{Deserialize, Serialize};
+
+use crate::framing::{Error, Message};
+
+/// The keyboard usages accepted, from the USB HID keyboard page (0x07). SDL scancodes are the
+/// same numbers.
+pub const FIRST_KEY: u8 = 0x04;
+pub const LAST_KEY: u8 = 0xE7;
+/// The most keys a heartbeat names.
+pub const MAX_HELD_KEYS: usize = 32;
+/// The most one scroll message moves, either way. One notch of a wheel is 120.
+pub const MAX_SCROLL: i16 = 120 * 100;
+/// The range of the video bitrate limit, in kilobits each second.
+pub const MIN_BITRATE_KBPS: u32 = 2_000;
+pub const MAX_BITRATE_KBPS: u32 = 40_000;
+/// The longest a time in the statistics can be, in microseconds.
+pub const MAX_STAT_US: u32 = 10_000_000;
+/// The widest and tallest cursor shape, in pixels.
+pub const MAX_CURSOR: u16 = 256;
+/// The largest video picture, which the cursor's place is measured on.
+pub const MAX_WIDTH: i16 = 1920;
+pub const MAX_HEIGHT: i16 = 1080;
+
+fn in_range(ok: bool) -> Result<(), Error> {
+    if ok { Ok(()) } else { Err(Error::OutOfRange) }
+}
+
+/// A key by its position on the keyboard. The host's layout decides the character.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Key {
+    /// A usage from the keyboard page. Volume and mute are on it too.
+    Board(u8),
+    /// The media keys, which HID keeps on another page.
+    PlayPause,
+    Stop,
+    NextTrack,
+    PreviousTrack,
+}
+
+impl Key {
+    pub fn check(self) -> Result<(), Error> {
+        match self {
+            Self::Board(usage) => in_range((FIRST_KEY..=LAST_KEY).contains(&usage)),
+            _ => Ok(()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Button {
+    Left,
+    Right,
+    Middle,
+    Back,
+    Forward,
+}
+
+/// What the client sends on the input stream.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Input {
+    Key {
+        key: Key,
+        down: bool,
+    },
+    /// A place on the host's picture: 0 is the left or top edge, 65535 the right or bottom one.
+    MouseMove {
+        x: u16,
+        y: u16,
+    },
+    Button {
+        button: Button,
+        down: bool,
+    },
+    /// In 120ths of a notch. Positive is right and up (away from the user).
+    Scroll {
+        x: i16,
+        y: i16,
+    },
+    ReleaseAll,
+    /// Sent all the time, with everything that is held right now.
+    Heartbeat {
+        keys: Vec<Key>,
+        buttons: Vec<Button>,
+    },
+}
+
+impl Message for Input {
+    const LIMIT: usize = 1024;
+
+    fn check(&self) -> Result<(), Error> {
+        match self {
+            Self::Key { key, .. } => key.check(),
+            Self::Scroll { x, y } => {
+                let range = -MAX_SCROLL..=MAX_SCROLL;
+                in_range(range.contains(x) && range.contains(y))
+            }
+            Self::Heartbeat { keys, buttons } => {
+                // There are five buttons, so a longer list repeats one.
+                in_range(keys.len() <= MAX_HELD_KEYS && buttons.len() <= 5)?;
+                keys.iter().try_for_each(|key| key.check())
+            }
+            Self::MouseMove { .. } | Self::Button { .. } | Self::ReleaseAll => Ok(()),
+        }
+    }
+}
+
+/// What the client sends on the control stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClientControl {
+    Settings {
+        /// The most video to send, in kilobits each second.
+        bitrate_kbps: u32,
+    },
+    KeyframeRequest,
+}
+
+impl Message for ClientControl {
+    const LIMIT: usize = 4 * 1024;
+
+    fn check(&self) -> Result<(), Error> {
+        match self {
+            Self::Settings { bitrate_kbps } => {
+                in_range((MIN_BITRATE_KBPS..=MAX_BITRATE_KBPS).contains(bitrate_kbps))
+            }
+            Self::KeyframeRequest => Ok(()),
+        }
+    }
+}
+
+/// What the host sends on the control stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HostControl {
+    /// Sent all the time, so a still screen is not taken for a dead connection.
+    Heartbeat {
+        /// The newest video frame sent, if any has been.
+        last_frame: Option<u32>,
+    },
+    /// What only the host knows about the video.
+    Stats {
+        /// How long a frame takes to encode, in microseconds.
+        encode_us: u32,
+    },
+}
+
+impl Message for HostControl {
+    const LIMIT: usize = 4 * 1024;
+
+    fn check(&self) -> Result<(), Error> {
+        match self {
+            Self::Heartbeat { .. } => Ok(()),
+            Self::Stats { encode_us } => in_range(*encode_us <= MAX_STAT_US),
+        }
+    }
+}
+
+/// What the host sends on the cursor stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Cursor {
+    Shape(CursorShape),
+    /// Where the top-left corner of the shape is (not the hot spot), in pixels of the video
+    /// picture. `None` while the cursor is hidden.
+    Place(Option<Place>),
+}
+
+impl Message for Cursor {
+    const LIMIT: usize = 300 * 1024;
+
+    fn check(&self) -> Result<(), Error> {
+        match self {
+            Self::Shape(shape) => shape.check(),
+            Self::Place(place) => place.map_or(Ok(()), Place::check),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CursorShape {
+    pub width: u16,
+    pub height: u16,
+    /// The pixel of the shape that points, counted from its top-left corner.
+    pub hot_x: u16,
+    pub hot_y: u16,
+    /// Rows from the top, four bytes a pixel: red, green, blue, alpha.
+    pub rgba: Vec<u8>,
+}
+
+impl CursorShape {
+    pub fn check(&self) -> Result<(), Error> {
+        let sides = 1..=MAX_CURSOR;
+        in_range(sides.contains(&self.width) && sides.contains(&self.height))?;
+        in_range(self.hot_x < self.width && self.hot_y < self.height)?;
+        in_range(self.rgba.len() == usize::from(self.width) * usize::from(self.height) * 4)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Place {
+    pub x: i16,
+    pub y: i16,
+}
+
+impl Place {
+    /// The corner can be left of or above the picture, by up to the size of a shape.
+    pub fn check(self) -> Result<(), Error> {
+        let low = -(MAX_CURSOR as i16);
+        in_range((low..=MAX_WIDTH).contains(&self.x) && (low..=MAX_HEIGHT).contains(&self.y))
+    }
+}
+
+/// The most input that waits to be sent.
+pub const INPUT_QUEUE: usize = 256;
+
+/// The client's input that has not been written to the stream yet, oldest first.
+///
+/// A mouse move replaces a move that is last in line, so a slow link gets the newest place and no
+/// move ever passes a key, button, scroll or release-all.
+///
+/// The queue only fills if the link has stalled. Then everything waiting is thrown away and a
+/// release-all goes first, so a release that was thrown away cannot leave anything stuck. The
+/// newest mouse place is kept, so later clicks land where they should, and the next heartbeat
+/// presses again whatever is still held.
+#[derive(Default)]
+pub struct InputQueue {
+    waiting: VecDeque<Input>,
+}
+
+impl InputQueue {
+    pub fn push(&mut self, input: Input) {
+        if matches!(input, Input::MouseMove { .. })
+            && let Some(last @ Input::MouseMove { .. }) = self.waiting.back_mut()
+        {
+            *last = input;
+            return;
+        }
+        if self.waiting.len() >= INPUT_QUEUE {
+            let place = self
+                .waiting
+                .iter()
+                .rfind(|waiting| matches!(waiting, Input::MouseMove { .. }))
+                .cloned();
+            self.waiting.clear();
+            self.waiting.push_back(Input::ReleaseAll);
+            // A newer move makes the kept one useless.
+            if !matches!(input, Input::MouseMove { .. }) {
+                self.waiting.extend(place);
+            }
+        }
+        self.waiting.push_back(input);
+    }
+
+    /// The next input to send.
+    pub fn pop(&mut self) -> Option<Input> {
+        self.waiting.pop_front()
+    }
+}
