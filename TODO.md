@@ -45,18 +45,10 @@ The owner approved this design on 2026-12-24 (§3, §10): a small keeper service
   Moved here from M0 by the owner. WSL on the laptop has no Linux distribution; the other choice is the owner's Ubuntu computer.
 - Add fuzz targets for every network parser in `crates/protocol`. Done when a short fuzz run finds no panic.
 - Add a CI workflow: host on Windows, client on Windows and Ubuntu, with formatting, lints and tests, plus one local script that runs the same checks.
-- Build the network and agent roles on `crates/host/src/link` and `roles`, started by the host, with `wr-connect-host console` to try them without installing. Done when the install test starts, kills and restarts each role on the GitHub runner.
-  The design is in docs/PLAN.md §3. Only then does an update give the host remote control.
-  Call the finished `key`, `config`, `address` and `firewall` modules at start. If the data folder cannot be trusted or the key is refused, report it and keep running.
-  The network role must start without `user32.dll`: check what the capture and encoder DLLs bring in, and delay-load them as crates/host/build.rs does for shell32.
-- Bind the host to one configurable UDP port on the Tailscale interface only, found with `tailscale ip -4` or by interface address, with LAN access as an explicit setting.
-  If Tailscale is not running, wait, retry and report why. The client accepts an IP address or a MagicDNS name.
-- Add packet loss to the statistics that the client prints with `--stats`. Done when growing delay would be visible. after: Connect the client
-- Stop sending video when the screen is unchanged, apart from a few extra frames after motion so text sharpens, and send a heartbeat so a still screen is not seen as a dead connection. after: Encode H.264
-- Connect the client: network, decoder, window, cursor and input in one program, reading the host key from a file. Done when this laptop shows its own screen in a client window through `wr-connect-host console`.
-  The parts are built and tested apart. Always show the newest picture, with at most one waiting. Send release-all on focus loss, and heartbeats with the held keys.
-  For the owner test: Right Ctrl, Right Alt/AltGr, Print Screen, Pause, numpad, arrow and media keys, both side buttons, both scroll directions, drags that leave the window, display scaling, and whether the picture freezes while the window is dragged.
+- Add packet loss to the statistics that the client prints with `--stats`. Done when growing delay would be visible.
+- Find out why video slowed after about 15 seconds when host and client ran on the laptop together: from 60 pictures a second and 15 ms delay to 35-45 and 33 ms. Done when the cause is known, and fixed if it is ours.
 - Owner test, then stop: hand over exact build, run and test instructions.
+  Keys and mouse to try: Right Ctrl, Right Alt/AltGr, Print Screen, Pause, numpad, arrow and media keys, both side buttons, both scroll directions, drags that leave the window, display scaling, and whether the picture freezes while the window is dragged.
   Include what could not be tested without the host: capture coming back after a resolution change, HDR on and off, display sleep, UAC and lock, and hardware encoding on its graphics card.
   Done when the owner can use the host from Windows and Ubuntu clients over Tailscale for 15 minutes with no crash, growing delay or stuck keys.
 
