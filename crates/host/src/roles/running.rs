@@ -1,4 +1,4 @@
-//! The running network and agent roles, as main holds them. Nothing here ever waits on main's
+//! The running network, agent and helper roles, as main holds them. Nothing here ever waits on main's
 //! thread: starting, ending, writing and reading each have threads of their own.
 
 use std::io::{self, Read, Write};
@@ -15,18 +15,20 @@ use wr_connect_winproc::{Child, Process};
 use super::leftovers;
 use super::log::Log;
 use super::main_loop::{Action, Event};
-use super::start::{self, Agent, AgentWords, Mode};
+use super::start::{self, Agent, LinkWords, Mode};
 use super::watch::SharedKey;
-use crate::link::messages::{MainToAgent, MainToNetwork};
+use crate::link::messages::{MainToAgent, MainToHelper, MainToNetwork};
 use crate::link::{Receiver, Sender, pipes};
 
 /// Messages that may wait for a role. More means that it does not read them.
 const WAITING: usize = 1024;
-/// How long a new agent has to open its pipes. Less than main waits for its first message.
+/// How long a new agent or helper has to open its pipes. Less than main waits for its first message.
 const CONNECT_WITHIN: Duration = Duration::from_secs(10);
 /// How long a process may take to end after its pipe was closed, before the log says that it did
 /// not.
 const EXIT_WITHIN: Duration = Duration::from_secs(1);
+/// The exit code (`DBG_TERMINATE_PROCESS`) of a program that Windows ends at sign-out.
+const SIGNED_OUT: u32 = 0x4001_0004;
 
 /// Why a role is not started while its last process is there. Another one would hang as well.
 const STUCK: &str = "Windows cannot end the last one. If this stays so, restart the PC.";
@@ -36,11 +38,13 @@ const STUCK: &str = "Windows cannot end the last one. If this stays so, restart 
 pub struct Programs {
     pub network: PathBuf,
     pub agent: PathBuf,
+    pub helper: PathBuf,
 }
 
 pub struct Roles {
     network: Role<SocketAddr, MainToNetwork>,
     agent: Role<u32, MainToAgent>,
+    helper: Role<u32, MainToHelper>,
 }
 
 impl Roles {
@@ -51,7 +55,11 @@ impl Roles {
         tell: &SyncSender<Event>,
         log: Log,
     ) -> io::Result<Self> {
-        let Programs { network, agent } = programs;
+        let Programs {
+            network,
+            agent,
+            helper,
+        } = programs;
         let start_network = move |address| {
             // Main gives no address before there is a key.
             let key = key.get().ok_or("There is no host key.")?;
@@ -81,13 +89,24 @@ impl Roles {
         };
         let start_agent = move |session| {
             let waiting = pipes::Waiting::new()?;
-            let words = AgentWords {
+            let words = LinkWords {
                 pipe: waiting.name().into(),
                 main: std::process::id(),
             };
             let agent = Agent::start(&agent, mode, session, &words)?;
             let link = waiting.accept(&agent, CONNECT_WITHIN);
             Ok((agent, link))
+        };
+        let start_helper = move |session| {
+            let user = mode.user(session)?.ok_or("Nobody is signed in.")?;
+            let waiting = pipes::Waiting::for_user(&user)?;
+            let words = LinkWords {
+                pipe: waiting.name().into(),
+                main: std::process::id(),
+            };
+            let helper = start::helper(&helper, mode, &user, &words)?;
+            let link = waiting.accept_helper(helper.process(), CONNECT_WITHIN);
+            Ok((helper, link))
         };
         Ok(Self {
             network: Role::new(
@@ -99,6 +118,12 @@ impl Roles {
             agent: Role::new(tell, end_leftovers, start_agent, |run, message| {
                 Event::Agent { run, message }
             })?,
+            helper: Role::new(
+                tell,
+                || {},
+                start_helper,
+                |run, message| Event::Helper { run, message },
+            )?,
         })
     }
 
@@ -107,11 +132,14 @@ impl Roles {
         match action {
             Action::StartNetwork { run, address } => self.network.start(run, address),
             Action::StartAgent { run, session } => self.agent.start(run, session),
+            Action::StartHelper { run, session } => self.helper.start(run, session),
             Action::ToNetwork(message) => return self.network.send(message),
             Action::ToAgent(message) => return self.agent.send(message),
+            Action::ToHelper(message) => return self.helper.send(message),
             Action::Kill { run } => {
                 self.network.kill(run);
                 self.agent.kill(run);
+                self.helper.kill(run);
             }
             Action::Keeper(_) | Action::Log(_) | Action::Exit => {}
         }
@@ -120,9 +148,9 @@ impl Roles {
 
     /// Waits until every process is gone, or `limit` has passed.
     pub fn finish(self, limit: Duration) {
-        let threads = vec![self.network.thread, self.agent.thread];
+        let threads = vec![self.network.thread, self.agent.thread, self.helper.thread];
         // Each thread ends after its last order.
-        drop((self.network.orders, self.agent.orders));
+        drop((self.network.orders, self.agent.orders, self.helper.orders));
         wait_for(threads, limit);
     }
 }
@@ -321,6 +349,7 @@ where
 
 fn why_it_ended(process: &Process, otherwise: &str) -> String {
     match process.wait(Some(EXIT_WITHIN)) {
+        Some(SIGNED_OUT) => "Windows ended it, as it does at sign-out.".into(),
         Some(code) => format!("It ended with code {code:#x}."),
         None => otherwise.into(),
     }

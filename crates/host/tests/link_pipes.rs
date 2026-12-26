@@ -171,7 +171,7 @@ fn a_pipe_can_be_opened_only_once() {
 fn only_this_account_may_open_the_pipes() {
     let waiting = Waiting::new().unwrap();
     for direction in ["to", "from"] {
-        let name = format!(r"\\.\pipe\wr-connect-{}-{direction}-agent", waiting.name());
+        let name = format!(r"\\.\pipe\wr-connect-{}-{direction}-role", waiting.name());
         let mut descriptor = PSECURITY_DESCRIPTOR::default();
         let mut text = PWSTR::null();
         let parts = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;

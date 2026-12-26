@@ -19,7 +19,9 @@ use wr_connect_net::START_KBPS;
 use wr_connect_update::contract::{ALIVE_EVERY, ToKeeper};
 use wr_connect_update::state::Failure;
 
-use crate::link::messages::{AgentToMain, Frame, MainToAgent, MainToNetwork, NetworkToMain};
+use crate::link::messages::{
+    AgentToMain, Frame, HelperToMain, MainToAgent, MainToHelper, MainToNetwork, NetworkToMain,
+};
 
 pub const TICK_EVERY: Duration = Duration::from_millis(250);
 /// A role that has started and sends no `Alive` for this long has hung.
@@ -50,6 +52,8 @@ pub enum Event {
     Tick,
     /// The session on the monitor, or `None` while there is none.
     Console(Option<u32>),
+    /// The session on the monitor, or `None` while nobody is signed in there.
+    User(Option<u32>),
     /// Where to listen, or `None` while Tailscale has no address.
     Address(Option<SocketAddr>),
     /// The version that the keeper rolled back, if any.
@@ -61,6 +65,10 @@ pub enum Event {
     Agent {
         run: u32,
         message: AgentToMain,
+    },
+    Helper {
+        run: u32,
+        message: HelperToMain,
     },
     /// The process ended or could not be started, or its pipe closed or carried something invalid.
     /// `why` is for the log.
@@ -85,8 +93,14 @@ pub enum Action {
         run: u32,
         session: u32,
     },
+    /// Start the user helper with the rights of the user of this session.
+    StartHelper {
+        run: u32,
+        session: u32,
+    },
     ToNetwork(MainToNetwork),
     ToAgent(MainToAgent),
+    ToHelper(MainToHelper),
     /// Close its pipes and make sure that the process is gone, if it is not already.
     Kill {
         run: u32,
@@ -99,6 +113,9 @@ pub enum Action {
 pub struct MainLoop {
     network: Role<SocketAddr>,
     agent: Role<u32>,
+    helper: Role<u32>,
+    /// The session on the monitor when somebody was last seen signed in there.
+    user: Option<u32>,
     session: Option<Session>,
     rolled_back: Option<Failure>,
     /// The number of the newest process.
@@ -170,6 +187,8 @@ impl MainLoop {
         Self {
             network: Role::new("network process", now),
             agent: Role::new("session agent", now),
+            helper: Role::new("user helper", now),
+            user: None,
             session: None,
             rolled_back: None,
             last_run: 0,
@@ -192,11 +211,13 @@ impl MainLoop {
             // The others were paused too, or their messages are still waiting to be read.
             self.network.excuse(now);
             self.agent.excuse(now);
+            self.helper.excuse(now);
         }
         self.last_event = now;
         match event {
             Event::Tick => {}
             Event::Console(session) => self.agent.wanted = session,
+            Event::User(session) => self.user = session,
             Event::Address(address) => {
                 if self.network.wanted != address {
                     // Without the address itself, which is private.
@@ -225,6 +246,11 @@ impl MainLoop {
                     self.heard_agent(message, now);
                 }
             }
+            Event::Helper { run, message } => {
+                if self.helper.running() == Some(run) {
+                    self.heard_helper(message, now);
+                }
+            }
             Event::Ended { run, why } => {
                 if self.network.ended(run, &why, now, &mut self.actions) {
                     self.end_session(now);
@@ -232,6 +258,7 @@ impl MainLoop {
                 if self.agent.ended(run, &why, now, &mut self.actions) {
                     self.agent_gone();
                 }
+                self.helper.ended(run, &why, now, &mut self.actions);
             }
             Event::Stop => self.stopping = true,
         }
@@ -298,6 +325,12 @@ impl MainLoop {
                 }
                 self.pass_to_client(MainToNetwork::Stats { encode_us })
             }
+        }
+    }
+
+    fn heard_helper(&mut self, message: HelperToMain, now: Instant) {
+        match message {
+            HelperToMain::Alive => self.helper.alive(now, &mut self.actions),
         }
     }
 
@@ -435,6 +468,10 @@ impl MainLoop {
             self.network.wanted = None;
             self.agent.wanted = None;
         }
+        // The two sessions are asked for separately. While they differ, the monitor has just changed
+        // hands, and what the last user hears or copies is no longer for the client.
+        let user = self.user.filter(|user| self.agent.wanted == Some(*user));
+        self.helper.want_afresh(user, now);
         // The network process first, so that the agent hears `End` before anything else.
         while let Some(change) = self
             .network
@@ -470,7 +507,21 @@ impl MainLoop {
                 Change::Failed => self.agent_gone(),
             }
         }
-        if self.stopping && self.network.is_down() && self.agent.is_down() {
+        while let Some(change) = self
+            .helper
+            .advance(now, &mut self.last_run, &mut self.actions)
+        {
+            match change {
+                Change::Started { run, place } => {
+                    let session = place;
+                    self.actions.push(Action::StartHelper { run, session });
+                }
+                Change::Leaving => self.actions.push(Action::ToHelper(MainToHelper::Stop)),
+                Change::Failed => {}
+            }
+        }
+        if self.stopping && self.network.is_down() && self.agent.is_down() && self.helper.is_down()
+        {
             self.exited = true;
             self.actions.push(Action::Exit);
         }
@@ -524,6 +575,18 @@ impl<P: Copy + PartialEq> Role<P> {
             next_wait: FIRST_WAIT,
             last_why: String::new(),
             news: true,
+        }
+    }
+
+    /// Changes where it should run. Failures at the last place say nothing about a new one, so it
+    /// does not have to wait for them.
+    fn want_afresh(&mut self, wanted: Option<P>, now: Instant) {
+        if self.wanted != wanted {
+            self.wanted = wanted;
+            self.next_wait = FIRST_WAIT;
+            if let State::Down { start_at } = &mut self.state {
+                *start_at = now;
+            }
         }
     }
 

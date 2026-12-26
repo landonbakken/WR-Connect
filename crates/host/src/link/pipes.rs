@@ -1,17 +1,19 @@
-//! The two named pipes between main and the session agent. They need names, because Windows cannot
-//! hand handles to a process in another session.
+//! The two named pipes between main and the session agent, and the two between main and the user
+//! helper. They need names, because Windows cannot hand handles to a process in another session.
 //!
-//! Only the account that runs main can open them, which is SYSTEM when the keeper started it. Each
-//! side also checks that the other end is the process it expects.
+//! Only the account that runs main can open them, which is SYSTEM when the keeper started it. The
+//! helper's also let in the signed-in user, for one direction each. Every program of that user could
+//! then open them, so what counts is that each side checks that the other end is the process it
+//! expects. One that is quicker than the helper only makes main start another helper.
 
 use std::io::{self, ErrorKind, Read, Write};
-use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
     ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_OPERATION_ABORTED,
-    ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, LocalFree, WAIT_OBJECT_0,
+    ERROR_PIPE_CONNECTED, GENERIC_READ, HANDLE, HLOCAL, LocalFree, WAIT_OBJECT_0,
 };
 use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -23,8 +25,8 @@ use windows::Win32::Security::{
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES,
-    FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_INBOUND, PIPE_ACCESS_OUTBOUND, ReadFile,
-    SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, WriteFile,
+    FILE_SHARE_NONE, FILE_WRITE_DATA, OPEN_EXISTING, PIPE_ACCESS_INBOUND, PIPE_ACCESS_OUTBOUND,
+    ReadFile, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, WriteFile,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -41,11 +43,19 @@ use windows::Win32::System::Threading::{
 use windows::core::{Error, HSTRING, PWSTR};
 use wr_connect_update::Outcome;
 
-use super::messages::{AgentToMain, MainToAgent};
+use wr_connect_protocol::framing::Message;
+
+use super::messages::{AgentToMain, HelperToMain, MainToAgent, MainToHelper};
 use super::{Receiver, Sender};
 
 /// How much Windows holds for a reader that is behind.
 const BUFFER: u32 = 64 * 1024;
+
+/// What the user may do with the pipe to the helper: read.
+const MAY_READ: &str = "GR";
+/// And with the pipe from it: write (`FILE_WRITE_DATA`), and what opening any file needs
+/// (`FILE_READ_ATTRIBUTES` and `SYNCHRONIZE`). `GW` would also allow making pipes of this name.
+const MAY_WRITE: &str = "0x100082";
 
 fn explain(what: &str) -> impl Fn(Error) -> String {
     move |e| format!("Failed while {what}: {e}")
@@ -64,31 +74,44 @@ unsafe fn own(handle: HANDLE) -> OwnedHandle {
     unsafe { OwnedHandle::from_raw_handle(handle.0) }
 }
 
-/// Main's ends of the pipes, before the agent has opened them.
+/// Main's ends of the pipes, before the other process has opened them.
 pub struct Waiting {
     name: String,
-    to_agent: OwnedHandle,
-    from_agent: OwnedHandle,
+    to_role: OwnedHandle,
+    from_role: OwnedHandle,
 }
 
 impl Waiting {
-    /// Makes both pipes. Do it before starting the agent.
+    /// Makes both pipes for the agent. Do it before starting it.
     pub fn new() -> Outcome<Self> {
+        let access = Access::new(None)?;
+        Self::with(&access, &access)
+    }
+
+    /// Makes both pipes for the helper, which gets the rights of `user`. Do it before starting it.
+    pub fn for_user(user: &OwnedHandle) -> Outcome<Self> {
+        let user = account(user)?;
+        Self::with(
+            &Access::new(Some((&user, MAY_READ)))?,
+            &Access::new(Some((&user, MAY_WRITE)))?,
+        )
+    }
+
+    fn with(to: &Access, from: &Access) -> Outcome<Self> {
         let mut random = [0; 16];
         // SAFETY: only fills the array.
         unsafe { ProcessPrng(&mut random) }
             .ok()
             .map_err(explain("making a random name"))?;
         let name = format!("{:032x}", u128::from_ne_bytes(random));
-        let access = OnlyThisAccount::new()?;
         Ok(Self {
-            to_agent: create(&to_agent(&name), PIPE_ACCESS_OUTBOUND, &access)?,
-            from_agent: create(&from_agent(&name), PIPE_ACCESS_INBOUND, &access)?,
+            to_role: create(&to_role(&name), PIPE_ACCESS_OUTBOUND, to)?,
+            from_role: create(&from_role(&name), PIPE_ACCESS_INBOUND, from)?,
             name,
         })
     }
 
-    /// What the agent needs for [`connect`].
+    /// What the other process needs for [`connect`] or [`connect_helper`].
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -100,16 +123,32 @@ impl Waiting {
         agent: impl AsHandle,
         limit: Duration,
     ) -> Outcome<(Sender<Pipe, MainToAgent>, Receiver<Pipe, AgentToMain>)> {
+        self.accept_role(agent.as_handle(), limit)
+    }
+
+    /// The same for the user helper.
+    pub fn accept_helper(
+        self,
+        helper: impl AsHandle,
+        limit: Duration,
+    ) -> Outcome<(Sender<Pipe, MainToHelper>, Receiver<Pipe, HelperToMain>)> {
+        self.accept_role(helper.as_handle(), limit)
+    }
+
+    fn accept_role<To: Message, From: Message>(
+        self,
+        role: BorrowedHandle,
+        limit: Duration,
+    ) -> Outcome<(Sender<Pipe, To>, Receiver<Pipe, From>)> {
         let end = Instant::now() + limit;
-        let agent = agent
-            .as_handle()
+        let role = role
             .try_clone_to_owned()
-            .map_err(|e| format!("Failed while watching the session agent: {e}"))?;
+            .map_err(|e| format!("Failed while watching the new process: {e}"))?;
         // SAFETY: valid handle.
-        let expected = unsafe { GetProcessId(raw(&agent)) };
-        let agent = Arc::new(agent);
+        let expected = unsafe { GetProcessId(raw(&role)) };
+        let role = Arc::new(role);
         let accept = |handle| {
-            let pipe = Pipe::new(handle, agent.clone())?;
+            let pipe = Pipe::new(handle, Some(role.clone()))?;
             let left = end.saturating_duration_since(Instant::now());
             // SAFETY: connecting uses no buffer.
             let connected = unsafe {
@@ -118,27 +157,27 @@ impl Waiting {
                 })
             };
             match connected {
-                // The agent was faster.
+                // The other process was faster.
                 Err(e) if e.code() == ERROR_PIPE_CONNECTED.to_hresult() => {}
                 Err(e) if e.code() == ERROR_OPERATION_ABORTED.to_hresult() => {
-                    return Err("The session agent ended or did not connect in time.".into());
+                    return Err("It ended or did not connect in time.".into());
                 }
                 result => {
-                    result.map_err(explain("waiting for the session agent"))?;
+                    result.map_err(explain("waiting for it to connect"))?;
                 }
             }
             let mut client = 0;
             // SAFETY: valid handle and out pointer.
             unsafe { GetNamedPipeClientProcessId(raw(&pipe.handle), &mut client) }
-                .map_err(explain("checking the session agent"))?;
+                .map_err(explain("checking who opened its pipe"))?;
             if client == 0 || client != expected {
-                return Err("Another program opened the session agent's pipe.".to_string());
+                return Err("Another program opened its pipe.".to_string());
             }
             Ok(pipe)
         };
         Ok((
-            Sender::new(accept(self.to_agent)?),
-            Receiver::new(accept(self.from_agent)?),
+            Sender::new(accept(self.to_role)?),
+            Receiver::new(accept(self.from_role)?),
         ))
     }
 }
@@ -153,7 +192,23 @@ pub fn connect(
         own(OpenProcess(PROCESS_SYNCHRONIZE, false, main)
             .map_err(explain("watching the main process"))?)
     };
-    let process = Arc::new(process);
+    open(name, main, Some(Arc::new(process)))
+}
+
+/// The helper's side. A user may not watch a process of SYSTEM, so this link ends only when main's
+/// ends are closed, which Windows also does when main ends. Nobody else has them.
+pub fn connect_helper(
+    name: &str,
+    main: u32,
+) -> Outcome<(Sender<Pipe, HelperToMain>, Receiver<Pipe, MainToHelper>)> {
+    open(name, main, None)
+}
+
+fn open<To: Message, From: Message>(
+    name: &str,
+    main: u32,
+    process: Option<Arc<OwnedHandle>>,
+) -> Outcome<(Sender<Pipe, To>, Receiver<Pipe, From>)> {
     let open = |path: HSTRING, access| {
         // The last flags keep a false server from acting with this process's rights.
         let flags = FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
@@ -179,8 +234,8 @@ pub fn connect(
         }
         Pipe::new(handle, process.clone())
     };
-    let receiver = open(to_agent(name), GENERIC_READ.0)?;
-    let sender = open(from_agent(name), GENERIC_WRITE.0)?;
+    let receiver = open(to_role(name), GENERIC_READ.0)?;
+    let sender = open(from_role(name), FILE_WRITE_DATA.0)?;
     Ok((Sender::new(sender), Receiver::new(receiver)))
 }
 
@@ -202,19 +257,19 @@ pub fn parent() -> Outcome<u32> {
     Ok(entry.th32ParentProcessID)
 }
 
-fn to_agent(name: &str) -> HSTRING {
-    format!(r"\\.\pipe\wr-connect-{name}-to-agent").into()
+fn to_role(name: &str) -> HSTRING {
+    format!(r"\\.\pipe\wr-connect-{name}-to-role").into()
 }
 
-fn from_agent(name: &str) -> HSTRING {
-    format!(r"\\.\pipe\wr-connect-{name}-from-agent").into()
+fn from_role(name: &str) -> HSTRING {
+    format!(r"\\.\pipe\wr-connect-{name}-from-role").into()
 }
 
 /// Makes a pipe that one program on this PC can open once. Fails if the name is taken.
 fn create(
     path: &HSTRING,
     direction: FILE_FLAGS_AND_ATTRIBUTES,
-    access: &OnlyThisAccount,
+    access: &Access,
 ) -> Outcome<OwnedHandle> {
     let attributes = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -240,39 +295,56 @@ fn create(
     }
 }
 
-/// Permissions that let in only the account this process runs as.
-struct OnlyThisAccount(PSECURITY_DESCRIPTOR);
+/// The account of a token, as Windows writes it in permissions.
+fn account(token: &OwnedHandle) -> Outcome<String> {
+    let what = explain("finding out whose rights a program has");
+    // `usize` keeps it aligned for the structure that Windows puts at its start.
+    const ROOM: usize = size_of::<TOKEN_USER>() + SECURITY_MAX_SID_SIZE as usize;
+    let mut user = [0usize; ROOM.div_ceil(size_of::<usize>())];
+    let mut used = 0;
+    let mut text = PWSTR::null();
+    // SAFETY: valid out pointers, and the buffer's real size. On success the buffer holds the
+    // structure, whose SID points into it. Windows allocates the text, which is freed here.
+    unsafe {
+        GetTokenInformation(
+            raw(token),
+            TokenUser,
+            Some(user.as_mut_ptr().cast()),
+            size_of_val(&user) as u32,
+            &mut used,
+        )
+        .map_err(&what)?;
+        let sid = (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+        ConvertSidToStringSidW(sid, &mut text).map_err(&what)?;
+        let account = String::from_utf16_lossy(text.as_wide());
+        LocalFree(Some(HLOCAL(text.0.cast())));
+        Ok(account)
+    }
+}
 
-impl OnlyThisAccount {
-    fn new() -> Outcome<Self> {
+/// Permissions that let in the account this process runs as, and perhaps one other.
+struct Access(PSECURITY_DESCRIPTOR);
+
+impl Access {
+    /// `user` is another account and what it may do.
+    fn new(user: Option<(&str, &str)>) -> Outcome<Self> {
         let what = explain("preparing a pipe's permissions");
-        // `usize` keeps it aligned for the structure that Windows puts at its start.
-        const ROOM: usize = size_of::<TOKEN_USER>() + SECURITY_MAX_SID_SIZE as usize;
-        let mut user = [0usize; ROOM.div_ceil(size_of::<usize>())];
         let mut token = HANDLE::default();
-        let mut used = 0;
-        let mut text = PWSTR::null();
-        let mut descriptor = PSECURITY_DESCRIPTOR::default();
-        // SAFETY: valid out pointers, and the buffer's real size. The token is owned at once. On
-        // success the buffer holds the structure, whose SID points into it. Windows allocates the
-        // text, which is freed here, and the descriptor, which `drop` frees.
-        unsafe {
+        // SAFETY: a valid out pointer. The token is owned at once.
+        let token = unsafe {
             OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).map_err(&what)?;
-            let token = own(token);
-            GetTokenInformation(
-                raw(&token),
-                TokenUser,
-                Some(user.as_mut_ptr().cast()),
-                size_of_val(&user) as u32,
-                &mut used,
-            )
-            .map_err(&what)?;
-            let sid = (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid;
-            ConvertSidToStringSidW(sid, &mut text).map_err(&what)?;
-            let account = String::from_utf16_lossy(text.as_wide());
-            LocalFree(Some(HLOCAL(text.0.cast())));
+            own(token)
+        };
+        let main = account(&token)?;
+        let mut text = format!("O:{main}D:P(A;;GA;;;{main})");
+        if let Some((user, rights)) = user {
+            text += &format!("(A;;{rights};;;{user})");
+        }
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: a valid out pointer. Windows allocates the descriptor, which `drop` frees.
+        unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                &HSTRING::from(format!("O:{account}D:P(A;;GA;;;{account})")),
+                &HSTRING::from(text),
                 SDDL_REVISION_1,
                 &mut descriptor,
                 None,
@@ -283,23 +355,23 @@ impl OnlyThisAccount {
     }
 }
 
-impl Drop for OnlyThisAccount {
+impl Drop for Access {
     fn drop(&mut self) {
         // SAFETY: allocated in `new` and not used after this.
         unsafe { LocalFree(Some(HLOCAL(self.0.0))) };
     }
 }
 
-/// One end of a connected pipe. Waiting on it also ends when the other process does.
+/// One end of a connected pipe. Waiting on it also ends when `other` does, the other process.
 pub struct Pipe {
     handle: OwnedHandle,
     /// Set by Windows when the operation that was started is complete.
     done: OwnedHandle,
-    other: Arc<OwnedHandle>,
+    other: Option<Arc<OwnedHandle>>,
 }
 
 impl Pipe {
-    fn new(handle: OwnedHandle, other: Arc<OwnedHandle>) -> Outcome<Self> {
+    fn new(handle: OwnedHandle, other: Option<Arc<OwnedHandle>>) -> Outcome<Self> {
         // SAFETY: no name or attributes; the handle is owned at once.
         let done = unsafe {
             own(CreateEventW(None, true, false, None).map_err(explain("preparing a pipe"))?)
@@ -336,11 +408,16 @@ impl Pipe {
             limit.as_millis().min(u128::from(INFINITE - 1)) as u32
         });
         let mut moved = 0;
+        let mut ends = [raw(&self.done); 2];
+        let mut count = 1;
+        if let Some(other) = &self.other {
+            ends[1] = raw(other);
+            count = 2;
+        }
         // SAFETY: valid handles. The structure lives until the last call returns, which waits
         // until Windows is done with it.
         unsafe {
-            let ends = [raw(&self.done), raw(&self.other)];
-            if WaitForMultipleObjects(&ends, false, limit) != WAIT_OBJECT_0 {
+            if WaitForMultipleObjects(&ends[..count], false, limit) != WAIT_OBJECT_0 {
                 // Fails if it was completed just now, which is fine.
                 let _ = CancelIoEx(raw(&self.handle), Some(operation));
             }

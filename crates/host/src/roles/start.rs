@@ -1,25 +1,35 @@
-//! Starts and ends the network and agent roles, and says which session is on the monitor.
+//! Starts and ends the network, agent and helper roles, and says which session is on the monitor
+//! and whether somebody is signed in there.
 //!
-//! The network role is in a job of its own, so it never outlives main. A job cannot hold programs
-//! of two sessions, so the agent is in none: it has to end by itself when main does, for which it
-//! waits for the end of [`AgentWords::main`].
+//! The network role and the user helper are each in a job of their own, so they never outlive main,
+//! not even if they hang. A job cannot hold programs of two sessions, so the last two are not in the
+//! job that the keeper has for main. The agent is in none: it has to end by itself when main does,
+//! for which it waits for the end of [`LinkWords::main`].
 
+use std::ffi::c_void;
 use std::fs::File;
 use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, OwnedHandle};
 use std::path::Path;
 use std::time::Duration;
-use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::{
+    ERROR_CTX_WINSTATION_NOT_FOUND, ERROR_FILE_NOT_FOUND, ERROR_NO_TOKEN, HANDLE,
+};
 use windows::Win32::Security::{
-    DuplicateTokenEx, SecurityIdentification, SetTokenInformation, TOKEN_ADJUST_DEFAULT,
-    TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY, TokenPrimary,
+    DuplicateTokenEx, GetTokenInformation, SecurityIdentification, SetTokenInformation,
+    TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
+    TOKEN_ELEVATION_TYPE, TOKEN_QUERY, TokenElevationType, TokenElevationTypeFull, TokenPrimary,
     TokenSessionId,
 };
+use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows::Win32::System::JobObjects::JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
-use windows::Win32::System::RemoteDesktop::{ProcessIdToSessionId, WTSGetActiveConsoleSessionId};
+use windows::Win32::System::RemoteDesktop::{
+    ProcessIdToSessionId, WTSGetActiveConsoleSessionId, WTSQueryUserToken,
+};
 use windows::Win32::System::Threading::{
-    CREATE_BREAKAWAY_FROM_JOB, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, DETACHED_PROCESS,
-    GetCurrentProcess, GetProcessId, OpenProcess, OpenProcessToken, PROCESS_CREATION_FLAGS,
-    PROCESS_INFORMATION, PROCESS_SYNCHRONIZE, STARTUPINFOW, TerminateProcess,
+    CREATE_BREAKAWAY_FROM_JOB, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
+    DETACHED_PROCESS, GetCurrentProcess, GetProcessId, OpenProcess, OpenProcessToken,
+    PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, PROCESS_SYNCHRONIZE, STARTUPINFOW,
+    TerminateProcess,
 };
 use windows::core::{HSTRING, PWSTR};
 use wr_connect_update::Outcome;
@@ -30,6 +40,7 @@ use wr_connect_winproc::{
 /// The first word on the command line of each role.
 pub const NETWORK: &str = "network";
 pub const AGENT: &str = "agent";
+pub const HELPER: &str = "user-helper";
 /// The agent's last word when it must not touch the keyboard and mouse. Only [`Mode::Console`]
 /// ever gives it.
 pub const NO_INPUT: &str = "no-input";
@@ -67,6 +78,60 @@ impl Mode {
         }
         (session != NO_SESSION).then_some(session)
     }
+
+    /// The session on the monitor if somebody is signed in there, also while it is locked. `None`
+    /// is normal, for example at the login screen. Asks another process, so not for main's loop.
+    pub fn signed_in(self) -> Outcome<Option<u32>> {
+        let Some(session) = self.session() else {
+            return Ok(None);
+        };
+        Ok(self.user(session)?.map(|_| session))
+    }
+
+    /// The rights that the user of this session has for ordinary programs. `None` if nobody is
+    /// signed in there, or the session is gone.
+    pub fn user(self, session: u32) -> Outcome<Option<OwnedHandle>> {
+        if self != Self::Installed {
+            return own_token().map(Some);
+        }
+        let mut token = HANDLE::default();
+        // SAFETY: a valid out pointer; the handle is owned at once.
+        let token = match unsafe { WTSQueryUserToken(session, &mut token) } {
+            // SAFETY: as above.
+            Ok(()) => unsafe { own(token) },
+            Err(e)
+                if [
+                    ERROR_NO_TOKEN,
+                    ERROR_FILE_NOT_FOUND,
+                    ERROR_CTX_WINSTATION_NOT_FOUND,
+                ]
+                .iter()
+                .any(|nobody| e.code() == nobody.to_hresult()) =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(explain("looking for the signed-in user")(e)),
+        };
+        // An administrator has two tokens, and Windows gives the one without the extra rights. Its
+        // documentation does not promise that, and the other one must never get to the helper.
+        let mut kind = TOKEN_ELEVATION_TYPE::default();
+        let mut used = 0;
+        // SAFETY: the buffer is exactly what this class returns.
+        unsafe {
+            GetTokenInformation(
+                raw(&token),
+                TokenElevationType,
+                Some(&mut kind as *mut _ as *mut _),
+                size_of_val(&kind) as u32,
+                &mut used,
+            )
+        }
+        .map_err(explain("checking the rights of the signed-in user"))?;
+        if kind == TokenElevationTypeFull {
+            return Err("Windows gave administrator rights for the user helper.".into());
+        }
+        Ok(Some(token))
+    }
 }
 
 /// Starts the network role. Returns it with main's ends of its standard input and output. It
@@ -94,26 +159,26 @@ pub fn network(exe: &Path, mode: Mode) -> Outcome<(Child, File, File)> {
     Ok((child, our_input.into(), our_output.into()))
 }
 
-/// What main tells the agent on its command line, which other programs may be able to read.
+/// What main tells the agent or the helper on its command line, which other programs may be able to read.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AgentWords {
+pub struct LinkWords {
     /// The name of both pipes, from `Waiting::name`.
     pub pipe: String,
     /// Process ID of main.
     pub main: u32,
 }
 
-impl AgentWords {
-    /// The words after [`AGENT`].
+impl LinkWords {
+    /// The words after [`AGENT`] or [`HELPER`].
     pub fn parse(words: &[String]) -> Outcome<Self> {
         let [pipe, main] = words else {
-            return Err("The agent is started by the host, not by hand.".into());
+            return Err("This part is started by the host, not by hand.".into());
         };
         let words = Self {
             pipe: pipe.clone(),
             main: main
                 .parse()
-                .map_err(|_| "The agent was given a wrong process number.")?,
+                .map_err(|_| "The host gave a wrong process number.")?,
         };
         words.check()?;
         Ok(words)
@@ -126,7 +191,7 @@ impl AgentWords {
         {
             Ok(())
         } else {
-            Err("The name of the agent's pipes has letters that are not allowed.".into())
+            Err("The name of the pipes has letters that are not allowed.".into())
         }
     }
 
@@ -147,7 +212,7 @@ pub struct Agent(Process);
 
 impl Agent {
     /// Starts the agent in `session`, which is from [`Mode::session`], on the normal desktop.
-    pub fn start(exe: &Path, mode: Mode, session: u32, words: &AgentWords) -> Outcome<Self> {
+    pub fn start(exe: &Path, mode: Mode, session: u32, words: &LinkWords) -> Outcome<Self> {
         words.check()?;
         let token = own_token()?;
         let mut flags = DETACHED_PROCESS | CREATE_UNICODE_ENVIRONMENT;
@@ -164,12 +229,14 @@ impl Agent {
             .map_err(explain("moving the agent to the session on the monitor"))?;
             flags |= CREATE_BREAKAWAY_FROM_JOB;
         }
-        let AgentWords { pipe, main } = words;
+        let LinkWords { pipe, main } = words;
         let mut line = format!("\"{}\" {AGENT} {pipe} {main}", exe.display());
         if mode == Mode::Console {
             line += &format!(" {NO_INPUT}");
         }
-        create(exe, &line, &token, flags).map(Self)
+        let (process, _) =
+            create(exe, &line, &token, flags, None).map_err(explain("starting the agent"))?;
+        Ok(Self(process.into()))
     }
 
     pub fn process(&self) -> &Process {
@@ -207,6 +274,44 @@ impl Drop for Agent {
     }
 }
 
+/// Starts the user helper on the normal desktop, with the rights, the session and the environment of
+/// `user`, which is from [`Mode::user`]. It ends when the returned [`Child`] is dropped.
+pub fn helper(exe: &Path, mode: Mode, user: &OwnedHandle, words: &LinkWords) -> Outcome<Child> {
+    words.check()?;
+    let mut flags = DETACHED_PROCESS | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED;
+    let mut environment = None;
+    if mode == Mode::Installed {
+        flags |= CREATE_BREAKAWAY_FROM_JOB;
+        // Without it, the helper would get SYSTEM's.
+        environment = Some(Environment::of(user)?);
+    }
+    let LinkWords { pipe, main } = words;
+    let line = format!("\"{}\" {HELPER} {pipe} {main}", exe.display());
+    let (process, thread) = create(exe, &line, user, flags, environment.as_ref())
+        .map_err(explain("starting the user helper"))?;
+    Child::from_suspended(process, thread)
+}
+
+/// The environment variables of a user.
+struct Environment(*mut c_void);
+
+impl Environment {
+    fn of(user: &OwnedHandle) -> Outcome<Self> {
+        let mut block = std::ptr::null_mut();
+        // SAFETY: a valid out pointer and handle. `drop` frees the block.
+        unsafe { CreateEnvironmentBlock(&mut block, Some(raw(user)), false) }
+            .map_err(explain("reading the user's environment"))?;
+        Ok(Self(block))
+    }
+}
+
+impl Drop for Environment {
+    fn drop(&mut self) {
+        // SAFETY: made in `of` and not used after this.
+        let _ = unsafe { DestroyEnvironmentBlock(self.0) };
+    }
+}
+
 /// A copy of this program's own rights that a new process can get.
 fn own_token() -> Outcome<OwnedHandle> {
     let (mut token, mut copy) = (HANDLE::default(), HANDLE::default());
@@ -236,13 +341,15 @@ fn own_token() -> Outcome<OwnedHandle> {
     }
 }
 
-/// Starts a program that gets no handles.
+/// Starts a program that gets no handles. Returns its process and its first thread. Without an
+/// `environment` it gets this program's.
 fn create(
     exe: &Path,
     line: &str,
     token: &OwnedHandle,
     flags: PROCESS_CREATION_FLAGS,
-) -> Outcome<Process> {
+    environment: Option<&Environment>,
+) -> windows::core::Result<(OwnedHandle, OwnedHandle)> {
     let mut line: Vec<u16> = line.encode_utf16().chain([0]).collect();
     let mut desktop: Vec<u16> = "winsta0\\default\0".encode_utf16().collect();
     let startup = STARTUPINFOW {
@@ -251,8 +358,8 @@ fn create(
         ..Default::default()
     };
     let mut info = PROCESS_INFORMATION::default();
-    // SAFETY: every string ends in zero, and they and the structures outlive the call. Both new
-    // handles are owned at once.
+    // SAFETY: every string ends in zero. They, the structures and the environment outlive the call,
+    // and the environment has the form that the flags say. Both new handles are owned at once.
     unsafe {
         CreateProcessAsUserW(
             Some(raw(token)),
@@ -262,13 +369,11 @@ fn create(
             None,
             false,
             flags,
-            None,
+            environment.map(|block| block.0.cast_const()),
             None,
             &startup,
             &mut info,
-        )
-        .map_err(explain("starting the agent"))?;
-        drop(own(info.hThread));
-        Ok(own(info.hProcess).into())
+        )?;
+        Ok((own(info.hProcess), own(info.hThread)))
     }
 }

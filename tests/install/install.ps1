@@ -47,6 +47,9 @@ function Wait-Role([string]$Role, [int]$Old = 0, [double]$Seconds = 20) {
     }
 }
 
+# Whether somebody is signed in at the monitor of this PC. Only then is there a user helper.
+function Test-SignedIn { [bool](Get-CimInstance Win32_ComputerSystem).UserName }
+
 # Connects as a client on this PC. The key stays in its file.
 function Invoke-Client([string]$Words = '') {
     Invoke-Program "$Programs\connect.exe" "127.0.0.1:47850 `"$DataFolder\host.key`" $Words"
@@ -319,11 +322,13 @@ $Code = Invoke-Checks 'Install, update and uninstall' {
         Assert-Equal (Wait-Running '0.1.1' 5).Id $Main.Id 'The process number of main'
         Assert-Equal (Get-FailureCount 0) 0 'The number of failures'
     }
-    Invoke-Check 'with "lan" on, all three real roles run with the right accounts' -Vital {
+    Invoke-Check 'with "lan" on, the real roles run with the right accounts' -Vital {
         [IO.File]::WriteAllText("$DataFolder\host.json", '{"lan": true}')
         $Main = Wait-Running '0.1.1' 5
         Assert-Equal (Wait-Role network).Parent $Main.Id 'The parent of network'
         Wait-HostLog 'Clients can connect.'
+        $SignedIn = Test-SignedIn
+        if ($SignedIn) { Assert-Equal (Wait-Role user-helper).Parent $Main.Id 'The parent of the user helper' }
         $Report = "$Out\rights-real-roles.txt"
         Start-Inspection $Report '-Now'
         [void](Wait-Until 'the report about the running programs' 60 { Test-Path $Report })
@@ -336,6 +341,12 @@ $Code = Invoke-Checks 'Install, update and uninstall' {
         Assert-That $Agent[0].StartsWith('host: account S-1-5-18, integrity S-1-16-16384,') 'The agent is not SYSTEM.'
         Assert-That (-not $Agent[0].Contains('session 0,')) 'The agent is not on the monitor.'
         Assert-That (-not $Agent[0].Contains('no-input')) 'The agent ignores input.'
+        $Helper = @($Lines | Where-Object { $_ -like '*wr-connect-host.exe" user-helper *' })
+        Assert-Equal $Helper.Count ([int]$SignedIn) 'The number of user helpers'
+        if ($SignedIn) {
+            Assert-That ($Helper[0] -match '^host: account S-1-(5-21|12-1)-') 'The user helper is not an ordinary user.'
+            Assert-That (-not $Helper[0].Contains('session 0,')) 'The user helper is not on the monitor.'
+        } else { Write-Note '      Nobody is signed in, so there is no user helper to look at.' }
     }
     Invoke-Check 'a client with the key gets in, and one with another key does not' {
         $Done = Invoke-Client
@@ -347,7 +358,7 @@ $Code = Invoke-Checks 'Install, update and uninstall' {
     }
     Invoke-Check 'a role that is killed is back within 10 seconds, and the keeper sees no failure' {
         $Main = Wait-Running '0.1.1' 5
-        foreach ($Role in 'agent', 'network') {
+        foreach ($Role in @('agent', 'network') + @(if (Test-SignedIn) { 'user-helper' })) {
             $Old = (Wait-Role $Role).Id
             (Get-Process -Id $Old).Kill()
             [void](Wait-Role $Role $Old 10)
@@ -367,7 +378,7 @@ $Code = Invoke-Checks 'Install, update and uninstall' {
         Wait-HostLog 'of an earlier start.'
         Assert-Equal (Get-FailureCount $Mark) 1 'The number of failures'
     }
-    Invoke-Check 'stopping the service ends all three roles' {
+    Invoke-Check 'stopping the service ends all roles' {
         [void](Wait-Role agent)
         [void](Wait-Role network)
         $Mark = Get-LogMark

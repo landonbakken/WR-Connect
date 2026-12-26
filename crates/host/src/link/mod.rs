@@ -1,5 +1,5 @@
-//! How the host's processes talk. Main is in the middle: it has one link to the network process and
-//! one to the session agent.
+//! How the host's processes talk. Main is in the middle: it has one link each to the
+//! network process, the session agent and the user helper.
 //!
 //! Each link is two one-way pipes, because reading and writing one two-way pipe at the same time
 //! blocks. Both calls here wait, so give each direction its own thread.

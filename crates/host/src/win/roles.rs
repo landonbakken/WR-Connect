@@ -1,4 +1,5 @@
-//! What the words for the running host start: `run`, `network`, `agent` and `console`.
+//! What the words for the running host start: `run`, `network`, `agent`,
+//! `user-helper` and `console`.
 
 use super::{FAILED, machine, system};
 use std::fs::{self, File};
@@ -10,7 +11,7 @@ use wr_connect_host::roles::log::{self, Log};
 use wr_connect_host::roles::running::{Programs, wait_for};
 use wr_connect_host::roles::start::NO_INPUT;
 use wr_connect_host::roles::watch::Home;
-use wr_connect_host::roles::{agent, network, no_input};
+use wr_connect_host::roles::{agent, helper, network, no_input};
 use wr_connect_host::run::{self, LOG_WITHIN, Setup};
 use wr_connect_host::{config, key};
 use wr_connect_update::{Outcome, title};
@@ -62,7 +63,8 @@ fn programs() -> Outcome<Programs> {
     let exe = std::env::current_exe().map_err(|e| format!("Could not find this program: {e}"))?;
     Ok(Programs {
         network: exe.clone(),
-        agent: exe,
+        agent: exe.clone(),
+        helper: exe,
     })
 }
 
@@ -88,13 +90,22 @@ pub fn agent(words: &[String]) -> ! {
         Some((last, words)) if last == NO_INPUT => no_input::run(words),
         _ => agent::run(words),
     };
+    leave(result)
+}
+
+/// The user helper.
+pub fn helper(words: &[String]) -> ! {
+    leave(helper::run(words))
+}
+
+fn leave(result: Outcome<()>) -> ! {
     if let Err(why) = &result {
         let _ = writeln!(io::stderr(), "{why}");
     }
     system::leave_at_once(if result.is_ok() { 0 } else { FAILED })
 }
 
-/// Main and both roles in a terminal, for clients on this PC, until Ctrl+C.
+/// Main and all roles in a terminal, for clients on this PC, until Ctrl+C.
 pub fn console(wanted: Console) -> Outcome<()> {
     let Console { folder, input } = wanted;
     fs::create_dir_all(&folder)

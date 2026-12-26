@@ -15,7 +15,7 @@ use std::thread::{sleep, spawn};
 use std::time::{Duration, Instant};
 use windows::Win32::System::JobObjects::JOB_OBJECT_LIMIT_BREAKAWAY_OK;
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, TerminateProcess};
-use wr_connect_host::roles::start::{self, Agent, AgentWords, Mode};
+use wr_connect_host::roles::start::{self, Agent, LinkWords, Mode};
 use wr_connect_winproc::{Inherited, Process, Start, own, pipe, raw};
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -65,7 +65,7 @@ fn agent() {
         return;
     }
     let words: Vec<String> = std::env::args().skip(2).collect();
-    let words = AgentWords::parse(&words).unwrap();
+    let words = LinkWords::parse(&words).unwrap();
     let main = words.open_main().unwrap();
     write_whole("agent.txt", &words.pipe);
     main.wait(None);
@@ -139,7 +139,7 @@ fn answer(output: File) -> String {
 }
 
 fn start_agent(exe: &Path, main: u32) -> Agent {
-    let words = AgentWords {
+    let words = LinkWords {
         pipe: "test1".into(),
         main,
     };
@@ -257,7 +257,7 @@ fn both_roles_end_when_the_program_that_started_them_is_killed() {
 #[test]
 fn command_line_words_are_checked() {
     let words = |list: &[&str]| -> Vec<String> { list.iter().map(|w| w.to_string()).collect() };
-    let good = AgentWords::parse(&words(&["a1", "77"])).unwrap();
+    let good = LinkWords::parse(&words(&["a1", "77"])).unwrap();
     assert_eq!((good.pipe.as_str(), good.main), ("a1", 77));
     let long = "x".repeat(201);
     for bad in [
@@ -273,15 +273,15 @@ fn command_line_words_are_checked() {
         &["\u{e9}", "1"],
         &[&long, "1"],
     ] {
-        assert!(AgentWords::parse(&words(bad)).is_err(), "{bad:?}");
+        assert!(LinkWords::parse(&words(bad)).is_err(), "{bad:?}");
     }
     // Checked before anything is started, too.
-    let bad = AgentWords {
+    let bad = LinkWords {
         pipe: "a\" b".into(),
         ..good
     };
     let why = Agent::start(Path::new("none.exe"), Mode::ConsoleWithInput, 0, &bad).err();
-    assert!(why.unwrap().contains("name of the agent's pipes"));
+    assert!(why.unwrap().contains("name of the pipes"));
 }
 
 #[test]

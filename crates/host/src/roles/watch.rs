@@ -1,5 +1,5 @@
 //! Looks after what the network role needs: the key, the settings, the address and the firewall
-//! rule. Each has a problem of its own that is logged once, and tried again until it works.
+//! rule. Also looks whether somebody is signed in, for the user helper. Each has a problem of its own that is logged once, and tried again until it works.
 //!
 //! All of it is on threads of its own, because every question to Windows can take long.
 
@@ -29,6 +29,8 @@ const LOOK_EVERY: Duration = Duration::from_secs(3);
 /// How often the firewall rule is looked at, and how soon again if that failed.
 const FIREWALL_EVERY: Duration = Duration::from_secs(10 * 60);
 const FIREWALL_AGAIN: Duration = Duration::from_secs(60);
+/// How often to look whether somebody is signed in.
+const USER_EVERY: Duration = Duration::from_secs(1);
 /// Only the owner of the file, which is whoever runs `console`.
 const OWNER_ONLY: &str = "D:P(A;;FA;;;OW)";
 
@@ -66,6 +68,8 @@ pub fn start(home: Home, key: SharedKey, tell: SyncSender<Event>, log: Log) -> i
         }
         Home::Console { .. } => None,
     };
+    let (mode, tells, logs) = (home.mode(), tell.clone(), log.clone());
+    Builder::new().spawn(move || look_for_user(mode, &tells, &logs))?;
     Builder::new().spawn(move || {
         let mut problems = Problems::default();
         let mut last = None;
@@ -81,6 +85,21 @@ pub fn start(home: Home, key: SharedKey, tell: SyncSender<Event>, log: Log) -> i
         }
     })?;
     Ok(())
+}
+
+/// Until main ends. An error says nothing about the user, so main then goes on as it was.
+fn look_for_user(mode: Mode, tell: &SyncSender<Event>, log: &Log) {
+    let mut problem = Once::default();
+    loop {
+        let user = mode.signed_in();
+        problem.say(log, user.as_ref().err().cloned());
+        if let Ok(session) = user
+            && tell.send(Event::User(session)).is_err()
+        {
+            return;
+        }
+        sleep(USER_EVERY);
+    }
 }
 
 #[derive(Default)]

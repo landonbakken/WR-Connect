@@ -5,7 +5,9 @@
 #![cfg(windows)]
 
 use std::mem::size_of_val;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+use std::os::windows::io::{
+    AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle, RawHandle,
+};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,9 +20,9 @@ use windows::Win32::Security::{
     TOKEN_MANDATORY_LABEL, TokenIntegrityLevel,
 };
 use windows::Win32::System::JobObjects::{
-    CreateJobObjectW, JOB_OBJECT_LIMIT, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, TerminateJobObject,
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
 };
 use windows::Win32::System::Pipes::CreatePipe;
 use windows::Win32::System::SystemServices::{SE_GROUP_INTEGRITY, SECURITY_MANDATORY_LOW_RID};
@@ -29,10 +31,10 @@ use windows::Win32::System::Threading::{
     DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE,
     InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
     PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION,
-    STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, UpdateProcThreadAttribute,
-    WaitForSingleObject,
+    ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, TerminateProcess,
+    UpdateProcThreadAttribute, WaitForSingleObject,
 };
-use windows::core::{HSTRING, PCWSTR, PWSTR, w};
+use windows::core::{Error, HSTRING, PCWSTR, PWSTR, w};
 use wr_connect_update::Outcome;
 
 /// The handle in the form that Windows functions take. Valid only while `owner` lives.
@@ -76,6 +78,12 @@ impl AsRawHandle for Process {
     }
 }
 
+impl AsHandle for Process {
+    fn as_handle(&self) -> BorrowedHandle<'_> {
+        self.0.as_handle()
+    }
+}
+
 impl Process {
     /// The exit code, or `None` if it is still running after `limit`.
     pub fn wait(&self, limit: Option<Duration>) -> Option<u32> {
@@ -95,6 +103,31 @@ impl Process {
 }
 
 impl Child {
+    /// Gives a new process that was started suspended a job of its own, and lets it run. `thread` is
+    /// its only thread. The job belongs to the session of the process, so that may be another than
+    /// this program's. If it fails, the process is gone.
+    pub fn from_suspended(process: OwnedHandle, thread: OwnedHandle) -> Outcome<Self> {
+        // SAFETY: valid handles.
+        let job = job(JOB_OBJECT_LIMIT::default()).and_then(|job| unsafe {
+            AssignProcessToJobObject(raw(&job), raw(&process))
+                .map_err(explain("putting a program in its job"))?;
+            Ok(job)
+        });
+        let job = job.inspect_err(|_| {
+            // SAFETY: the handle is open, and the process has not run yet.
+            let _ = unsafe { TerminateProcess(raw(&process), 1) };
+        })?;
+        let child = Self {
+            process: process.into(),
+            job,
+        };
+        // SAFETY: valid handle.
+        if unsafe { ResumeThread(raw(&thread)) } == u32::MAX {
+            return Err(explain("letting a program run")(Error::from_thread()));
+        }
+        Ok(child)
+    }
+
     pub fn process(&self) -> &Process {
         &self.process
     }

@@ -1,4 +1,4 @@
-//! Main with the real network role, a pretend session agent and a real client, all on this PC.
+//! Main with the real network role and user helper, a pretend session agent and a real client, all on this PC.
 //!
 //! A copy of this test program plays the agent, as in `start.rs`: it is started with the agent's
 //! words, which the test runner takes as the names of the tests to do. So no other test may have
@@ -31,7 +31,7 @@ use wr_connect_host::link::messages::{AgentToMain, Frame, MainToAgent};
 use wr_connect_host::link::pipes;
 use wr_connect_host::roles::log::Log;
 use wr_connect_host::roles::running::Programs;
-use wr_connect_host::roles::start::{AgentWords, Mode};
+use wr_connect_host::roles::start::{LinkWords, Mode};
 use wr_connect_host::roles::watch::Home;
 use wr_connect_host::roles::{leftovers, main_loop::SILENT_FOR};
 use wr_connect_host::run::{Setup, run};
@@ -64,7 +64,7 @@ fn agent() {
     let mut words: Vec<String> = std::env::args().skip(2).collect();
     fs::write(beside_exe("words.txt"), words[2..].join(" ")).unwrap();
     words.truncate(2);
-    let words = AgentWords::parse(&words).unwrap();
+    let words = LinkWords::parse(&words).unwrap();
     let (to_main, mut from_main) = pipes::connect(&words.pipe, words.main).unwrap();
     let to_main = Arc::new(Mutex::new(to_main));
     let alive = to_main.clone();
@@ -161,6 +161,7 @@ fn copy_programs(folder: &Path) {
     fs::write(folder.join("size.txt"), "1000").unwrap();
     let host = env!("CARGO_BIN_EXE_wr-connect-host");
     fs::copy(host, folder.join("network.exe")).unwrap();
+    fs::copy(host, folder.join("helper.exe")).unwrap();
     fs::copy(std::env::current_exe().unwrap(), folder.join("agent.exe")).unwrap();
 }
 
@@ -192,6 +193,7 @@ impl Test {
             programs: Programs {
                 network: folder.join("network.exe"),
                 agent: folder.join("agent.exe"),
+                helper: folder.join("helper.exe"),
             },
             home: Home::Console {
                 folder: folder.clone(),

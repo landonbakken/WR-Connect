@@ -24,7 +24,7 @@ use crate::input::Injector;
 use crate::input::windows::WindowsInput;
 use crate::link::messages::{AgentToMain, MainToAgent};
 use crate::link::{Receiver, Sender, pipes};
-use crate::roles::start::AgentWords;
+use crate::roles::start::LinkWords;
 
 /// Messages that may wait for a thread. More means that it hangs.
 const WAITING: usize = 4096;
@@ -38,7 +38,7 @@ pub type Timed = (Instant, MainToAgent);
 /// Runs the agent until main says stop or is gone. `words` are those after `agent` on the command
 /// line. End the process as soon as this returns, because a thread that hangs may be left.
 pub fn run(words: &[String]) -> Outcome<()> {
-    let words = AgentWords::parse(words)?;
+    let words = LinkWords::parse(words)?;
     if pipes::parent()? != words.main {
         return Err("The agent was not started by the host.".into());
     }

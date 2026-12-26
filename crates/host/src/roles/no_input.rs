@@ -4,13 +4,13 @@ use wr_connect_protocol::messages::{Button, Key};
 use wr_connect_update::Outcome;
 
 use super::agent::{input::Place, screen::RealScreen, serve};
-use super::start::AgentWords;
+use super::start::LinkWords;
 use crate::input::{Event, Injector};
 use crate::link::pipes;
 
 /// The same as [`super::agent::run`], except that all input is thrown away.
 pub fn run(words: &[String]) -> Outcome<()> {
-    let words = AgentWords::parse(words)?;
+    let words = LinkWords::parse(words)?;
     if pipes::parent()? != words.main {
         return Err("The agent was not started by the host.".into());
     }

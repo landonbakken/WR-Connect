@@ -1,10 +1,12 @@
-//! The programs that the host consists of while it runs: main, network and agent. All are this
-//! same `.exe`.
+//! The programs that the host consists of while it runs: main, network, agent and
+//! user helper. All are this same `.exe`.
 
 #[cfg(windows)]
 pub mod agent;
 #[cfg(windows)]
 pub mod desktop;
+#[cfg(windows)]
+pub mod helper;
 #[cfg(windows)]
 pub mod leftovers;
 #[cfg(windows)]

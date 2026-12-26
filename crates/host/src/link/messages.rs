@@ -173,6 +173,40 @@ impl Message for AgentToMain {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+pub enum MainToHelper {
+    /// Exit.
+    Stop,
+}
+
+impl Message for MainToHelper {
+    const LIMIT: usize = SMALL_LIMIT;
+
+    fn check(&self) -> Result<(), Error> {
+        match self {
+            Self::Stop => Ok(()),
+        }
+    }
+}
+
+/// From a process that every other program of the signed-in user can change, so main believes none
+/// of it without checking.
+#[derive(Serialize, Deserialize)]
+pub enum HelperToMain {
+    /// Every second, from the loop that does the work, so that a hang shows.
+    Alive,
+}
+
+impl Message for HelperToMain {
+    const LIMIT: usize = SMALL_LIMIT;
+
+    fn check(&self) -> Result<(), Error> {
+        match self {
+            Self::Alive => Ok(()),
+        }
+    }
+}
+
 /// One encoded video frame.
 #[derive(Serialize, Deserialize)]
 pub struct Frame {

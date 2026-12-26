@@ -246,7 +246,7 @@ If you give up, type `6` to uninstall. The PC is then as before, apart from the 
 **Logs** need an administrator:
 
 - `C:\ProgramData\WR-Connect\logs\keeper.log`, and `keeper.old.log` for older lines
-- `host.log` and `host.old.log` in the same folder: when a computer connected and left, how the video was, and what went wrong. If nobody can connect, look here first
+- `host.log` and `host.old.log` in the same folder: when a computer connected and left, how the video was, and what went wrong. If nobody can connect, look here first. `The user helper works.` comes only after somebody signs in. That part is for sound and the clipboard, and everything else works without it
 - If they are missing or old, look in `C:\Program Files\WR-Connect\data\logs`. The service uses that folder when it cannot trust the normal one.
 - If the service itself fails: Event Viewer > Windows Logs > Application, source `WR-Connect`
 

@@ -114,11 +114,11 @@ impl Drop for Host {
 }
 
 #[test]
-fn starts_all_three_and_ctrl_break_ends_them() {
-    let host = Host::start("three");
+fn starts_all_four_and_ctrl_break_ends_them() {
+    let host = Host::start("four");
     let key = host.key();
-    until("three processes", LIMIT, || {
-        (running(&host.folder).len() == 3).then_some(())
+    until("four processes", LIMIT, || {
+        (running(&host.folder).len() == 4).then_some(())
     });
     sleep(Duration::from_secs(1));
     let (took, text) = host.stop();
@@ -126,6 +126,7 @@ fn starts_all_three_and_ctrl_break_ends_them() {
     assert!(took < Duration::from_secs(5), "{took:?}");
     assert!(text.contains("keyboard and mouse do nothing"));
     assert!(text.contains("The session agent works."));
+    assert!(text.contains("The user helper works."));
     assert!(!text.contains(&key.to_text()));
 }
 

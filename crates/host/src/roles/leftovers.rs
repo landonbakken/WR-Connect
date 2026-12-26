@@ -3,6 +3,8 @@
 //! An agent ends by itself when its main is gone, but one that hangs in a graphics driver may not.
 //! It is in no job, so the keeper does not end it either. It may be of an earlier version, whose
 //! program is in another folder.
+//!
+//! The user helper needs none of this: Windows ends it with main, see [`super::start`].
 
 use std::ffi::c_void;
 use std::os::windows::io::OwnedHandle;

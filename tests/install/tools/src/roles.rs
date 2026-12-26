@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::JobObjects::IsProcessInJob;
 use windows::core::BOOL;
-use wr_connect_host::roles::start::{self, Agent, AgentWords, Mode};
+use wr_connect_host::roles::start::{self, Agent, LinkWords, Mode};
 use wr_connect_update::Outcome;
 use wr_connect_update::source::HOST_FILE;
 use wr_connect_winproc::Child;
@@ -64,7 +64,7 @@ fn start_both(lines: &mut Vec<String>) -> Outcome<Roles> {
             None => std::thread::sleep(Duration::from_millis(100)),
         }
     };
-    let words = AgentWords {
+    let words = LinkWords {
         pipe: "test".into(),
         main: std::process::id(),
     };
@@ -125,7 +125,7 @@ fn try_udp() -> io::Result<()> {
 /// The agent role: ends when main does.
 pub fn play_agent() {
     let words: Vec<String> = std::env::args().skip(2).collect();
-    if let Ok(main) = AgentWords::parse(&words).and_then(|words| words.open_main()) {
+    if let Ok(main) = LinkWords::parse(&words).and_then(|words| words.open_main()) {
         main.wait(None);
     }
 }

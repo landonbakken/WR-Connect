@@ -28,10 +28,11 @@ pub fn main() -> ExitCode {
         eprintln!("{why}\n\n{}", args::HELP);
         ExitCode::from(BAD_WORDS)
     };
-    // Only this program itself starts the first two.
+    // Only this program itself starts the first three.
     match words.split_first() {
         Some((word, _)) if word == start::NETWORK => return ExitCode::from(roles::network()),
         Some((word, rest)) if word == start::AGENT => roles::agent(rest),
+        Some((word, rest)) if word == start::HELPER => roles::helper(rest),
         Some((word, rest)) if word == args::CONSOLE => {
             return match args::Console::parse(rest) {
                 Ok(wanted) => ExitCode::from(report(roles::console(wanted))),

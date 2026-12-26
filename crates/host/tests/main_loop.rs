@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use wr_connect_host::link::messages::{
-    AgentToMain, Frame, MainToAgent, MainToNetwork, NetworkToMain,
+    AgentToMain, Frame, MainToAgent, MainToHelper, MainToNetwork, NetworkToMain,
 };
 use wr_connect_host::roles::main_loop::*;
 use wr_connect_protocol::messages::{Cursor, Input};
@@ -25,6 +25,8 @@ fn name(action: &Action) -> String {
         Action::Keeper(word) => format!("keeper {word:?}"),
         Action::StartNetwork { run, address } => format!("start network {run} at {address}"),
         Action::StartAgent { run, session } => format!("start agent {run} in {session}"),
+        Action::StartHelper { run, session } => format!("start helper {run} in {session}"),
+        Action::ToHelper(MainToHelper::Stop) => "helper: stop".into(),
         Action::ToNetwork(message) => match message {
             MainToNetwork::Start { .. } => panic!("only the caller has the key"),
             MainToNetwork::Frame(frame) => format!("network: frame {}", frame.id),
@@ -561,6 +563,7 @@ impl World {
                     self.begun = false;
                     self.permits.clear();
                 }
+                Action::StartHelper { .. } | Action::ToHelper(_) => panic!("nobody is signed in"),
                 Action::Kill { run } => {
                     if self.network == Some(run) {
                         self.network = None;
