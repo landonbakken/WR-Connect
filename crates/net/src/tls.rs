@@ -96,8 +96,9 @@ pub fn server_config() -> Result<ServerConfig, String> {
         .max_concurrent_bidi_streams(1u32.into())
         .stream_receive_window(CLIENT_WINDOW.into())
         .receive_window(CLIENT_WINDOW.into())
-        // QUIC sends none if it takes none. No datagram is this small, so any still ends the
-        // connection.
+        // QUIC sends none if it takes none. quinn-proto counts each datagram as its length and 32
+        // bytes more against this, so every one is too big and ends the connection, even an empty
+        // one. `tests/datagrams.rs` checks that.
         .datagram_receive_buffer_size(Some(1))
         .datagram_send_buffer_size(SOUND_WAITS);
     let crypto = QuicServerConfig::try_from(tls).map_err(explain_setup)?;

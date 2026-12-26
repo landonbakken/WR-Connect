@@ -93,8 +93,14 @@ impl Decoder {
 
     /// Call it once for each number, in order: with the data of that packet, or with `None` if it was
     /// lost or comes too late, which makes up something that hides the gap. After an error do that too.
-    /// Do not call it for silence.
+    /// Do not call it for silence. A packet that is not only CELT is an error, which also keeps what
+    /// hides a gap to CELT.
     pub fn decode(&mut self, data: Option<&[u8]>) -> Result<Samples, String> {
+        // The first byte of a packet says what it is, and its top bit is set for CELT alone (RFC 6716,
+        // section 3.1).
+        if data.is_some_and(|data| data.first().is_none_or(|first| first & 0x80 == 0)) {
+            return Err("A sound packet was not of the kind that the host sends.".into());
+        }
         let mut samples = [0.0; PACKET_VALUES];
         let (start, length) = data.map_or((null(), 0), |data| (data.as_ptr(), data.len()));
         let length = i32::try_from(length).map_err(|_| "The sound packet is too long.")?;

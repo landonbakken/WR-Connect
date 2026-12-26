@@ -3,9 +3,11 @@
 //!
 //! One thread reads main's messages and one listens to what the PC plays. The first one does the rest
 //! and says every second that it is well. If that hangs, main ends this process, and Windows does if
-//! main is gone. If only the sound hangs, everything else goes on.
+//! main is gone. If only the sound hangs or panics, everything else goes on for half a minute, and
+//! then this process ends, so that main starts a new one.
 
 mod loopback;
+pub mod pulse;
 pub mod sound;
 
 use std::io::{Read, Write};
@@ -15,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use wr_connect_update::Outcome;
 
+use self::pulse::{Pulse, Watch};
 use crate::link::messages::{HelperToMain, MainToHelper};
 use crate::link::{Receiver, Sender, pipes};
 use crate::roles::start::LinkWords;
@@ -44,11 +47,11 @@ pub fn run(words: &[String]) -> Outcome<()> {
 pub type Say = Box<dyn FnMut(HelperToMain) + Send>;
 
 /// The helper with any pipes and sound. `sound` is called on its own thread, gets the messages about
-/// the client, and must return when there are no more.
+/// the client, and must return when there are no more. While it works it beats the [`Pulse`].
 pub fn serve(
     mut from_main: Receiver<impl Read + Send + 'static, MainToHelper>,
     mut to_main: Sender<impl Write, HelperToMain>,
-    sound: impl FnOnce(mpsc::Receiver<MainToHelper>, Say) + Send + 'static,
+    sound: impl FnOnce(mpsc::Receiver<MainToHelper>, Say, Pulse) + Send + 'static,
 ) -> Outcome<()> {
     let (sender, work) = mpsc::sync_channel(WAITING);
     let heard = sender.clone();
@@ -69,8 +72,10 @@ pub fn serve(
     let say: Say = Box::new(move |message| {
         let _ = heard.try_send(Work::Say(message));
     });
+    let pulse = Pulse::default();
+    let mut watch = Watch::new(pulse.clone(), Instant::now());
     thread::Builder::new()
-        .spawn(move || sound(for_sound, say))
+        .spawn(move || sound(for_sound, say, pulse))
         .map_err(cannot)?;
     let mut alive_at = Instant::now();
     loop {
@@ -80,6 +85,11 @@ pub fn serve(
             // An error means that main is gone, and nobody is left to tell.
             if to_main.send(&HelperToMain::Alive).is_err() {
                 return Ok(());
+            }
+            if watch.is_hung(now) {
+                let why = "Sound stopped working, so the user helper is started again.";
+                let _ = to_main.send(&HelperToMain::Problem(why.into()));
+                return Err(why.into());
             }
         }
         match work.recv_timeout(alive_at.saturating_duration_since(now)) {

@@ -21,7 +21,7 @@ use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
 };
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
-use windows::core::{Error, Result};
+use windows::core::{Error, HRESULT, Result};
 use wr_connect_protocol::sound::{CHANNELS, RATE};
 use wr_connect_update::Outcome;
 use wr_connect_winproc::{own, raw};
@@ -38,8 +38,12 @@ pub struct Devices(IMMDeviceEnumerator);
 impl Devices {
     /// Everything here must stay on the thread that calls this.
     pub fn new() -> Outcome<Self> {
-        // SAFETY: no arguments. Calling it again on the same thread changes nothing.
-        let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        // Once for the thread, because each successful call would have to be undone by one more.
+        thread_local! {
+            // SAFETY: no arguments.
+            static COM: HRESULT = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        }
+        let com = COM.with(|com| *com);
         if com != RPC_E_CHANGED_MODE {
             com.ok().explain("Starting COM for sound")?;
         }

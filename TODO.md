@@ -38,9 +38,7 @@ Windows client first. Ubuntu follows in Stage 4, so keep code that depends on th
 
 ### Sound
 
-- Capture what the host plays with WASAPI loopback in the user helper, encode it as Opus and send it as datagrams.
-  48 kHz stereo, about 128 kbps, 10 ms packets with sequence numbers and timestamps. Follow changes of default device and format. No data during silence counts as silence, not an error. Reserve its bandwidth before setting the video bitrate. The host's speakers keep playing.
-- Play the sound on the client with a 30-60 ms adaptive buffer and Opus loss concealment. Done when a video on the host plays cleanly and in time, and the delay does not grow. after: Capture what the host plays
+- Play the sound on the client with a 30-60 ms adaptive buffer and Opus loss concealment. Done when a video on the host plays cleanly and in time, and the delay does not grow.
   Correct clock drift gradually. Stay within about 80 ms of the picture, but never delay the picture for sound.
 
 ### Clipboard
