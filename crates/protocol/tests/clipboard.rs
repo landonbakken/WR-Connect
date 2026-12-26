@@ -12,6 +12,7 @@ fn there_and_back() {
         },
         Clip::Piece(vec![0xFF; MAX_PIECE_LEN]),
         Clip::TooLarge,
+        Clip::Changed,
     ] {
         let bytes = encode(&clip).unwrap();
         assert!(decode::<Clip>(&bytes[4..]).unwrap() == clip);
@@ -40,7 +41,7 @@ fn malformed_ones_are_refused() {
     // more than one message.
     let huge = [1, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F, 7];
     assert!(decode::<Clip>(&huge).err() == Some(Error::Malformed));
-    assert!(decode::<Clip>(&[3]).err() == Some(Error::Malformed));
+    assert!(decode::<Clip>(&[4]).err() == Some(Error::Malformed));
     assert!(decode::<Clip>(&[2, 2]).err() == Some(Error::LeftOver));
     assert!(decode::<Clip>(&vec![1; Clip::LIMIT + 1]).err() == Some(Error::TooLong));
 }

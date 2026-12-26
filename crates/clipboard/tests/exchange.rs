@@ -97,7 +97,7 @@ impl Computer {
         } = self;
         act(exchange, clipboard, &mut |say| match say {
             Say::Send { clip, .. } => {
-                *begun += u32::from(!matches!(clip, Clip::Piece(_)));
+                *begun += u32::from(matches!(clip, Clip::Text { .. } | Clip::TooLarge));
                 sent.push_back(clip);
             }
             Say::Taken => {}
@@ -296,6 +296,122 @@ fn what_the_other_side_may_do_wrong() {
     a.look();
     a.look();
     assert_eq!((a.clipboard.text().as_str(), a.clipboard.written), ("3", 1));
+}
+
+/// Both have `text`, and nothing more is on its way or starts.
+fn assert_both_have(a: &mut Computer, b: &mut Computer, text: &str) {
+    settle(a, b);
+    let written = (a.clipboard.written, b.clipboard.written);
+    let begun = (a.begun, b.begun);
+    settle(a, b);
+    assert_eq!((a.clipboard.written, b.clipboard.written), written);
+    assert_eq!((a.begun, b.begun), begun);
+    let (on_a, on_b) = (a.clipboard.text(), b.clipboard.text());
+    let lengths = (on_a.len(), on_b.len(), text.len());
+    assert!(on_a == text && on_b == text, "{lengths:?}");
+}
+
+#[test]
+fn a_text_goes_back_after_something_that_is_not_sent_took_its_place() {
+    let long = "long".repeat(MAX_PIECE_LEN);
+    for (text, busy) in [("A", false), ("A", true), (long.as_str(), false)] {
+        let (mut x, mut y) = (Computer::new(), Computer::new());
+        y.clipboard.copy(text);
+        // It is still being sent when the next thing is copied.
+        y.look();
+        y.clipboard.copy("a password");
+        y.clipboard.private = !busy;
+        y.clipboard.busy = busy;
+        (0..TRIES).for_each(|_| y.look());
+        y.clipboard.busy = false;
+        settle(&mut x, &mut y);
+        assert!(x.clipboard.text() == text);
+        assert_eq!((x.clipboard.written, y.clipboard.written), (1, 0));
+        assert_eq!(y.said.len(), usize::from(busy));
+        assert!(x.said.is_empty());
+
+        x.clipboard.copy(text);
+        assert_both_have(&mut x, &mut y, text);
+    }
+}
+
+#[test]
+fn being_told_of_a_change_stops_nothing_that_arrives() {
+    let mut a = Computer::new();
+    for clip in [
+        Clip::Text { length: 2 },
+        Clip::Changed,
+        Clip::Piece(b"ok".to_vec()),
+        Clip::Changed,
+    ] {
+        a.act(|exchange, _, mut tell| exchange.heard(clip, &mut tell));
+    }
+    a.look();
+    assert_eq!(a.clipboard.text(), "ok");
+    assert_eq!((a.begun, a.sent.len()), (0, 0));
+}
+
+#[test]
+fn a_long_text_copied_again_starts_again_if_the_other_side_gave_it_up() {
+    let long = "c".repeat(MAX_PIECE_LEN * 4);
+    // What is copied on the other side, and how much of what it says arrives before the text is
+    // copied again.
+    for (private, heard) in [(false, 2), (false, 1), (true, 1)] {
+        let (mut x, mut y) = (Computer::new(), Computer::new());
+        x.clipboard.copy(&long);
+        x.look();
+        y.hear(&mut x);
+        y.hear(&mut x);
+        y.clipboard.copy("D");
+        y.clipboard.private = private;
+        y.look();
+        for _ in 0..heard {
+            assert!(x.hear(&mut y));
+        }
+        x.look();
+        x.clipboard.copy(&long);
+        assert_both_have(&mut x, &mut y, &long);
+    }
+}
+
+#[test]
+fn after_many_copies_on_both_sides_both_have_the_same() {
+    let long = ["e".repeat(MAX_PIECE_LEN * 5), "f".repeat(MAX_PIECE_LEN * 3)];
+    let texts = ["one", "two", &long[0], &long[1]];
+    for seed in 1..200_u64 {
+        let mut state = seed;
+        let mut random = |below: u64| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 33) % below
+        };
+        let (mut a, mut b) = (Computer::new(), Computer::new());
+        for step in 0..30 {
+            let (one, other) = match random(2) {
+                0 => (&mut a, &mut b),
+                _ => (&mut b, &mut a),
+            };
+            one.clipboard.copy(texts[random(4) as usize]);
+            // Not the last one, which would rightly stay where it is.
+            one.clipboard.private = step < 29 && random(5) == 0;
+            one.look();
+            // At least what was on its way and the new beginning, so that two never cross.
+            for _ in 0..2 + random(6) {
+                other.hear(one);
+                one.hear(other);
+                if random(2) == 0 {
+                    other.look();
+                }
+            }
+        }
+        // Which one it is depends on what was still on its way.
+        settle(&mut a, &mut b);
+        let same = a.clipboard.text();
+        assert_both_have(&mut a, &mut b, &same);
+        // With nothing on the way, the next copy wins.
+        let last = texts[random(4) as usize];
+        a.clipboard.copy(last);
+        assert_both_have(&mut a, &mut b, last);
+    }
 }
 
 /// The thread, from one connection to the next.

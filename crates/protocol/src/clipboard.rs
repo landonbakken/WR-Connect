@@ -22,6 +22,9 @@ pub enum Clip {
     Piece(Vec<u8>),
     /// Something was copied that is too large to send.
     TooLarge,
+    /// Something was copied that is not sent, so what was sent before may be gone there. It says
+    /// nothing about what that was.
+    Changed,
 }
 
 impl Message for Clip {
@@ -31,7 +34,7 @@ impl Message for Clip {
         let good = match self {
             Self::Text { length } => (1..=MAX_TEXT_LEN).contains(&(*length as usize)),
             Self::Piece(bytes) => (1..=MAX_PIECE_LEN).contains(&bytes.len()),
-            Self::TooLarge => true,
+            Self::TooLarge | Self::Changed => true,
         };
         if good { Ok(()) } else { Err(Error::OutOfRange) }
     }

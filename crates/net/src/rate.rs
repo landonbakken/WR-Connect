@@ -14,7 +14,8 @@
 //!
 //! The rate is for everything together. Sound takes its part first and never waits for its share, so
 //! the video gets the rest, from the first packet of sound to a little after the last one. While
-//! something copied is sent, that gets a small part too, and all that the video leaves over.
+//! something long that was copied is sent, that gets a small part too, and all that the video leaves
+//! over.
 
 use std::any::Any;
 use std::collections::VecDeque;
@@ -95,6 +96,9 @@ const SOUND_ENDS: Duration = Duration::from_millis(500);
 /// The part of the rate that something copied gets next to video that uses all it can. More would
 /// spoil the picture, and less would take minutes on a slow network.
 const COPIED: f64 = 0.25;
+/// Up to this much is soon gone, and the video keeps everything. Less room for a moment could make
+/// the picture smaller for longer.
+const SHORT_COPY: usize = 8 * 1024;
 /// Without any of it for this long, the video gets its part.
 const COPIED_ENDS: Duration = Duration::from_millis(200);
 
@@ -130,6 +134,8 @@ pub struct Rate {
     /// The same for something copied, and when the last of it was sent.
     copied: f64,
     copied_at: Option<Instant>,
+    /// How many bytes of it there were since it last paused that long.
+    copied_in_a_row: usize,
     /// The frames newer than the newest that arrived, when they were sent, and their bytes.
     unanswered: VecDeque<(u32, Instant, usize)>,
 }
@@ -198,6 +204,7 @@ impl Rate {
             owed_at: now,
             copied: 0.0,
             copied_at: None,
+            copied_in_a_row: 0,
             unanswered: VecDeque::new(),
         }
     }
@@ -215,8 +222,8 @@ impl Rate {
     /// What the others leave to the video, in bits a second. Never less than the least video.
     fn video(&self) -> f64 {
         let copied = match self.copied_at {
-            Some(_) => self.target * COPIED,
-            None => 0.0,
+            Some(_) if self.copied_in_a_row > SHORT_COPY => self.target * COPIED,
+            _ => 0.0,
         };
         (self.target - self.sound - copied).max(LEAST)
     }
@@ -387,8 +394,10 @@ impl Rate {
         if self.sound > 0.0 && now.saturating_duration_since(self.sound_at) >= SOUND_ENDS {
             self.set_sound(0.0);
         }
-        self.copied_at
-            .take_if(|at| now.saturating_duration_since(*at) >= COPIED_ENDS);
+        let ended = |at: &mut Instant| now.saturating_duration_since(*at) >= COPIED_ENDS;
+        if self.copied_at.take_if(ended).is_some() {
+            self.copied_in_a_row = 0;
+        }
         if self.late.is_some() || self.draining.is_some() {
             return;
         }
@@ -459,6 +468,7 @@ impl Rate {
             && (self.in_flight + self.waiting) as f64 <= self.carries(self.usual() + AHEAD);
         if has_room {
             self.copied += bytes as f64;
+            self.copied_in_a_row = self.copied_in_a_row.saturating_add(bytes);
             self.waiting += bytes as u64;
         }
         has_room

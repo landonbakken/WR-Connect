@@ -99,6 +99,32 @@ fn what_the_video_leaves_over_is_used() {
     assert!((all * 9 / 10..all * 11 / 10).contains(&alone), "{alone}");
 }
 
+#[test]
+fn a_short_copy_takes_nothing_from_the_video() {
+    let start = Instant::now();
+    let mut rate = Rate::new(start);
+    let mut at = 0;
+    // What the video may use right after this much more was sent.
+    let mut copied = |rate: &mut Rate, kib: usize| {
+        for _ in 0..kib {
+            while !rate.has_room(start + ms(at), 1024) {
+                at += 1;
+            }
+            rate.packets_sent(start + ms(at), 1024);
+            rate.arrived_with(start + ms(at), 0);
+        }
+        let target = rate.target_kbps();
+        at += 200;
+        rate.tick(start + ms(at));
+        target
+    };
+    assert_eq!(copied(&mut rate, 1), START_KBPS);
+    assert_eq!(copied(&mut rate, 8), START_KBPS);
+    assert_eq!(copied(&mut rate, 9), START_KBPS * 3 / 4);
+    // After a pause it starts from nothing.
+    assert_eq!(copied(&mut rate, 1), START_KBPS);
+}
+
 fn piece(number: u8) -> Clip {
     Clip::Piece(vec![number; MAX_PIECE_LEN])
 }

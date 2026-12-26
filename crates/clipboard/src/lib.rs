@@ -13,6 +13,7 @@
 //!   programs change them.
 //!
 //! Text that is copied twice is sent twice: the other clipboard may have changed in the meantime.
+//! For the same reason, a copy of something that is not sent makes the other side forget the hash.
 //!
 //! What was copied last on this computer wins over what is still arriving from the other one.
 
@@ -136,6 +137,11 @@ pub struct Exchange {
     /// The hash of the text that came last.
     received: Option<[u8; 32]>,
     outgoing: Option<Outgoing>,
+    /// Something was copied here that is not sent, and the other side has not been told.
+    changed: bool,
+    /// Something new came from the other computer since a text was last copied here, so it may have
+    /// given up what is being sent.
+    interrupted: bool,
     /// The number of the next message, once it may be sent.
     permit: Option<u32>,
     arriving: Option<Arriving>,
@@ -169,6 +175,8 @@ impl Exchange {
             tries: 0,
             received: None,
             outgoing: None,
+            changed: false,
+            interrupted: false,
             permit: None,
             arriving: None,
             arrived: None,
@@ -188,6 +196,8 @@ impl Exchange {
                 Err(Busy) => {
                     self.seen = number;
                     tell(Say::Problem(NOT_READ));
+                    self.changed = true;
+                    self.send(tell);
                 }
             }
         }
@@ -217,18 +227,19 @@ impl Exchange {
                 // Many programs change the clipboard several times for one copy. That must not start
                 // a long text again and again.
                 let same = |old: &Outgoing| matches!(old, Outgoing::Text(old, _) if *old == text);
-                if !self.outgoing.as_ref().is_some_and(same) {
+                let interrupted = std::mem::take(&mut self.interrupted);
+                if interrupted || !self.outgoing.as_ref().is_some_and(same) {
                     self.outgoing = Some(Outgoing::Text(text, None));
                 }
-                self.received = None;
+                (self.received, self.changed) = (None, false);
             }
             Found::TooLarge => {
                 self.outgoing = Some(Outgoing::TooLarge);
-                self.received = None;
+                (self.received, self.changed) = (None, false);
                 tell(Say::TooLargeHere);
             }
             // The hash stays: a program that puts the text back may empty the clipboard first.
-            Found::Nothing => {}
+            Found::Nothing => self.changed = true,
         }
         (self.arriving, self.arrived) = (None, None);
         self.send(tell);
@@ -241,17 +252,20 @@ impl Exchange {
     }
 
     fn send(&mut self, tell: &mut impl FnMut(Say)) {
-        let (Some(id), Some(outgoing)) = (self.permit, &mut self.outgoing) else {
+        let Some(id) = self.permit else {
             return;
         };
-        let (clip, is_last) = match outgoing {
-            Outgoing::TooLarge => (Clip::TooLarge, true),
-            Outgoing::Text(text, sent @ None) => {
+        let (clip, is_last) = match &mut self.outgoing {
+            // Only after any text, which the other side remembers once it is all there.
+            None if std::mem::take(&mut self.changed) => (Clip::Changed, true),
+            None => return,
+            Some(Outgoing::TooLarge) => (Clip::TooLarge, true),
+            Some(Outgoing::Text(text, sent @ None)) => {
                 *sent = Some(0);
                 let length = text.len() as u32;
                 (Clip::Text { length }, false)
             }
-            Outgoing::Text(text, Some(sent)) => {
+            Some(Outgoing::Text(text, Some(sent))) => {
                 let end = text.len().min(*sent + MAX_PIECE_LEN);
                 let piece = text.as_bytes()[*sent..end].to_vec();
                 *sent = end;
@@ -267,6 +281,7 @@ impl Exchange {
 
     /// Takes a message of the other computer.
     pub fn heard(&mut self, clip: Clip, tell: &mut impl FnMut(Say)) {
+        self.interrupted |= !matches!(clip, Clip::Piece(_));
         match clip {
             Clip::Text { length } => {
                 self.arriving = Some(Arriving {
@@ -280,6 +295,9 @@ impl Exchange {
                 self.received = None;
                 tell(Say::TooLargeThere);
             }
+            // What came from there may be gone there, so it can be sent back. Nothing is written,
+            // and what is arriving goes on.
+            Clip::Changed => self.received = None,
         }
         tell(Say::Taken);
     }
