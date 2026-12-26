@@ -57,16 +57,11 @@ The owner approved this design on 2026-12-24 (§3, §10): a small keeper service
   The host creates one long random key on first run. Each side sends an HMAC, labelled with its own side, made with the key over exported keying material from the TLS session, so the key itself is never sent. Its format never changes, because it runs before the version check. Reject all input, video and clipboard messages until it passes. A wrong key gives a clear message, and repeated failures are slowed down. Until the tray exists, both sides read the key from a file outside the repo.
 - Bind the host to one configurable UDP port on the Tailscale interface only, found with `tailscale ip -4` or by interface address, with LAN access as an explicit setting. after: Add the QUIC connection
   If Tailscale is not running, wait, retry and report why. The client accepts an IP address or a MagicDNS name.
-- Write basic statistics to the log: FPS, bitrate, round-trip time, loss, encode and decode time, and estimated latency. Done when growing delay would be visible. after: Show video in an SDL3 window
+- Write basic statistics to the log: FPS, bitrate, round-trip time, loss, encode and decode time, and estimated latency. Done when growing delay would be visible. after: Connect the client
 - Stop sending video when the screen is unchanged, apart from a few extra frames after motion so text sharpens, and send a heartbeat so a still screen is not seen as a dead connection. after: Encode H.264
-- Show video in an SDL3 window, scaled to fit with letterboxing, with at most one decoded frame waiting and always the newest shown. after: Decode H.264
-- Send keys as USB HID usages (SDL scancodes) and inject them on the host with `SendInput` scancodes, including extended keys. The host's layout decides the character. after: Add the QUIC connection
-  Automated tests cover the key mapping. Check Right Ctrl, Right Alt/AltGr, Print Screen, Pause, numpad, arrow keys and media keys.
-- Send absolute mouse positions, buttons and scrolling, with tests for letterboxing and display scaling. after: Show video in an SDL3 window
-  Left, right, middle and both side buttons, plus vertical and horizontal scrolling with high-resolution deltas.
-- Draw the cursor on the client using the host's cursor shape, and do not also draw it in the video. after: Send absolute mouse positions
-- Release every held key and button on the host when the client loses focus, disconnects or sends no heartbeat for 1 second, with automated tests. after: Send keys as USB HID usages
-  The client also sends an explicit release-all on focus loss. Each heartbeat carries the full set of held keys, so one still held after a short dropout is pressed again. M2 adds the immersive toggle and takeover cases.
+- Connect the client: network, decoder, window, cursor and input in one program, reading the host key from a file. Done when this laptop shows its own screen in a client window through `wr-connect-host console`. after: Add the QUIC connection
+  The parts are built and tested apart. Always show the newest picture, with at most one waiting. Send release-all on focus loss, and heartbeats with the held keys.
+  For the owner test: Right Ctrl, Right Alt/AltGr, Print Screen, Pause, numpad, arrow and media keys, both side buttons, both scroll directions, drags that leave the window, display scaling, and whether the picture freezes while the window is dragged.
 - Add a simulated network with delay, jitter and loss to the automated tests. after: Add video packetizing
 - Owner test, then stop: hand over exact build, run and test instructions.
   Include what could not be tested without the host: capture coming back after a resolution change, HDR on and off, display sleep, UAC and lock, and hardware encoding on its graphics card.
