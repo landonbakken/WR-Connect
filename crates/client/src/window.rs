@@ -12,7 +12,7 @@ use sdl3::mouse as mouse_util;
 use sdl3::pixels::{Color, PixelFormat};
 use sdl3::render::{WindowCanvas, create_renderer};
 use sdl3::surface::Surface;
-use sdl3::sys::{mouse, pixels, properties, rect, render, surface};
+use sdl3::sys::{events, mouse, pixels, properties, rect, render, surface};
 use sdl3::{EventPump, Sdl};
 use wr_connect_protocol::messages::Cursor;
 
@@ -404,6 +404,18 @@ impl Window {
         // A cursor that cannot be made leaves the one before, which must not end the session.
         let _ = self.show_cursor();
         Ok(event)
+    }
+
+    /// Whether an event is waiting, so that `wait` would not sleep.
+    pub fn has_events(&mut self) -> bool {
+        self.events.pump_events();
+        // SAFETY: it only looks in SDL's queue, on the thread that pumps it.
+        unsafe {
+            events::SDL_HasEvents(
+                events::SDL_EVENT_FIRST.into(),
+                events::SDL_EVENT_LAST.into(),
+            )
+        }
     }
 
     /// Shows the host's cursor, or hides it. Shape and place may come in any order. An error

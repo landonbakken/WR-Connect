@@ -1,0 +1,201 @@
+//! Statistics about the video. Nothing here says what is on the screen, what is typed or who is
+//! connected, so all of it may be logged.
+
+use std::fmt;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use wr_connect_protocol::video::Frame;
+
+/// The fastest frame is forgotten after one to two of these, because the two clocks drift apart,
+/// typically by a few milliseconds a minute.
+const FORGET_AFTER: Duration = Duration::from_secs(60);
+
+/// Estimates how long ago the host captured a picture.
+///
+/// The clocks of two computers differ by an unknown amount, so the times cannot simply be
+/// subtracted. Instead the fastest recent frame is taken to have needed only what is known:
+/// encoding and half a round trip. Every other frame is compared with that one. So growing delay
+/// shows, but a delay that every frame has had for minutes shows only as far as it is in the
+/// round trip.
+#[derive(Default)]
+pub struct Delay {
+    /// The smallest difference between the clocks since `since`, and in the time before that, in
+    /// microseconds.
+    offset: Option<i128>,
+    offset_before: Option<i128>,
+    since: Duration,
+}
+
+impl Delay {
+    /// `captured` is on the host's clock. `arrived` and `done` are on this computer's. `known` is
+    /// the time to encode and half a round trip.
+    pub fn add(
+        &mut self,
+        captured: Duration,
+        arrived: Duration,
+        done: Duration,
+        known: Duration,
+    ) -> Duration {
+        let us = |time: Duration| time.as_micros() as i128;
+        if arrived.saturating_sub(self.since) > FORGET_AFTER {
+            self.offset_before = self.offset.take();
+            self.since = arrived;
+        }
+        let offset = us(arrived) - us(captured) - us(known);
+        let offset = self.offset.map_or(offset, |lowest| lowest.min(offset));
+        self.offset = Some(offset);
+        let offset = self.offset_before.map_or(offset, |old| old.min(offset));
+        let delay = us(done) - us(captured) - offset;
+        Duration::from_micros(delay.try_into().unwrap_or(0))
+    }
+}
+
+#[derive(Default)]
+struct Sum {
+    count: u32,
+    total: Duration,
+    longest: Duration,
+}
+
+impl Sum {
+    fn add(&mut self, time: Duration) {
+        self.count += 1;
+        self.total += time;
+        self.longest = self.longest.max(time);
+    }
+
+    fn average(&self) -> Option<Duration> {
+        self.total.checked_div(self.count)
+    }
+}
+
+struct Counts {
+    since: Instant,
+    shown_before: u64,
+    /// Every frame that the host sent, from the newest one's ID.
+    sent: u64,
+    bytes: u64,
+    decoding: Sum,
+    delays: Sum,
+    delay: Delay,
+    round_trip: Duration,
+    encoding: Option<Duration>,
+}
+
+/// Counts what the threads of a session do.
+pub struct Stats {
+    start: Instant,
+    counts: Mutex<Counts>,
+}
+
+impl Stats {
+    pub fn new(now: Instant) -> Self {
+        Self {
+            start: now,
+            counts: Mutex::new(Counts {
+                since: now,
+                shown_before: 0,
+                sent: 0,
+                bytes: 0,
+                decoding: Sum::default(),
+                delays: Sum::default(),
+                delay: Delay::default(),
+                round_trip: Duration::ZERO,
+                encoding: None,
+            }),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Counts> {
+        self.counts.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn arrived(&self, frame: &Frame) {
+        let mut counts = self.lock();
+        counts.sent = u64::from(frame.info.id) + 1;
+        counts.bytes += frame.data.len() as u64;
+    }
+
+    /// A frame arrived, was decoded and was handed to the window at these times.
+    pub fn decoded(&self, captured_us: u64, arrived: Instant, decoded: Instant, done: Instant) {
+        let mut counts = self.lock();
+        counts.decoding.add(decoded - arrived);
+        let known = counts.encoding.unwrap_or_default() + counts.round_trip / 2;
+        let delay = counts.delay.add(
+            Duration::from_micros(captured_us),
+            arrived - self.start,
+            done - self.start,
+            known,
+        );
+        counts.delays.add(delay);
+    }
+
+    pub fn encoding(&self, time: Duration) {
+        self.lock().encoding = Some(time);
+    }
+
+    pub fn round_trip(&self, time: Duration) {
+        self.lock().round_trip = time;
+    }
+
+    /// What happened since the last report. `shown` is how many pictures were shown in total.
+    pub fn report(&self, now: Instant, shown: u64) -> Report {
+        let mut counts = self.lock();
+        let decoding = std::mem::take(&mut counts.decoding);
+        let delays = std::mem::take(&mut counts.delays);
+        Report {
+            time: now - std::mem::replace(&mut counts.since, now),
+            shown: shown - std::mem::replace(&mut counts.shown_before, shown),
+            bytes: std::mem::take(&mut counts.bytes),
+            round_trip: counts.round_trip,
+            decoding: decoding.average(),
+            encoding: counts.encoding,
+            delay: delays.average().map(|average| (average, delays.longest)),
+            skipped: counts.sent.saturating_sub(shown),
+        }
+    }
+}
+
+/// What to show or log. The times are averages.
+#[derive(Debug, Clone)]
+pub struct Report {
+    pub time: Duration,
+    pub shown: u64,
+    pub bytes: u64,
+    pub round_trip: Duration,
+    /// `None` if there were no frames, as when the screen is still.
+    pub decoding: Option<Duration>,
+    pub encoding: Option<Duration>,
+    /// From the capture until the picture was handed to the window, see [`Delay`], and the longest
+    /// one. The window and the display add up to a few more milliseconds.
+    pub delay: Option<(Duration, Duration)>,
+    /// How many frames were sent but not shown since the start. It may count one that is about to
+    /// be shown.
+    pub skipped: u64,
+}
+
+impl fmt::Display for Report {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let seconds = self.time.as_secs_f64().max(0.001);
+        let ms = |time: Duration| time.as_secs_f64() * 1000.0;
+        write!(
+            f,
+            "{:.1} pictures a second, {:.1} Mbps, round trip {:.1} ms",
+            self.shown as f64 / seconds,
+            self.bytes as f64 * 8.0 / 1e6 / seconds,
+            ms(self.round_trip),
+        )?;
+        if let Some(time) = self.encoding {
+            write!(f, ", encoding {:.1} ms", ms(time))?;
+        }
+        if let Some(time) = self.decoding {
+            write!(f, ", decoding {:.1} ms", ms(time))?;
+        }
+        if let Some((average, longest)) = self.delay {
+            let (average, longest) = (ms(average), ms(longest));
+            write!(f, ", delay about {average:.0} ms (longest {longest:.0})")?;
+        }
+        write!(f, ", {} skipped so far", self.skipped)
+    }
+}
