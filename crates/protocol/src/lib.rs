@@ -7,4 +7,5 @@
 pub mod framing;
 pub mod handshake;
 pub mod messages;
+pub mod sound;
 pub mod video;

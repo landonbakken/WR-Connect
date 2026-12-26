@@ -7,7 +7,7 @@ use std::fmt;
 use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -17,8 +17,9 @@ use quinn::{AsyncUdpSocket, Endpoint, EndpointConfig, TokioRuntime, UdpPoller};
 use tokio::runtime::Builder;
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
-use tokio::time::{Instant, Sleep, sleep, sleep_until};
+use tokio::time::{Instant, Sleep, interval, sleep, sleep_until};
 use wr_connect_protocol::messages::{Cursor, HostControl, Input, Place};
+use wr_connect_protocol::sound::{FULL_KBPS, Packet, data_len, kbps_beside};
 use wr_connect_protocol::video::{Frame, FrameInfo, HEADER_LEN, Ordered};
 use wr_connect_update::VERSION;
 
@@ -131,20 +132,37 @@ pub struct Second {
     /// The longest time from the host's cursor or the client's input to the other side.
     pub cursor: u128,
     pub input: u128,
+    /// From when each packet of sound was played on the host until it arrived.
+    pub sound: Vec<u128>,
 }
 
 /// Connects under the first conditions, which change at the times given in seconds, and returns
 /// what happened in each second.
 pub fn run(script: &[(f64, Conditions)], seconds: usize, seed: u64) -> Vec<Second> {
+    run_playing(script, seconds, seed, false)
+}
+
+/// The same, and the host plays sound if `playing`.
+pub fn run_playing(
+    script: &[(f64, Conditions)],
+    seconds: usize,
+    seed: u64,
+    playing: bool,
+) -> Vec<Second> {
     let runtime = Builder::new_current_thread()
         .enable_all()
         .start_paused(true)
         .build()
         .unwrap();
-    runtime.block_on(play(script.to_vec(), seconds, seed))
+    runtime.block_on(play(script.to_vec(), seconds, seed, playing))
 }
 
-async fn play(script: Vec<(f64, Conditions)>, seconds: usize, seed: u64) -> Vec<Second> {
+async fn play(
+    script: Vec<(f64, Conditions)>,
+    seconds: usize,
+    seed: u64,
+    playing: bool,
+) -> Vec<Second> {
     let now = Instant::now().into_std();
     let way = |seed| Arc::new(Mutex::new(Link::new(script[0].1, seed, now)));
     let (to_host, to_client): (Way, Way) = (way(seed), way(seed + 1000));
@@ -201,6 +219,29 @@ async fn play(script: Vec<(f64, Conditions)>, seconds: usize, seed: u64) -> Vec<
             told_too.place.send_replace(Some(Cursor::Place(place)));
         }
     });
+    let video_kbps = Arc::new(AtomicU32::new(START_KBPS));
+    if playing {
+        let (told, video_kbps) = (told.clone(), video_kbps.clone());
+        tokio::spawn(async move {
+            let (mut every, mut kbps) = (interval(Duration::from_millis(10)), FULL_KBPS);
+            for number in 0..u32::MAX {
+                every.tick().await;
+                kbps = kbps_beside(video_kbps.load(Relaxed), kbps);
+                let _ = told.sound.send(Packet {
+                    number,
+                    captured_us: start.elapsed().as_micros() as u64,
+                    data: Some(vec![0x5A; data_len(kbps)]),
+                });
+            }
+        });
+        let (connection, noted) = (connection.clone(), note.clone());
+        tokio::spawn(async move {
+            while let Ok(bytes) = connection.read_datagram().await {
+                let late = since(Packet::from_bytes(&bytes).unwrap().captured_us / 1000);
+                noted(&mut |second| second.sound.push(late));
+            }
+        });
+    }
     // The host's agent and main.
     let noted = note.clone();
     tokio::spawn(async move {
@@ -210,6 +251,7 @@ async fn play(script: Vec<(f64, Conditions)>, seconds: usize, seed: u64) -> Vec<
             let sent = match events.noticed(event).unwrap() {
                 HostEvent::Bitrate { kbps: new } => {
                     kbps = new;
+                    video_kbps.store(new, Relaxed);
                     false
                 }
                 HostEvent::Input(Input::MouseMove { x, .. }) => {

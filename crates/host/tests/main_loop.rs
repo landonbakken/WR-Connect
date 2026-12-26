@@ -26,11 +26,17 @@ fn name(action: &Action) -> String {
         Action::StartNetwork { run, address } => format!("start network {run} at {address}"),
         Action::StartAgent { run, session } => format!("start agent {run} in {session}"),
         Action::StartHelper { run, session } => format!("start helper {run} in {session}"),
-        Action::ToHelper(MainToHelper::Stop) => "helper: stop".into(),
+        Action::ToHelper(message) => match message {
+            MainToHelper::Begin { sound_kbps } => format!("helper: begin {sound_kbps}"),
+            MainToHelper::SoundBitrate { kbps } => format!("helper: sound {kbps}"),
+            MainToHelper::End => "helper: end".into(),
+            MainToHelper::Stop => "helper: stop".into(),
+        },
         Action::ToNetwork(message) => match message {
             MainToNetwork::Start { .. } => panic!("only the caller has the key"),
             MainToNetwork::Frame(frame) => format!("network: frame {}", frame.id),
             MainToNetwork::Cursor(_) => "network: cursor".into(),
+            MainToNetwork::Sound(packet) => format!("network: sound {}", packet.number),
             MainToNetwork::Stats { encode_us } => format!("network: stats {encode_us}"),
             MainToNetwork::UpdateStatus(failure) => match failure {
                 Some(failure) => format!("network: rolled back {}", failure.reason),

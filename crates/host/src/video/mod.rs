@@ -25,7 +25,7 @@ use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerforma
 use wr_connect_update::Outcome;
 
 /// Adds what was being done to a Windows error, and keeps the exact code.
-trait Explain<T> {
+pub(crate) trait Explain<T> {
     fn explain(self, what: &str) -> Outcome<T>;
 }
 
@@ -35,7 +35,7 @@ impl<T> Explain<T> for windows::core::Result<T> {
     }
 }
 
-fn explain(what: &str, e: &windows::core::Error) -> String {
+pub(crate) fn explain(what: &str, e: &windows::core::Error) -> String {
     let code = e.code().0 as u32;
     format!("{what} failed: {} (0x{code:08X})", e.message().trim())
 }

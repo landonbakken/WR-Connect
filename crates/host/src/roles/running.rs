@@ -4,6 +4,7 @@
 use std::io::{self, Read, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::thread::{Builder, JoinHandle, sleep};
 use std::time::{Duration, Instant};
@@ -22,6 +23,8 @@ use crate::link::{Receiver, Sender, pipes};
 
 /// Messages that may wait for a role. More means that it does not read them.
 const WAITING: usize = 1024;
+/// Packets of sound that may wait for the network process, 100 ms. More are thrown away.
+const SOUND_WAITS: usize = 10;
 /// How long a new agent or helper has to open its pipes. Less than main waits for its first message.
 const CONNECT_WITHIN: Duration = Duration::from_secs(10);
 /// How long a process may take to end after its pipe was closed, before the log says that it did
@@ -45,6 +48,8 @@ pub struct Roles {
     network: Role<SocketAddr, MainToNetwork>,
     agent: Role<u32, MainToAgent>,
     helper: Role<u32, MainToHelper>,
+    /// Each packet of sound that waits for the network process has a copy.
+    sound: Arc<()>,
 }
 
 impl Roles {
@@ -124,6 +129,7 @@ impl Roles {
                 start_helper,
                 |run, message| Event::Helper { run, message },
             )?,
+            sound: Arc::default(),
         })
     }
 
@@ -133,9 +139,14 @@ impl Roles {
             Action::StartNetwork { run, address } => self.network.start(run, address),
             Action::StartAgent { run, session } => self.agent.start(run, session),
             Action::StartHelper { run, session } => self.helper.start(run, session),
-            Action::ToNetwork(message) => return self.network.send(message),
-            Action::ToAgent(message) => return self.agent.send(message),
-            Action::ToHelper(message) => return self.helper.send(message),
+            Action::ToNetwork(message @ MainToNetwork::Sound(_)) => {
+                if Arc::strong_count(&self.sound) <= SOUND_WAITS {
+                    return self.network.send((message, Some(self.sound.clone())));
+                }
+            }
+            Action::ToNetwork(message) => return self.network.send((message, None)),
+            Action::ToAgent(message) => return self.agent.send((message, None)),
+            Action::ToHelper(message) => return self.helper.send((message, None)),
             Action::Kill { run } => {
                 self.network.kill(run);
                 self.agent.kill(run);
@@ -189,11 +200,14 @@ impl Running for Agent {
 /// A new process, and its pipes if it opened them.
 type Started<C, W, M, R, N> = (C, Outcome<(Sender<W, M>, Receiver<R, N>)>);
 
+/// A message, and what is dropped once it is written.
+type Waiting<M> = (M, Option<Arc<()>>);
+
 enum Order<P, M> {
     Start {
         run: u32,
         place: P,
-        messages: mpsc::Receiver<M>,
+        messages: mpsc::Receiver<Waiting<M>>,
     },
     Kill {
         run: u32,
@@ -205,7 +219,7 @@ struct Role<P, M> {
     orders: mpsc::Sender<Order<P, M>>,
     thread: JoinHandle<()>,
     /// The newest process, and the messages to it.
-    newest: Option<(u32, SyncSender<M>)>,
+    newest: Option<(u32, SyncSender<Waiting<M>>)>,
 }
 
 impl<P: Send + 'static, M: Message + Send + 'static> Role<P, M> {
@@ -285,7 +299,7 @@ impl<P: Send + 'static, M: Message + Send + 'static> Role<P, M> {
         });
     }
 
-    fn send(&mut self, message: M) -> Option<Event> {
+    fn send(&mut self, message: Waiting<M>) -> Option<Event> {
         let (run, messages) = self.newest.as_ref()?;
         match messages.try_send(message) {
             Err(TrySendError::Full(_)) => Some(Event::Ended {
@@ -308,7 +322,7 @@ fn talk<W, M, R, N>(
     run: u32,
     process: Process,
     mut to: Sender<W, M>,
-    messages: mpsc::Receiver<M>,
+    messages: mpsc::Receiver<Waiting<M>>,
     mut from: Receiver<R, N>,
     tell: &SyncSender<Event>,
     event: fn(u32, N) -> Event,
@@ -321,7 +335,7 @@ where
 {
     let (writes, tells) = (process.clone(), tell.clone());
     Builder::new().spawn(move || {
-        for message in messages {
+        for (message, _waits) in messages {
             if let Err(e) = to.send(&message) {
                 let _ = tells.send(ended(run, &writes, &e.to_string()));
                 return;

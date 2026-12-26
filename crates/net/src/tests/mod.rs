@@ -10,6 +10,7 @@ mod rate;
 mod relay;
 mod session;
 mod simulation;
+mod sound;
 mod take_over;
 mod video;
 
