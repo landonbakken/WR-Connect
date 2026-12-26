@@ -43,6 +43,16 @@ pub fn read_key(path: &Path) -> Result<HostKey, String> {
         }
         opened => opened.map_err(what)?,
     };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if opened.metadata().map_err(what)?.permissions().mode() & 0o077 != 0 {
+            return Err(format!(
+                "Other users of this computer can open the host key in {file}. Run: chmod 600 \
+                 '{file}'"
+            ));
+        }
+    }
     let mut bytes = Vec::new();
     opened
         .take(MAX_KEY_BYTES)

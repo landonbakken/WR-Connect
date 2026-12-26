@@ -1,7 +1,7 @@
 //! Whole sessions over 127.0.0.1, with a real host connection, video of generated pictures, and
 //! SDL's dummy video driver. Events go in SDL's own queue, so no real input is made or read.
 
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -28,6 +28,9 @@ struct Player {
     shown: Receiver<u64>,
     clip: Vec<Vec<u8>>,
     next: u32,
+    /// Makes the client's loop stop for a while with these events waiting, as dragging the
+    /// window does on Windows.
+    stall: Sender<Vec<Event>>,
 }
 
 impl Player {
@@ -89,6 +92,23 @@ impl Player {
         assert!(input == wanted, "another input came first");
     }
 
+    fn wait_keyframe_request(&mut self) {
+        self.wait(|event| {
+            let request = HostEvent::Control(ClientControl::KeyframeRequest);
+            (std::mem::discriminant(&event) == std::mem::discriminant(&request)).then_some(())
+        });
+    }
+
+    /// Sends this many keyframes that cannot be decoded.
+    fn send_damaged_keyframes(&mut self, count: u32) {
+        for _ in 0..count {
+            let half = self.clip[0].len() / 2;
+            let damaged = self.clip[0][..half].to_vec();
+            self.send(true, &damaged);
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     fn wait_disconnected(&mut self) {
         self.wait(|event| matches!(event, HostEvent::Disconnected { .. }).then_some(()));
     }
@@ -106,6 +126,8 @@ fn session(sdl: &Sdl, view_only: bool, script: impl FnOnce(Player) + Send + 'sta
     let (host, events) = Host::listen(ANY, key()).unwrap();
     let address = host.address();
     let (tell, shown) = mpsc::channel();
+    let (stall, stalls) = mpsc::channel::<Vec<Event>>();
+    let queue = sdl.event().unwrap().event_sender();
     let player = Player {
         host,
         events,
@@ -113,6 +135,7 @@ fn session(sdl: &Sdl, view_only: bool, script: impl FnOnce(Player) + Send + 'sta
         shown,
         clip: clip(),
         next: 0,
+        stall,
     };
     let script = thread::spawn(move || {
         let mut player = player;
@@ -131,6 +154,12 @@ fn session(sdl: &Sdl, view_only: bool, script: impl FnOnce(Player) + Send + 'sta
         // The script may be done already.
         let _ = tell.send(total);
         last = Some(report);
+        if let Ok(events) = stalls.try_recv() {
+            for event in events {
+                queue.push_event(event).unwrap();
+            }
+            thread::sleep(Duration::from_millis(400));
+        }
     };
     let options = Options {
         view_only,
@@ -275,16 +304,15 @@ fn a_damaged_frame(sdl: &Sdl) {
         let half = player.clip[2].len() / 2;
         let damaged = player.clip[2][..half].to_vec();
         player.send(false, &damaged);
-        player.wait(|event| {
-            let request = HostEvent::Control(ClientControl::KeyframeRequest);
-            (std::mem::discriminant(&event) == std::mem::discriminant(&request)).then_some(())
-        });
+        player.wait_keyframe_request();
+        // And again, because no keyframe has come.
+        player.wait_keyframe_request();
         // Useless without the damaged one.
         player.play(3..6);
         player.play(6..12);
         player.wait_shown(8);
 
-        // It asks every 250 ms until the keyframe comes, and then no more.
+        // Once the keyframe has come, it asks no more.
         let mut quiet = 0;
         player.wait(|event| {
             assert!(!matches!(event, HostEvent::Control(_)), "it asked again");
@@ -295,6 +323,88 @@ fn a_damaged_frame(sdl: &Sdl) {
         player.wait_disconnected();
     });
     assert_eq!(outcome.last.skipped, 4);
+}
+
+fn no_typing_before_the_first_picture(sdl: &Sdl) {
+    session(sdl, false, |mut player| {
+        let heartbeat = |event| match event {
+            HostEvent::Input(Input::Heartbeat { keys, .. }) => {
+                assert!(keys.is_empty());
+                Some(())
+            }
+            HostEvent::Input(_) => panic!("input before the first picture"),
+            _ => None,
+        };
+        // The window is open once the first one has come.
+        player.wait(heartbeat);
+        player.push(press(Scancode::A));
+        // Heartbeats go all the same.
+        player.wait(heartbeat);
+        player.wait(heartbeat);
+        player.play(0..1);
+        player.wait_shown(1);
+        // Still held, so it repeats.
+        let mut repeat = press(Scancode::A);
+        if let Event::KeyDown { repeat, .. } = &mut repeat {
+            *repeat = true;
+        }
+        player.push(repeat);
+        player.push(press(Scancode::B));
+        player.expect(down(B));
+        player.push(QUIT);
+        player.wait_disconnected();
+    });
+}
+
+fn a_stalled_loop(sdl: &Sdl) {
+    session(sdl, false, |mut player| {
+        player.play(0..1);
+        player.wait_shown(1);
+        player.push(press(Scancode::A));
+        player.expect(down(A));
+        let release = key_event(Scancode::A, Mod::NOMOD, false);
+        let waiting = vec![mouse_move(640.0, 360.0), release];
+        player.stall.send(waiting).unwrap();
+        let moved = player.input();
+        assert!(matches!(moved, Input::MouseMove { .. }));
+        // No overdue heartbeat in between, which would still name the key.
+        let next = player.wait(|event| match event {
+            HostEvent::Input(input) => Some(input),
+            _ => None,
+        });
+        assert!(
+            next == Input::Key {
+                key: A,
+                down: false
+            },
+            "the release did not come next"
+        );
+        player.push(QUIT);
+        player.wait_disconnected();
+    });
+}
+
+fn video_that_cannot_be_decoded(sdl: &Sdl) {
+    let outcome = session(sdl, false, |mut player| {
+        player.send_damaged_keyframes(3);
+        player.wait_disconnected();
+    });
+    let End::Undecodable(why) = outcome.end else {
+        panic!("it ended in another way");
+    };
+    assert_eq!(why, "A video frame was damaged.");
+
+    // With a picture to keep showing, it carries on.
+    let outcome = session(sdl, false, |mut player| {
+        player.play(0..1);
+        player.wait_shown(1);
+        player.send_damaged_keyframes(4);
+        player.play(0..2);
+        player.wait_shown(3);
+        player.push(QUIT);
+        player.wait_disconnected();
+    });
+    assert_eq!(outcome.end, End::Closed);
 }
 
 fn view_only(sdl: &Sdl) {
@@ -361,6 +471,9 @@ fn sessions() {
     sdl3::hint::set("SDL_RENDER_DRIVER", "software");
     let sdl = sdl3::init().unwrap();
     pictures_and_input(&sdl);
+    no_typing_before_the_first_picture(&sdl);
+    a_stalled_loop(&sdl);
+    video_that_cannot_be_decoded(&sdl);
     a_damaged_frame(&sdl);
     view_only(&sdl);
     taken_over(&sdl);

@@ -18,7 +18,7 @@ wr-connect-client <host> [options]
   --stats       show statistics every 5 seconds
   --help        show this
 Exit codes: 0 window closed, 1 could not start or connect, 2 unknown words,
-3 connection lost, 4 another computer took over.";
+3 connection lost, 4 another computer took over, 5 the video cannot be decoded.";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {

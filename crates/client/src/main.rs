@@ -30,6 +30,12 @@ fn main() -> ExitCode {
             "Another computer took over the host, so this one was disconnected.".into(),
             4,
         ),
+        Ok(End::Undecodable(why)) => (
+            format!(
+                "The host's screen cannot be shown, because its video cannot be decoded. {why}"
+            ),
+            5,
+        ),
         Err(why) => (why, 1),
     };
     eprintln!("{text}");

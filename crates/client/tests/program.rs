@@ -36,6 +36,11 @@ fn exit_codes_and_what_is_printed() {
     let name = format!("wr-connect-program-{}.key", std::process::id());
     let path = std::env::temp_dir().join(name);
     fs::write(&path, key().to_text()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
     let (host, mut events) = Host::listen(ANY, key()).unwrap();
     let address = host.address().to_string();
     // Shows one picture, then stops.

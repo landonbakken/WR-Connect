@@ -28,6 +28,10 @@ const BUSY: Duration = Duration::from_millis(300);
 const WAITED: Duration = Duration::from_millis(1);
 /// The longest that closing waits for the last input to be sent.
 const LAST_INPUT: Duration = Duration::from_millis(300);
+/// The most events taken before the heartbeat gets its turn again.
+const MOST_EVENTS: u32 = 1000;
+/// This many keyframes that fail in a row say that the next one will not work either.
+const KEYFRAMES_TRIED: u32 = 3;
 
 pub struct Options<'a> {
     /// Send no input at all.
@@ -44,6 +48,8 @@ pub enum End {
     TakenOver,
     /// Why, in plain English.
     Lost(String),
+    /// No picture was ever shown, because the video cannot be decoded. Why, in plain English.
+    Undecodable(String),
 }
 
 /// Shows the host in a window until either side ends it. Must be called on the main thread.
@@ -64,7 +70,13 @@ pub fn run(sdl: &Sdl, connected: Connected, mut options: Options) -> Result<End,
     let stats = &Stats::new(Instant::now());
     let (tell, ended) = mpsc::channel();
     thread::scope(|scope| {
-        scope.spawn(move || decode_frames(video, decoder, pictures, stats));
+        let failed = tell.clone();
+        scope.spawn(move || {
+            if let Err(why) = decode_frames(video, decoder, pictures, stats) {
+                // An error means that the window is closing anyway.
+                let _ = failed.send(End::Undecodable(why));
+            }
+        });
         scope.spawn(move || read_events(events, &cursors, stats, &tell));
         let end = show(&mut window, title, &client, &ended, stats, &mut options);
         if let Some((_, report)) = options.stats {
@@ -78,18 +90,25 @@ pub fn run(sdl: &Sdl, connected: Connected, mut options: Options) -> Result<End,
 
 /// Decodes until the connection is over. After a frame that cannot be decoded, or when the
 /// decoder cannot keep up, it skips to the next keyframe, and the last picture stays.
+///
+/// Fails if keyframe after keyframe cannot be decoded and there never was a picture.
 pub fn decode_frames(
     mut video: Video,
     mut decoder: impl Decoder,
     mut pictures: PictureSender,
     stats: &Stats,
-) {
+) -> Result<(), String> {
     let mut backlog = Backlog::new(Instant::now());
     let mut skipping = false;
     let mut problem = String::new();
+    let mut any_decoded = false;
+    let mut failed_keyframes = 0;
+    let mut told = false;
     loop {
         let asked = Instant::now();
-        let Some(frame) = video.wait() else { return };
+        let Some(frame) = video.wait() else {
+            return Ok(());
+        };
         let arrived = Instant::now();
         stats.arrived(&frame);
         if frame.info.keyframe {
@@ -104,6 +123,8 @@ pub fn decode_frames(
         }
         match decoder.decode(&frame.data) {
             Ok(picture) => {
+                any_decoded = true;
+                failed_keyframes = 0;
                 let decoded = Instant::now();
                 pictures.send(&picture);
                 stats.decoded(frame.info.captured_us, arrived, decoded, Instant::now());
@@ -114,7 +135,20 @@ pub fn decode_frames(
                 // Once, because an unsuitable video fails again at every keyframe.
                 if why != problem {
                     eprintln!("{why}");
-                    problem = why;
+                    problem.clone_from(&why);
+                }
+                failed_keyframes += u32::from(frame.info.keyframe);
+                if failed_keyframes == KEYFRAMES_TRIED {
+                    if !any_decoded {
+                        return Err(why);
+                    }
+                    if !told {
+                        told = true;
+                        eprintln!(
+                            "The video still cannot be decoded. The last picture stays while the \
+                             host is asked for a new one."
+                        );
+                    }
                 }
             }
         }
@@ -185,11 +219,15 @@ fn show(
     let mut now = Instant::now();
     let mut controls = Controls::new(now);
     let mut queue = InputQueue::default();
+    // The window may open behind another one.
+    if !window.sdl_window().has_input_focus() {
+        controls.focus(false, &mut queue);
+    }
     let mut waiting = true;
     let mut reported = now;
-    let end = loop {
+    let end = 'session: loop {
         match ended.try_recv() {
-            // There is nobody left to send a release to.
+            // Nobody is left to send a release to, or nothing was ever pressed.
             Ok(end) => return Ok(end),
             Err(TryRecvError::Disconnected) => {
                 return Ok(End::Lost("The connection stopped working.".into()));
@@ -208,19 +246,32 @@ fn show(
             report(stats.report(now, window.shown()));
         }
 
-        let event = window.wait(controls.next_heartbeat().saturating_duration_since(now));
+        let mut timeout = controls.next_heartbeat().saturating_duration_since(now);
+        // Everything that is waiting goes first, so that a heartbeat never names a key whose
+        // release is still queued, as after the system has held up this loop.
+        for _ in 0..MOST_EVENTS {
+            match window.wait(timeout) {
+                Ok(None) => {}
+                Ok(Some(event)) if closes(&event) => break 'session Ok(End::Closed),
+                Ok(Some(event)) if is_alt_f4(&event) => {}
+                // Nobody should type into a screen that they cannot see.
+                Ok(Some(Event::KeyDown { .. })) if window.shown() == 0 => {}
+                Ok(Some(event)) => {
+                    controls.event(&event, window.letterbox(), &mut queue);
+                    send(&mut queue);
+                }
+                Err(why) => break 'session Err(why),
+            }
+            if !window.has_events() {
+                break;
+            }
+            timeout = Duration::ZERO;
+        }
         now = Instant::now();
         if waiting && window.shown() > 0 {
             waiting = false;
             // Only the title would be wrong.
             let _ = window.sdl_window().set_title(title);
-        }
-        match event {
-            Ok(None) => {}
-            Ok(Some(event)) if closes(&event) => break Ok(End::Closed),
-            Ok(Some(event)) if is_alt_f4(&event) => {}
-            Ok(Some(event)) => controls.event(&event, window.letterbox(), &mut queue),
-            Err(why) => break Err(why),
         }
     };
     controls.release_all(&mut queue);

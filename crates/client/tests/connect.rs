@@ -24,6 +24,8 @@ impl TempFile {
         let name = format!("wr-connect-{}-{name}", std::process::id());
         let path = std::env::temp_dir().join(name);
         fs::write(&path, bytes).unwrap();
+        #[cfg(unix)]
+        set_mode(&path, 0o600);
         Self(path)
     }
 }
@@ -32,6 +34,25 @@ impl Drop for TempFile {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
     }
+}
+
+#[cfg(unix)]
+fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_key_file_that_others_can_read_is_refused() {
+    let file = TempFile::new("open", key().to_text().as_bytes());
+    for mode in [0o640, 0o604, 0o620] {
+        set_mode(&file.0, mode);
+        let why = problem(read_key(&file.0));
+        assert!(why.contains("Run: chmod 600 '"), "{why}");
+    }
+    set_mode(&file.0, 0o400);
+    assert!(read_key(&file.0).is_ok());
 }
 
 /// Why it failed. `Connected` has no `Debug`, and neither has the key.
