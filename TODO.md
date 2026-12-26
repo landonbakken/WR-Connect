@@ -40,9 +40,7 @@ Windows client first. Ubuntu follows in Stage 4, so keep code that depends on th
 
 Everything on the clipboard works both ways, host to client and client to host: text, images, and files in Stage 2.
 
-- Sync clipboard text both ways while connected, Unicode up to 1 MB. Done when copying on either computer and pasting on the other works without loops.
-  Use a content hash and origin marker to prevent loops. Lowest priority, so it never delays input. Skip items that password managers mark as private. Say so when something is too large.
-- Sync clipboard images both ways as PNG, up to 20 MB each. Done when a large image causes no input lag. after: Sync clipboard text
+- Sync clipboard images both ways as PNG, up to 20 MB each. Done when a large image causes no input lag.
   Check the decoded dimensions before allocating memory.
 
 - Owner try-out, then stop: sound, text and images both ways, and the hotkeys above.
