@@ -88,16 +88,19 @@ An ordinary app cannot see or control UAC prompts, the lock screen, or the login
 | Role | Runs as | Job |
 |---|---|---|
 | Service (keeper) | SYSTEM, starts at boot | Downloads through a low-privilege helper, verifies and installs host updates, starts the host, rolls back. Rarely changes. |
-| Host main | SYSTEM, started by the keeper | Reports health to the keeper. Starts, watches and restarts the roles below. |
-| Network | Low-privilege service account | QUIC, host key check, message parsing |
-| Session agent | SYSTEM, in the active console session | Screen capture, encoding, keyboard and mouse |
-| User helper | The signed-in user | Tray icon, clipboard, sound |
+| Host main | SYSTEM, started by the keeper | Reports health to the keeper. Holds the host key and settings. Starts, watches and restarts the roles below, and passes everything between them. |
+| Network | LocalService without privileges, low integrity, cannot start programs | QUIC, host key check, message parsing |
+| Session agent | SYSTEM, in the active console session | Screen capture, encoding, cursor, keyboard and mouse |
+| User helper (M4) | The signed-in user | Tray icon, clipboard, sound |
 
-- Roles communicate over named pipes restricted to the expected accounts. Validate every message, since the network role handles untrusted data.
+- These are real, separate processes from M1. For development, `wr-connect-host console` runs the same roles as the current user, on this PC only, without installing anything.
+- Main is in the middle, and the others never talk to each other. Each link is two one-way pipes: inherited ones for the network process, and named ones for the session agent, because handles cannot be passed to another session. The names are random, only main's own account can open them, and each side checks the other's process ID.
+- Main checks every message from the network process again, and accepts input only while a client is connected.
+- Video moves one frame at a time. The agent captures only with main's permission, which comes back once the network process has sent the frame, so old video never queues up.
+- Each role reports every second from the loop that does its work. Main restarts one that ends, breaks the rules or goes silent for 5 seconds, waiting a little longer each time. This never ends main: a missing network, monitor or client must not look like a bad release to the keeper.
 - The user helper is absent before sign-in. Video and input must work without it.
 - The session agent follows the active input desktop (normal, UAC, lock, login) and reattaches capture and input when it changes.
-- The host main process follows sign-in, sign-out, lock and user-switch events and moves the session agent to the active console session.
-- Design for these roles from M1, even though M1 may run them from an elevated console.
+- When another session gets the monitor (sign-in, sign-out, user switch), main replaces the session agent and keeps the client connected.
 
 ## 4. Connection and security
 

@@ -1,0 +1,532 @@
+//! What main decides: when to start and end the other roles, what goes between them, and what to
+//! tell the keeper. Events in, actions out: no processes, pipes or clocks.
+//!
+//! The caller does the actions in order, and calls [`MainLoop::handle`] for every event and with a
+//! [`Event::Tick`] at least every [`TICK_EVERY`], all on one thread. Then a hang in it shows to the
+//! keeper as silence.
+//!
+//! Video moves one frame at a time. The agent may capture only when it has permission, a `SendNext`
+//! with a new ID. The frame with that ID uses it up, and main gives the next one once the network
+//! process says that the frame has left. So nothing queues up, and what is left over from an
+//! earlier client or process has an old ID and is ignored.
+//!
+//! No failure of another role ends main, because the keeper would take that for a bad release.
+
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+
+use wr_connect_protocol::messages::ClientControl;
+use wr_connect_update::contract::{ALIVE_EVERY, ToKeeper};
+use wr_connect_update::state::Failure;
+
+use crate::link::messages::{AgentToMain, Frame, MainToAgent, MainToNetwork, NetworkToMain};
+
+pub const TICK_EVERY: Duration = Duration::from_millis(250);
+/// A role that has started and sends no `Alive` for this long has hung.
+pub const SILENT_FOR: Duration = Duration::from_secs(5);
+/// How long a role has until its first `Alive`. Just after the PC starts, everything is slow.
+pub const START_WITHIN: Duration = Duration::from_secs(15);
+/// How long a role has to exit after `Stop`. Less than the keeper gives main.
+pub const LEAVE_WITHIN: Duration = Duration::from_secs(2);
+/// The wait before a failed role is started again. It doubles each time, up to the longest.
+pub const FIRST_WAIT: Duration = Duration::from_millis(250);
+pub const LONGEST_WAIT: Duration = Duration::from_secs(5);
+/// A role that ran this long before it failed gets the first wait again.
+pub const STEADY_AFTER: Duration = Duration::from_secs(10);
+/// Longer than this without any event means that main itself, or the whole PC, was paused.
+const PAUSED: Duration = Duration::from_secs(2);
+/// The video bitrate until the client asks for another.
+pub const FIRST_BITRATE_KBPS: u32 = 15_000;
+
+/// Something that happened. `run` is the number that came with the start of that process.
+pub enum Event {
+    Tick,
+    /// The session on the monitor, or `None` while there is none.
+    Console(Option<u32>),
+    /// Where to listen, or `None` while Tailscale has no address.
+    Address(Option<SocketAddr>),
+    /// The version that the keeper rolled back, if any.
+    UpdateStatus(Option<Failure>),
+    Network {
+        run: u32,
+        message: NetworkToMain,
+    },
+    Agent {
+        run: u32,
+        message: AgentToMain,
+    },
+    /// The process ended or could not be started, or its pipe closed or carried something invalid.
+    /// `why` is for the log.
+    Ended {
+        run: u32,
+        why: String,
+    },
+    /// The keeper said `STOP` or is gone.
+    Stop,
+}
+
+/// Something to do. Messages are for the newest process of that role. If one cannot be sent, its
+/// `Ended` event follows, so ignore the error.
+pub enum Action {
+    Keeper(ToKeeper),
+    /// Start the network process and send it `Start`, for which only the caller has the key.
+    StartNetwork {
+        run: u32,
+        address: SocketAddr,
+    },
+    StartAgent {
+        run: u32,
+        session: u32,
+    },
+    ToNetwork(MainToNetwork),
+    ToAgent(MainToAgent),
+    /// Close its pipes and make sure that the process is gone, if it is not already.
+    Kill {
+        run: u32,
+    },
+    Log(String),
+    /// Everything is released. End this program.
+    Exit,
+}
+
+pub struct MainLoop {
+    network: Role<SocketAddr>,
+    agent: Role<u32>,
+    session: Option<Session>,
+    rolled_back: Option<Failure>,
+    /// The number of the newest process.
+    last_run: u32,
+    /// The newest frame ID.
+    last_frame: u32,
+    /// When the keeper last heard from us. `None` before `READY`.
+    told: Option<Instant>,
+    last_event: Instant,
+    stopping: bool,
+    exited: bool,
+    actions: Vec<Action>,
+}
+
+/// From `Connected` to `Disconnected`, or to the end of the network process.
+struct Session {
+    bitrate_kbps: u32,
+    permit: Permit,
+}
+
+/// Who has the one permission to send a frame, and for which ID.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Permit {
+    /// Nobody, because there is no agent.
+    Free,
+    Agent(u32),
+    /// The network process is still sending the frame.
+    Network(u32),
+}
+
+impl MainLoop {
+    pub fn new(now: Instant) -> Self {
+        Self {
+            network: Role::new("network process", now),
+            agent: Role::new("session agent", now),
+            session: None,
+            rolled_back: None,
+            last_run: 0,
+            last_frame: 0,
+            told: None,
+            last_event: now,
+            stopping: false,
+            exited: false,
+            actions: Vec::new(),
+        }
+    }
+
+    pub fn handle(&mut self, event: Event, now: Instant) -> Vec<Action> {
+        if self.exited {
+            return Vec::new();
+        }
+        if now.saturating_duration_since(self.last_event) > PAUSED {
+            // The others were paused too, or their messages are still waiting to be read.
+            self.network.excuse(now);
+            self.agent.excuse(now);
+        }
+        self.last_event = now;
+        match event {
+            Event::Tick => {}
+            Event::Console(session) => self.agent.wanted = session,
+            Event::Address(address) => {
+                if self.network.wanted != address {
+                    self.log(match address {
+                        Some(address) => format!("The address to listen on is {address}."),
+                        None => "Tailscale has no address. Waiting for it.".into(),
+                    });
+                }
+                self.network.wanted = address;
+            }
+            Event::UpdateStatus(rolled_back) => {
+                if self.rolled_back != rolled_back {
+                    self.rolled_back = rolled_back;
+                    if self.network.running().is_some() {
+                        self.send_update_status();
+                    }
+                }
+            }
+            Event::Network { run, message } => {
+                if self.network.running() == Some(run) {
+                    self.heard_network(message, now);
+                }
+            }
+            Event::Agent { run, message } => {
+                if self.agent.running() == Some(run) {
+                    self.heard_agent(message, now);
+                }
+            }
+            Event::Ended { run, why } => {
+                if self.network.ended(run, &why, now, &mut self.actions) {
+                    self.end_session(now);
+                }
+                if self.agent.ended(run, &why, now, &mut self.actions) {
+                    self.agent_gone();
+                }
+            }
+            Event::Stop => self.stopping = true,
+        }
+        self.advance(now);
+        std::mem::take(&mut self.actions)
+    }
+
+    fn heard_network(&mut self, message: NetworkToMain, now: Instant) {
+        match message {
+            NetworkToMain::Alive => self.network.alive(now),
+            NetworkToMain::Listening => self.log("Clients can connect.".into()),
+            NetworkToMain::Problem(text) => self.log(format!("Network process: {text}")),
+            NetworkToMain::Check => self.actions.push(Action::Keeper(ToKeeper::Check)),
+            NetworkToMain::Retry => self.actions.push(Action::Keeper(ToKeeper::Retry)),
+            NetworkToMain::Connected => {
+                self.end_session(now);
+                self.session = Some(Session {
+                    bitrate_kbps: FIRST_BITRATE_KBPS,
+                    permit: Permit::Free,
+                });
+                self.report(now);
+                self.begin();
+            }
+            NetworkToMain::Disconnected => self.end_session(now),
+            NetworkToMain::Input(input) => self.pass_to_agent(MainToAgent::Input(input)),
+            NetworkToMain::Control(ClientControl::KeyframeRequest) => {
+                self.pass_to_agent(MainToAgent::Keyframe);
+            }
+            NetworkToMain::Control(ClientControl::Settings { bitrate_kbps }) => {
+                if let Some(session) = &mut self.session {
+                    session.bitrate_kbps = bitrate_kbps;
+                }
+                self.pass_to_agent(MainToAgent::Bitrate { kbps: bitrate_kbps });
+            }
+            NetworkToMain::FrameSent { id } => {
+                if let Some(session) = &mut self.session
+                    && session.permit == Permit::Network(id)
+                {
+                    session.permit = Permit::Free;
+                    self.permit_next();
+                }
+            }
+        }
+    }
+
+    fn heard_agent(&mut self, message: AgentToMain, now: Instant) {
+        match message {
+            AgentToMain::Alive => self.agent.alive(now),
+            AgentToMain::Problem(text) => self.log(format!("Session agent: {text}")),
+            AgentToMain::Frame(frame) => self.frame(frame),
+            AgentToMain::Cursor(cursor) => self.pass_to_client(MainToNetwork::Cursor(cursor)),
+            AgentToMain::Stats { encode_us } => {
+                self.pass_to_client(MainToNetwork::Stats { encode_us })
+            }
+        }
+    }
+
+    fn frame(&mut self, frame: Frame) {
+        if let Some(session) = &mut self.session
+            && session.permit == Permit::Agent(frame.id)
+        {
+            session.permit = Permit::Network(frame.id);
+            self.pass_to_client(MainToNetwork::Frame(frame));
+        }
+    }
+
+    /// Dropped without a session, so nothing a client sent is used before or after it.
+    fn pass_to_agent(&mut self, message: MainToAgent) {
+        if self.session.is_some() {
+            self.tell_agent(message);
+        }
+    }
+
+    fn pass_to_client(&mut self, message: MainToNetwork) {
+        if self.session.is_some() {
+            self.actions.push(Action::ToNetwork(message));
+        }
+    }
+
+    fn tell_agent(&mut self, message: MainToAgent) {
+        if self.agent.running().is_some() {
+            self.actions.push(Action::ToAgent(message));
+        }
+    }
+
+    /// Lets the agent know about the session, when either of them is new.
+    fn begin(&mut self) {
+        if let Some(session) = &self.session {
+            let bitrate_kbps = session.bitrate_kbps;
+            self.tell_agent(MainToAgent::Begin { bitrate_kbps });
+            self.permit_next();
+        }
+    }
+
+    fn permit_next(&mut self) {
+        if let Some(session) = &mut self.session
+            && session.permit == Permit::Free
+            && self.agent.running().is_some()
+        {
+            self.last_frame = self.last_frame.wrapping_add(1);
+            let id = self.last_frame;
+            session.permit = Permit::Agent(id);
+            self.tell_agent(MainToAgent::SendNext { id });
+        }
+    }
+
+    fn end_session(&mut self, now: Instant) {
+        if self.session.take().is_some() {
+            self.tell_agent(MainToAgent::End);
+            self.report(now);
+        }
+    }
+
+    /// The permission is lost with the agent, but not while the network process has the frame.
+    fn agent_gone(&mut self) {
+        if let Some(session) = &mut self.session
+            && matches!(session.permit, Permit::Agent(_))
+        {
+            session.permit = Permit::Free;
+        }
+    }
+
+    fn report(&mut self, now: Instant) {
+        self.told = Some(now);
+        self.actions.push(Action::Keeper(if self.session.is_some() {
+            ToKeeper::Busy
+        } else {
+            ToKeeper::Alive
+        }));
+    }
+
+    fn send_update_status(&mut self) {
+        let status = MainToNetwork::UpdateStatus(self.rolled_back.clone());
+        self.actions.push(Action::ToNetwork(status));
+    }
+
+    fn log(&mut self, text: String) {
+        self.actions.push(Action::Log(text));
+    }
+
+    /// Everything that depends on the time or on what is wanted.
+    fn advance(&mut self, now: Instant) {
+        match self.told {
+            // Main can do its job now. A missing network, monitor or client is no fault of this
+            // release, so it must not wait for them.
+            None => {
+                self.told = Some(now);
+                self.actions.push(Action::Keeper(ToKeeper::Ready));
+            }
+            Some(told) if now.saturating_duration_since(told) >= ALIVE_EVERY => self.report(now),
+            Some(_) => {}
+        }
+        if self.stopping {
+            self.network.wanted = None;
+            self.agent.wanted = None;
+        }
+        // The network process first, so that the agent hears `End` before anything else.
+        while let Some(change) = self
+            .network
+            .advance(now, &mut self.last_run, &mut self.actions)
+        {
+            match change {
+                Change::Started { run, place } => {
+                    let address = place;
+                    self.actions.push(Action::StartNetwork { run, address });
+                    self.send_update_status();
+                }
+                Change::Leaving => {
+                    self.actions.push(Action::ToNetwork(MainToNetwork::Stop));
+                    self.end_session(now);
+                }
+                Change::Failed => self.end_session(now),
+            }
+        }
+        while let Some(change) = self
+            .agent
+            .advance(now, &mut self.last_run, &mut self.actions)
+        {
+            match change {
+                Change::Started { run, place } => {
+                    let session = place;
+                    self.actions.push(Action::StartAgent { run, session });
+                    self.begin();
+                }
+                Change::Leaving => {
+                    self.actions.push(Action::ToAgent(MainToAgent::Stop));
+                    self.agent_gone();
+                }
+                Change::Failed => self.agent_gone(),
+            }
+        }
+        if self.stopping && self.network.is_down() && self.agent.is_down() {
+            self.exited = true;
+            self.actions.push(Action::Exit);
+        }
+    }
+}
+
+/// One of the other processes. It runs at a place: an address or a session.
+struct Role<P> {
+    name: &'static str,
+    /// Where it should run. `None` means nowhere for now.
+    wanted: Option<P>,
+    state: State<P>,
+    next_wait: Duration,
+}
+
+enum State<P> {
+    Down {
+        start_at: Instant,
+    },
+    Running {
+        run: u32,
+        place: P,
+        started: Instant,
+        silent_at: Instant,
+    },
+    /// Told to stop. Nothing it says counts any more.
+    Leaving {
+        run: u32,
+        kill_at: Instant,
+    },
+}
+
+enum Change<P> {
+    Started { run: u32, place: P },
+    Leaving,
+    Failed,
+}
+
+impl<P: Copy + PartialEq> Role<P> {
+    fn new(name: &'static str, now: Instant) -> Self {
+        Self {
+            name,
+            wanted: None,
+            state: State::Down { start_at: now },
+            next_wait: FIRST_WAIT,
+        }
+    }
+
+    fn running(&self) -> Option<u32> {
+        match self.state {
+            State::Running { run, .. } => Some(run),
+            _ => None,
+        }
+    }
+
+    fn is_down(&self) -> bool {
+        matches!(self.state, State::Down { .. })
+    }
+
+    fn alive(&mut self, now: Instant) {
+        if let State::Running { silent_at, .. } = &mut self.state {
+            *silent_at = now + SILENT_FOR;
+        }
+    }
+
+    fn excuse(&mut self, now: Instant) {
+        if let State::Running { silent_at, .. } = &mut self.state {
+            *silent_at = (*silent_at).max(now + SILENT_FOR);
+        }
+    }
+
+    /// True if this role was running and has now failed.
+    fn ended(&mut self, ended: u32, why: &str, now: Instant, actions: &mut Vec<Action>) -> bool {
+        match self.state {
+            State::Running { run, started, .. } if run == ended => {
+                self.fail(run, started, why, now, actions);
+                true
+            }
+            State::Leaving { run, .. } if run == ended => {
+                actions.push(Action::Kill { run });
+                self.state = State::Down { start_at: now };
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn fail(
+        &mut self,
+        run: u32,
+        started: Instant,
+        why: &str,
+        now: Instant,
+        actions: &mut Vec<Action>,
+    ) {
+        actions.push(Action::Log(format!("The {} failed: {why}", self.name)));
+        actions.push(Action::Kill { run });
+        if now.saturating_duration_since(started) >= STEADY_AFTER {
+            self.next_wait = FIRST_WAIT;
+        }
+        self.state = State::Down {
+            start_at: now + self.next_wait,
+        };
+        self.next_wait = (self.next_wait * 2).min(LONGEST_WAIT);
+    }
+
+    /// Does the next thing that is due. Call it until there is nothing more.
+    fn advance(
+        &mut self,
+        now: Instant,
+        last_run: &mut u32,
+        actions: &mut Vec<Action>,
+    ) -> Option<Change<P>> {
+        match self.state {
+            State::Down { start_at } if now >= start_at => {
+                let place = self.wanted?;
+                *last_run += 1;
+                let run = *last_run;
+                self.state = State::Running {
+                    run,
+                    place,
+                    started: now,
+                    silent_at: now + START_WITHIN,
+                };
+                Some(Change::Started { run, place })
+            }
+            State::Running { run, place, .. } if self.wanted != Some(place) => {
+                self.state = State::Leaving {
+                    run,
+                    kill_at: now + LEAVE_WITHIN,
+                };
+                Some(Change::Leaving)
+            }
+            State::Running {
+                run,
+                started,
+                silent_at,
+                ..
+            } if now >= silent_at => {
+                self.fail(run, started, "it stopped answering.", now, actions);
+                Some(Change::Failed)
+            }
+            State::Leaving { run, kill_at } if now >= kill_at => {
+                actions.push(Action::Kill { run });
+                self.state = State::Down { start_at: now };
+                // It may start again at once.
+                self.advance(now, last_run, actions)
+            }
+            _ => None,
+        }
+    }
+}
