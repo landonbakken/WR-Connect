@@ -74,8 +74,8 @@ pub struct MediaFoundation {
     keyframe: bool,
     running: Option<Running>,
     fallback: Fallback,
-    /// The graphics card that `fallback` is about. After a reset or a change it gets a new chance.
-    device: Option<ID3D11Device>,
+    /// The graphics card that `fallback` is about. Another one gets a new chance.
+    card: Option<LUID>,
     never_hardware: bool,
 }
 
@@ -86,7 +86,7 @@ impl MediaFoundation {
             keyframe: false,
             running: None,
             fallback: Fallback::default(),
-            device: None,
+            card: None,
             never_hardware: false,
         }
     }
@@ -99,8 +99,26 @@ impl MediaFoundation {
         }
     }
 
+    /// Whether Microsoft's encoder is running. After pictures that were hard to encode it sends
+    /// almost nothing for seconds, even if the picture is still, so only a keyframe sharpens it.
+    pub fn is_software(&self) -> bool {
+        self.running.as_ref().is_some_and(|r| r.events.is_none())
+    }
+
+    /// Lets go of the encoder. The next picture starts one, but not the graphics card's if that
+    /// failed a short time ago.
+    pub fn stop(&mut self) {
+        self.running = None;
+        self.keyframe = false;
+    }
+
     /// `None` if it is not its turn or it does not start.
     fn start_hardware(&mut self, device: &ID3D11Device, size: (u32, u32)) -> Option<Running> {
+        let card = card_of(device).ok();
+        if self.card != card {
+            self.card = card;
+            self.fallback = Fallback::default();
+        }
         if self.never_hardware || !self.fallback.may_try_hardware(Instant::now()) {
             return None;
         }
@@ -138,10 +156,6 @@ impl MediaFoundation {
         // SAFETY: a live texture.
         let device = unsafe { picture.GetDevice() }.explain("Using the graphics card")?;
         let size = (desc.Width, desc.Height);
-        if self.device.as_ref() != Some(&device) {
-            self.device = Some(device.clone());
-            self.fallback = Fallback::default();
-        }
         let mut running = match self.running.take() {
             Some(running) if running.size == size && running.device == device => {
                 // The software encoder goes on undisturbed if hardware still does not start.

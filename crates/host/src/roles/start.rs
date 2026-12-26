@@ -91,10 +91,8 @@ pub fn network(exe: &Path, mode: Mode) -> Outcome<(Child, File, File)> {
 /// What main tells the agent on its command line, which other programs may be able to read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentWords {
-    /// Name of the pipe that main writes to.
-    pub to_agent: String,
-    /// Name of the pipe that the agent writes to.
-    pub to_main: String,
+    /// The name of both pipes, from `Waiting::name`.
+    pub pipe: String,
     /// Process ID of main.
     pub main: u32,
 }
@@ -102,12 +100,11 @@ pub struct AgentWords {
 impl AgentWords {
     /// The words after [`AGENT`].
     pub fn parse(words: &[String]) -> Outcome<Self> {
-        let [to_agent, to_main, main] = words else {
+        let [pipe, main] = words else {
             return Err("The agent is started by the host, not by hand.".into());
         };
         let words = Self {
-            to_agent: to_agent.clone(),
-            to_main: to_main.clone(),
+            pipe: pipe.clone(),
             main: main
                 .parse()
                 .map_err(|_| "The agent was given a wrong process number.")?,
@@ -116,18 +113,14 @@ impl AgentWords {
         Ok(words)
     }
 
-    /// Only names that need no quotes, so that every program splits the words the same way.
+    /// Only a name that needs no quotes, so that every program splits the words the same way.
     fn check(&self) -> Outcome<()> {
-        let fits = |name: &String| {
-            (1..=MAX_PIPE_NAME).contains(&name.len())
-                && name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || br"\.-_".contains(&b))
-        };
-        if fits(&self.to_agent) && fits(&self.to_main) {
+        if (1..=MAX_PIPE_NAME).contains(&self.pipe.len())
+            && self.pipe.bytes().all(|b| b.is_ascii_alphanumeric())
+        {
             Ok(())
         } else {
-            Err("The name of a pipe for the agent has letters that are not allowed.".into())
+            Err("The name of the agent's pipes has letters that are not allowed.".into())
         }
     }
 
@@ -165,12 +158,8 @@ impl Agent {
             .map_err(explain("moving the agent to the session on the monitor"))?;
             flags |= CREATE_BREAKAWAY_FROM_JOB;
         }
-        let AgentWords {
-            to_agent,
-            to_main,
-            main,
-        } = words;
-        let line = format!("\"{}\" {AGENT} {to_agent} {to_main} {main}", exe.display());
+        let AgentWords { pipe, main } = words;
+        let line = format!("\"{}\" {AGENT} {pipe} {main}", exe.display());
         create(exe, &line, &token, flags).map(Self)
     }
 

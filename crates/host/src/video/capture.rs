@@ -9,9 +9,6 @@ use windows::Win32::Foundation::LUID;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
-use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
-};
 use windows::core::Interface;
 use wr_connect_update::Outcome;
 
@@ -76,7 +73,8 @@ impl From<String> for Failed {
 }
 
 impl Capture {
-    /// The capture itself starts with the first call to [`Self::next`].
+    /// The capture itself starts with the first call to [`Self::next`]. It works only on a thread
+    /// that called [`use_real_pixels`](crate::roles::agent::screen::use_real_pixels).
     pub fn new() -> Self {
         Self::default()
     }
@@ -125,10 +123,12 @@ impl Capture {
         self.latest.as_ref()
     }
 
-    /// Starts the capture again at the next look.
+    /// Starts the capture again at the next look. One that already failed keeps its pause, so that
+    /// calling this again and again does not keep the processor busy.
     pub fn restart(&mut self) {
-        self.running = None;
-        self.attempts.worked();
+        if self.running.take().is_some() {
+            self.attempts.worked();
+        }
     }
 
     fn look(&mut self, end: Instant) -> Result<Update, Failed> {
@@ -249,20 +249,15 @@ fn start(device: &mut Option<(LUID, ID3D11Device)>) -> Result<Running, Failed> {
     // Floating point is what the desktop uses with HDR on. Asking only for 8 bits would make
     // Windows cut off everything brighter than 80 nits, including ordinary white.
     let formats = [DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT];
-    // SAFETY: the device is on the monitor's own card. The thread's setting is put back.
-    let duplication = unsafe {
-        let before = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let result = monitor.output.DuplicateOutput1(&*device, 0, &formats);
-        SetThreadDpiAwarenessContext(before);
-        result
-    }
-    .map_err(|e| Failed {
-        new_device: recovery::needs_new_device(e.code()),
-        why: match recovery::refusal(e.code()) {
-            Some(why) => format!("The screen cannot be captured now: {why}."),
-            None => explain("Starting the screen capture", &e),
-        },
-    })?;
+    // SAFETY: the device is on the monitor's own card.
+    let duplication =
+        unsafe { monitor.output.DuplicateOutput1(&*device, 0, &formats) }.map_err(|e| Failed {
+            new_device: recovery::needs_new_device(e.code()),
+            why: match recovery::refusal(e.code()) {
+                Some(why) => format!("The screen cannot be captured now: {why}."),
+                None => explain("Starting the screen capture", &e),
+            },
+        })?;
     // SAFETY: a live object.
     let rotation = unsafe { duplication.GetDesc() }.Rotation;
     if rotation.0 > DXGI_MODE_ROTATION_IDENTITY.0 {

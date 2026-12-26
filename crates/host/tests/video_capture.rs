@@ -4,6 +4,7 @@
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{E_ACCESSDENIED, E_FAIL, POINT};
 use windows::Win32::Graphics::Dxgi::*;
+use wr_connect_host::roles::agent::screen::use_real_pixels;
 use wr_connect_host::video::capture::Capture;
 use wr_connect_host::video::cursor::{CursorShape, MAX_SIDE};
 use wr_connect_host::video::now_us;
@@ -216,6 +217,7 @@ fn a_pause_does_not_lead_to_a_burst() {
 #[test]
 #[ignore = "needs a monitor and a graphics card; captures the real screen, in memory only"]
 fn real_screen_is_captured_and_comes_back_after_a_restart() {
+    use_real_pixels();
     let mut capture = Capture::new();
     for round in 0..3 {
         let start = Instant::now();

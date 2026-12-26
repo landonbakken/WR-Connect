@@ -15,6 +15,7 @@ use windows::Win32::Media::MediaFoundation::{
     CLSID_MSH264DecoderMFT, CLSID_MSH264EncoderMFT, MFNominalRange_16_235,
     MFVideoTransferMatrix_BT709,
 };
+use wr_connect_host::roles::agent::screen::use_real_pixels;
 use wr_connect_host::video::capture::{Capture, Image};
 use wr_connect_host::video::convert::Converter;
 use wr_connect_host::video::encode::{Encoded, Encoder, MediaFoundation};
@@ -166,6 +167,7 @@ fn a_card_without_an_encoder_uses_the_software_one() {
 #[test]
 #[ignore = "needs a monitor and a hardware encoder; captures the real screen, in memory only"]
 fn real_screen_goes_through() {
+    use_real_pixels();
     let mut capture = Capture::new();
     let mut converter = Converter::new();
     let mut encoder = encoder(true);
