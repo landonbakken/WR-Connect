@@ -23,7 +23,7 @@ tests\install\selftest.ps1 -Work target\install-test            # server, update
 
 | Set | What it covers |
 |---|---|
-| `install` | Silent install, service settings, permissions, a normal user's attempts, the download helper's rights, updates, deleting old versions, uninstall, reinstall |
+| `install` | Silent install, service settings, permissions, a normal user's attempts, the download helper's rights, updates, deleting old versions, uninstall, reinstall, and the rights and ending of the network and agent roles, played by a stand-in |
 | `refusals` | Wrong key, changed manifest, wrong size or hash, older version, untrusted certificate, redirect to HTTP, broken and stalled downloads, server down |
 | `rollbacks` | Crash, never ready, hang, a child left behind, two bad releases in a row, then a good one |
 | `kills` | Keeper killed at eight moments; `state.json` damaged, deleted or locked; programs quarantined |

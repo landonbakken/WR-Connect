@@ -183,8 +183,8 @@ function Set-UserOwner([string]$Path) {
 }
 
 # Runs inspect.ps1 as SYSTEM, in the background. Its file appears when it is done.
-function Start-Inspection([string]$OutFile) {
-    $Words = "-NoProfile -ExecutionPolicy Bypass -File `"$PSScriptRoot\inspect.ps1`" -OutFile `"$OutFile`""
+function Start-Inspection([string]$OutFile, [string]$More = '') {
+    $Words = "-NoProfile -ExecutionPolicy Bypass -File `"$PSScriptRoot\inspect.ps1`" -OutFile `"$OutFile`" $More"
     $Action = New-ScheduledTaskAction -Execute powershell.exe -Argument $Words
     $Who = New-ScheduledTaskPrincipal -UserId S-1-5-18 -LogonType ServiceAccount -RunLevel Highest
     [void](Register-ScheduledTask 'install-test-inspect' -Action $Action -Principal $Who -Force)

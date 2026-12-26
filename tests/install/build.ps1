@@ -141,12 +141,15 @@ try {
     $Fast = New-Checkout 'fast' ($TestSource + $ShortTimes)
     Invoke-Build $Fast "$Fast\proof\Cargo.toml" 'wr-connect-proof'
     Build-Hosts $Fast "$Programs\fast" '0.1.0', '0.1.1'
-    # After the hosts, because these are not part of a release.
+    # After the hosts, because these are not part of a release: they use the host's code, but do
+    # not contain the keeper and the proof.
+    $env:WR_CONNECT_RELEASE = $null
     Invoke-Build $Fast "$Fast\tests\install\tools\Cargo.toml" 'wr-connect-install-test'
     foreach ($Name in 'stand-in', 'publish', 'console-keeper') {
         Copy-Item "$Built\$Name.exe" $Programs
     }
     Copy-Item "$Fast\crates\release\tests\keys\*.testkey" $Programs
+    $env:WR_CONNECT_RELEASE = '1'
     if (-not $FastOnly) {
         $Real = New-Checkout 'real' $TestSource
         Build-Hosts $Real "$Programs\real" '0.1.0', '0.1.2'

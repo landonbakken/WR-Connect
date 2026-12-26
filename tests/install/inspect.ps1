@@ -1,6 +1,7 @@
-# Waits for a download helper and writes what rights it, the keeper and the host have. Only reads.
+# Waits for a download helper and writes what rights it, the keeper and the host have. With -Now it
+# waits for nothing and writes about all that run. Only reads.
 # machine.ps1 runs it as SYSTEM, because an administrator may not look at every token.
-param([Parameter(Mandatory)][string]$OutFile, [int]$Seconds = 60)
+param([Parameter(Mandatory)][string]$OutFile, [int]$Seconds = 60, [switch]$Now)
 $ErrorActionPreference = 'Stop'
 $Lines = @()
 try {
@@ -11,10 +12,10 @@ try {
         $Keepers = @($All | Where-Object Name -eq 'wr-connect-keeper.exe')
         $Helper = $Keepers | Where-Object { $Keepers.ProcessId -contains $_.ParentProcessId } | Select-Object -First 1
         $Problem = 'none was seen'
-        if ($Helper) {
+        if ($Helper -or ($Now -and $All)) {
             try {
-                $Lines = @(foreach ($One in @($Helper) + @($All | Where-Object ProcessId -ne $Helper.ProcessId)) {
-                    $Role = if ($One.ProcessId -eq $Helper.ProcessId) { 'helper' } elseif ($One.Name -like '*keeper*') { 'keeper' } else { 'host' }
+                $Lines = @(foreach ($One in $All) {
+                    $Role = if ($Helper -and $One.ProcessId -eq $Helper.ProcessId) { 'helper' } elseif ($One.Name -like '*keeper*') { 'keeper' } else { 'host' }
                     "$Role`: $([WrConnectTest.Native]::DescribeProcess($One.ProcessId)), session $($One.SessionId), command $($One.CommandLine)"
                 })
             } catch {

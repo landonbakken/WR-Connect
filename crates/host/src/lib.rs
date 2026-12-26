@@ -7,6 +7,7 @@ pub mod files;
 pub mod input;
 pub mod install;
 pub mod proof_steps;
+pub mod roles;
 pub mod run;
 pub mod security;
 pub mod smart_app_control;

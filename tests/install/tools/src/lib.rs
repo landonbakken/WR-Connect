@@ -1,6 +1,8 @@
 //! How a stand-in host knows what to do: the last bytes of its own `.exe`. So one build gives a
 //! program for every kind of fault, each with its own hash.
 
+pub mod roles;
+
 /// Length of the note at the end of the file.
 const NOTE_BYTES: usize = 64;
 const MARK: &str = "WR-CONNECT-TEST:";

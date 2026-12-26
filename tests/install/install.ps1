@@ -1,4 +1,5 @@
-# Install, permissions, the download helper, updates with the real host, uninstall, reinstall.
+# Install, permissions, the download helper, updates with the real host, uninstall, reinstall, and
+# the rights of the host's roles.
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\guard.ps1"
 . "$PSScriptRoot\machine.ps1"
@@ -20,6 +21,14 @@ function Assert-Gone {
     foreach ($Folder in $ProgramFolder, $DataFolder) { Assert-That (-not (Test-Path $Folder)) "$Folder is still there." }
     $Left = @(Get-Process | Where-Object Name -like 'wr-connect-*')
     Assert-Equal $Left.Count 0 'The number of programs left'
+}
+
+# What the stand-in for the roles wrote, once it is from another main than $Old.
+function Wait-RolesReport([string]$Old = '') {
+    Wait-Until 'the report of the roles' 60 {
+        $Text = Read-Shared "$DataFolder\roles.txt"
+        if ($Text -and ($Text -split '\r?\n')[0] -ne $Old) { $Text }
+    }
 }
 
 $Code = Invoke-Checks 'Install, update and uninstall' {
@@ -165,6 +174,53 @@ $Code = Invoke-Checks 'Install, update and uninstall' {
         Assert-Service
         Assert-Equal "$(Get-ChildItem "$ProgramFolder\versions")" '0.1.1' 'The versions'
         Assert-Permissions $DataFolder $false
+    }
+
+    # Played by a stand-in, but started by the host's own code, below the real keeper.
+    Invoke-Check 'the host can start its network and agent roles' -Vital {
+        Publish-StandIn '0.1.2' roles
+        $script:Roles = @((Wait-RolesReport) -split '\r?\n')
+        $Roles | ForEach-Object { Write-Note "      $_" }
+        Assert-That (-not ($Roles -like 'failed: *')) 'A role could not be started.'
+        [void](Wait-Log 0 (Get-Text Works '0.1.2') 60)
+    }
+    Invoke-Check 'network can use UDP, and the agent is in no job' {
+        Assert-That ($Roles -contains 'network says: UDP works') 'Network cannot use UDP.'
+        Assert-That ($Roles -match '^agent \d+ session \d+ in a job: False$') 'The agent is in a job.'
+    }
+    Invoke-Check 'the real host program starts with the rights of network' {
+        $Line = "$($Roles -like 'real host as network: *')"
+        Assert-That $Line 'It was not tried.'
+        # Windows ends a program with an error like 0xc0000142 if one of its DLLs cannot load.
+        Assert-That ($Line -notlike '*: 0xc*') "It could not start: $Line"
+    }
+    Invoke-Check 'network is LocalService with almost no rights, the agent is SYSTEM on the monitor' {
+        $Report = "$Out\rights-roles.txt"
+        Start-Inspection $Report '-Now'
+        [void](Wait-Until 'the report about the running programs' 60 { Test-Path $Report })
+        $Lines = @(Get-Content $Report)
+        $Lines | ForEach-Object { Write-Note "      $_" }
+        $Network = @($Lines | Where-Object { $_ -like '*wr-connect-host.exe" network*' })
+        $Agent = @($Lines | Where-Object { $_ -like '*wr-connect-host.exe" agent *' })
+        Assert-Equal $Network.Count 1 'The number of network roles'
+        Assert-Equal $Agent.Count 1 'The number of agents'
+        Assert-That $Network[0].StartsWith('host: account S-1-5-19, integrity S-1-16-4096, privileges SeChangeNotifyPrivilege, session 0,') 'Network has other rights.'
+        Assert-That $Agent[0].StartsWith('host: account S-1-5-18, integrity S-1-16-16384,') 'The agent is not SYSTEM.'
+        $Session = [regex]::Match("$($Roles -like 'agent *')", 'session (\d+)').Groups[1].Value
+        Assert-That ($Session -ne '0') 'The monitor shows session 0.'
+        Assert-That $Agent[0].Contains(", session $Session,") "The agent is not in session $Session."
+    }
+    Invoke-Check 'both roles end when main is killed, and the keeper starts all three again' {
+        $Before = @(Get-Hosts)
+        Assert-Equal $Before.Count 3 'The number of programs of the host'
+        (Get-Process -Id ([int]($Roles[0] -replace '^main '))).Kill()
+        [void](Wait-Until 'the old programs to end' 10 {
+            $Left = @(Get-Hosts | ForEach-Object Id)
+            -not ($Before | Where-Object { $Left -contains $_.Id })
+        })
+        $Again = @((Wait-RolesReport $Roles[0]) -split '\r?\n')
+        Assert-That (-not ($Again -like 'failed: *')) 'A role could not be started again.'
+        Assert-Equal @(Get-Hosts).Count 3 'The number of programs of the host'
     }
     Invoke-Check 'uninstall a second time' { [void](Uninstall-Host); Assert-Gone }
 }
