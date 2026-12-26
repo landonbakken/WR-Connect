@@ -57,7 +57,6 @@ The owner approved this design on 2026-12-24 (§3, §10): a small keeper service
   If Tailscale is not running, wait, retry and report why. The client accepts an IP address or a MagicDNS name.
 - Write basic statistics to the log: FPS, bitrate, round-trip time, loss, encode and decode time, and estimated latency. Done when growing delay would be visible. after: Show video in an SDL3 window
 - Stop sending video when the screen is unchanged, apart from a few extra frames after motion so text sharpens, and send a heartbeat so a still screen is not seen as a dead connection. after: Encode H.264
-- Decode H.264 in the client with FFmpeg software decoding (LGPL build, dynamically linked) behind a decoder trait. It stays as the permanent fallback. after: Add video packetizing
 - Show video in an SDL3 window, scaled to fit with letterboxing, with at most one decoded frame waiting and always the newest shown. after: Decode H.264
 - Send keys as USB HID usages (SDL scancodes) and inject them on the host with `SendInput` scancodes, including extended keys. The host's layout decides the character. after: Add the QUIC connection
   Automated tests cover the key mapping. Check Right Ctrl, Right Alt/AltGr, Print Screen, Pause, numpad, arrow keys and media keys.
