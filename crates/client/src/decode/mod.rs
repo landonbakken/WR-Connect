@@ -5,6 +5,13 @@ use std::ffi::c_int;
 use std::ptr::{NonNull, null};
 use std::slice;
 
+///
+/// The host must send:
+/// - each frame complete, in one piece;
+/// - SPS and PPS with every keyframe, because decoding starts again from there after an error;
+/// - `max_num_reorder_frames = 0` in the SPS, or FFmpeg holds pictures back and gives none at once;
+/// - slices made of whole rows of macroblocks;
+/// - limited-range 4:2:0 in BT.709 (or no color matrix named), at most 1920x1080.
 pub trait Decoder {
     /// Decodes one whole H.264 frame, with start codes (Annex B), and returns the picture of that
     /// same frame. After an error, ask the host for a keyframe: everything before the next one
@@ -95,9 +102,13 @@ fn explain(result: c_int) -> Result<(), String> {
         0 => return Ok(()),
         1 => "A video frame was damaged.",
         2 => "The video is larger than 1920x1080.",
-        3 => "The video's colors are not in the format that WR-Connect uses (limited-range 4:2:0).",
+        3 => {
+            "The video's colors are not in the format that WR-Connect uses (limited-range 4:2:0, \
+             BT.709)."
+        }
         4 => "A video frame did not give a picture straight away.",
-        _ => "The video decoder could not start.",
+        5 => "The video decoder could not start.",
+        _ => "The video is set to reorder frames, so pictures would come late.",
     }
     .into())
 }

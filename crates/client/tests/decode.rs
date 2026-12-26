@@ -1,7 +1,17 @@
 //! The FFmpeg decoder with good, damaged and unsuitable video.
 //!
-//! `decode_clip.bin` is H.264 made with FFmpeg and libx264 from generated pictures. Each frame has
-//! four slices and starts with an access unit delimiter, which `clip` splits at.
+//! `decode_clip.bin` is H.264 made with FFmpeg and libx264 from generated pictures only: flat
+//! colors (`color`, or four quarters drawn with `geq`) and `testsrc2`. Each frame starts with an
+//! access unit delimiter, which `clip` splits at, and has four slices unless said otherwise. It is
+//! the output of several runs of this, joined, with sizes, formats and tags changed for each part:
+//!
+//! `ffmpeg -f lavfi -i <source> -c:v libx264 -preset slow -tune zerolatency -bf 0 -crf 20
+//! -x264-params
+//! sliced-threads=0:slices=4:aud=1:colorprim=bt709:transfer=bt709:colormatrix=bt709:range=tv
+//! -bsf:v filter_units=remove_types=6 -f h264 out.bin`
+//!
+//! (`-crf 30` for the gray and one-slice frames; `keyint=6:min-keyint=6:scenecut=0` for the main
+//! part; `-bf 2` without `-tune` for the reordering frame.)
 
 use wr_connect_client::decode::{Decoder, SoftwareDecoder};
 use wr_connect_client::picture::Picture;
@@ -17,6 +27,10 @@ const TOO_HIGH: usize = 16; // 1920x1088
 const TOO_WIDE: usize = 17; // 1936x1080
 const FULL_COLOR: usize = 18; // 4:4:4
 const FULL_RANGE: usize = 19;
+const REORDERING: usize = 20; // says that one frame may be held back
+const BT601: usize = 21;
+/// 1920x1080 (coded as 1088 rows), a keyframe and two more, one slice each.
+const ONE_SLICE: std::ops::Range<usize> = 22..25;
 
 const RED: [u8; 3] = [63, 102, 240];
 const GREEN: [u8; 3] = [173, 42, 26];
@@ -38,8 +52,15 @@ fn clip() -> Vec<Vec<u8>> {
     let frames = split_before(include_bytes!("decode_clip.bin"), |rest| {
         rest.starts_with(&[0, 0, 0, 1, 9])
     });
-    assert_eq!(frames.len(), 20);
+    assert_eq!(frames.len(), 25);
     frames
+}
+
+/// What comes before the first slice, then each slice.
+fn slices(frame: &[u8]) -> Vec<Vec<u8>> {
+    split_before(frame, |rest| {
+        rest.starts_with(&[0, 0, 1]) && matches!(rest[3] & 0x1f, 1 | 5)
+    })
 }
 
 fn decoder() -> SoftwareDecoder {
@@ -147,12 +168,32 @@ fn unsuitable_video_is_refused_and_good_video_still_works_after_it() {
         (TOO_WIDE, "larger than 1920x1080"),
         (FULL_COLOR, "limited-range 4:2:0"),
         (FULL_RANGE, "limited-range 4:2:0"),
+        (BT601, "BT.709"),
+        (REORDERING, "reorder"),
     ] {
         decoder.decode(&clip[0]).unwrap();
         let error = decoder.decode(&clip[bad]).err().unwrap();
         assert!(error.contains(why), "frame {bad}: {error}");
         assert_corners(&decoder.decode(&clip[6]).unwrap());
     }
+}
+
+#[test]
+fn one_slice_frames_give_their_pictures_at_once() {
+    let clip = clip();
+    let mut decoder = decoder();
+    let mut before = None;
+    for frame in &clip[ONE_SLICE] {
+        assert_eq!(slices(frame).len(), 2);
+        let picture = decoder.decode(frame).unwrap();
+        assert_eq!((picture.width, picture.height), (1920, 1080));
+        assert_corners(&picture);
+        let now = pixels(&picture);
+        assert!(before != Some(now.clone()), "the picture did not change");
+        before = Some(now);
+    }
+    let keyframe = &clip[ONE_SLICE.start];
+    assert!(decoder.decode(&keyframe[..keyframe.len() / 2]).is_err());
 }
 
 #[test]
@@ -191,9 +232,7 @@ fn two_frames_at_once_are_refused() {
 fn a_missing_slice_is_noticed() {
     let clip = clip();
     for frame in [0, 1] {
-        let parts = split_before(&clip[frame], |rest| {
-            rest.starts_with(&[0, 0, 1]) && matches!(rest[3] & 0x1f, 1 | 5)
-        });
+        let parts = slices(&clip[frame]);
         assert_eq!(parts.len(), 5);
         for missing in 1..5 {
             let mut parts = parts.clone();

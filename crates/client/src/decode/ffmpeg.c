@@ -12,7 +12,7 @@
 enum { MAX_WIDTH = 1920, MAX_HEIGHT = 1080, MAX_CODED_HEIGHT = 1088 };
 
 /* These match `explain` in mod.rs. */
-enum { DECODED, DAMAGED, TOO_LARGE, WRONG_FORMAT, NO_PICTURE, NOT_STARTED };
+enum { DECODED, DAMAGED, TOO_LARGE, WRONG_FORMAT, NO_PICTURE, NOT_STARTED, REORDERED };
 
 struct wr_decoder {
     AVCodecContext *context; /* NULL until the next frame starts it */
@@ -100,16 +100,20 @@ static int decode(struct wr_decoder *decoder, const uint8_t *data, int size,
     if (decoder->refusal != DECODED)
         return decoder->refusal;
     if (result == AVERROR(EAGAIN))
-        return NO_PICTURE;
+        return decoder->context->has_b_frames ? REORDERED : NO_PICTURE;
     if (result < 0 || frame->decode_error_flags || (frame->flags & AV_FRAME_FLAG_CORRUPT))
         return DAMAGED;
 
     /* A change of only the color range does not reach choose_format. */
-    if (frame->format != AV_PIX_FMT_YUV420P || frame->color_range == AVCOL_RANGE_JPEG)
+    if (frame->format != AV_PIX_FMT_YUV420P || frame->color_range == AVCOL_RANGE_JPEG ||
+        (frame->colorspace != AVCOL_SPC_BT709 && frame->colorspace != AVCOL_SPC_UNSPECIFIED))
         return WRONG_FORMAT;
     if (frame->width > MAX_WIDTH || frame->height > MAX_HEIGHT)
         return TOO_LARGE;
     if (memchr(decoder->finished, 0, frame->height))
+        return DAMAGED;
+    /* The picture has one stride for both color planes. */
+    if (frame->linesize[1] != frame->linesize[2])
         return DAMAGED;
     for (int i = 0; i < 3; i++) {
         /* Rust reads whole rows, so check that the last one is all there. */
