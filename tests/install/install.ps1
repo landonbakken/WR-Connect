@@ -163,7 +163,11 @@ $Code = Invoke-Checks 'Install, update and uninstall' {
         & $Ensure 'changed'
         Assert-Equal @($Policy.Rules | Where-Object Name -ne $Name).Count $Others 'The number of other rules'
     }
-    Invoke-Check '0.1.0 is proven' { [void](Wait-Log 0 (Get-Text Works '0.1.0') 60); Assert-State '0.1.0' '' '0.1.0' }
+    Invoke-Check '0.1.0 is proven' {
+        [void](Wait-Log 0 (Get-Text Works '0.1.0') 60)
+        [void](Wait-Until 'the state to be saved' 5 { (Get-State).proven -eq '0.1.0' })
+        Assert-State '0.1.0' '' '0.1.0'
+    }
 
     Invoke-Check 'the download helper has almost no rights, and the keeper and host are SYSTEM' {
         $Report = "$Out\rights.txt"
