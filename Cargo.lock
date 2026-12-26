@@ -1312,6 +1312,7 @@ dependencies = [
  "cc",
  "sdl3",
  "windows",
+ "wr-connect-clipboard",
  "wr-connect-net",
  "wr-connect-protocol",
  "wr-connect-sound",

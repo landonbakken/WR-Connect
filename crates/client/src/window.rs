@@ -544,8 +544,7 @@ impl Window {
     #[cfg(windows)]
     fn hold_media_keys(&mut self) {
         // The dummy window of a test must leave the real keyboard alone.
-        let real = !self.hwnd().is_null();
-        if !(self.immersive && real && self.canvas.window().has_input_focus()) {
+        if !(self.immersive && self.is_real() && self.canvas.window().has_input_focus()) {
             self.media_keys = None;
         } else if self.media_keys.is_none() {
             self.media_keys = MediaKeys::take().inspect_err(|why| eprintln!("{why}")).ok();
@@ -555,17 +554,18 @@ impl Window {
     #[cfg(not(windows))]
     fn hold_media_keys(&mut self) {}
 
-    /// Null for the dummy window of a test.
+    /// False for the dummy window of a test.
     #[cfg(windows)]
-    fn hwnd(&self) -> *mut std::ffi::c_void {
+    pub fn is_real(&self) -> bool {
         // SAFETY: the window is alive, and the name is SDL's own constant.
-        unsafe {
+        let hwnd = unsafe {
             properties::SDL_GetPointerProperty(
                 video::SDL_GetWindowProperties(self.canvas.window().raw()),
                 video::SDL_PROP_WINDOW_WIN32_HWND_POINTER,
                 ptr::null_mut(),
             )
-        }
+        };
+        !hwnd.is_null()
     }
 
     /// Shows a line of plain ASCII over the picture until `expire_message` is called at `end` or

@@ -1,10 +1,11 @@
 //! The client's parts: connecting, decoding, the window, the cursor, mouse positions, input,
-//! sound, immersive mode and settings.
+//! sound, the clipboard, immersive mode and settings.
 //! `session` joins them.
 //!
 //! Building it needs FFmpeg and SDL3, which `fetch-libraries` in this folder downloads.
 
 pub mod args;
+pub mod clipboard;
 pub mod connect;
 pub mod cursor;
 pub mod decode;

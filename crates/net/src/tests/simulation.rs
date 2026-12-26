@@ -115,13 +115,16 @@ pub fn frame_bytes(kbps: u32) -> usize {
 
 /// What the encoders make of a page of text that scrolls all the time, as measured by
 /// `crates/host/tests/low_rates.rs`: how many lines, the bytes of a keyframe, and of another
-/// picture. The coarse ones take more than their share.
-fn picture(kbps: u32) -> (u32, usize, usize) {
+/// picture. The coarse ones take more than their share. `lines` is what the last one had: as on the
+/// host, a size stays until the target is clearly above or below its limit.
+fn picture(kbps: u32, lines: u32) -> (u32, usize, usize) {
     let each = frame_bytes(kbps);
-    match kbps {
-        ..800 => (540, 25_000, each * 3 / 2),
-        800..4_000 => (720, 42_000, each * 3 / 2),
-        _ => (1080, 93_000, each),
+    if kbps < 700 || lines == 540 && kbps <= 1_000 {
+        (540, 25_000, each * 3 / 2)
+    } else if kbps < 3_500 || lines < 1080 && kbps <= 4_500 {
+        (720, 42_000, each * 3 / 2)
+    } else {
+        (1080, 93_000, each)
     }
 }
 
@@ -275,7 +278,7 @@ async fn play(
         });
     }
     tokio::spawn(async move {
-        let (mut kbps, mut size, mut id, mut captured) = (START_KBPS, 0, 0, None);
+        let (mut kbps, mut size, mut id, mut captured) = (START_KBPS, 1080, 0, None);
         loop {
             let event = events.events.recv().await;
             let sent = match events.noticed(event).unwrap() {
@@ -318,7 +321,7 @@ async fn play(
                 sleep_until(start + Duration::from_secs(1) * tick / 60).await;
             }
             captured = Some(tick);
-            let (new_size, keyframe, other) = picture(kbps);
+            let (new_size, keyframe, other) = picture(kbps, size);
             let is_keyframe = id == 0 || size != new_size;
             size = new_size;
             let length = if is_keyframe { keyframe } else { other };

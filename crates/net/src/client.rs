@@ -592,9 +592,12 @@ impl Session {
 
     async fn streams_in(&self) -> Broken {
         let cursor = self.connection.accept_uni().await.map_err(ended)?;
-        let clip = self.connection.accept_uni().await.map_err(ended)?;
-        tokio::try_join!(self.cursor_in(cursor), self.clip_in(clip), self.video_in())
-            .map(|(never, ..)| never)
+        // Only with something on it, or on a later one, does the next stream show here.
+        let others = async {
+            let clip = self.connection.accept_uni().await.map_err(ended)?;
+            tokio::try_join!(self.clip_in(clip), self.video_in()).map(|(never, _)| never)
+        };
+        tokio::try_join!(self.cursor_in(cursor), others).map(|(never, _)| never)
     }
 
     async fn clip_in(&self, mut stream: RecvStream) -> Broken {

@@ -65,7 +65,7 @@ fn a_megabyte_hardly_shows() {
         assert!(with.sound < without.sound + 50, "{mbps}");
         assert!(with.video < without.video + 50, "{mbps}");
         // One of them can be the second in which the pictures get smaller.
-        assert!(with.pictures >= without.pictures / 3, "{mbps}");
+        assert!(with.pictures >= without.pictures / 2, "{mbps}");
     }
 }
 
@@ -165,7 +165,10 @@ fn one_that_is_not_taken_stops_nothing_else() {
         connected.client.input(Input::MouseMove { x, y: 0 });
         wait_for(&mut events, |event| match event {
             HostEvent::Clip(_) => panic!("the first was not taken yet"),
-            HostEvent::Input(input) => Some(assert!(input == Input::MouseMove { x, y: 0 })),
+            HostEvent::Input(input) => {
+                assert!(input == Input::MouseMove { x, y: 0 });
+                Some(())
+            }
             _ => None,
         });
     }

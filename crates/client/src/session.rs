@@ -5,7 +5,8 @@
 //! | the caller's, which must be the main one | shows pictures, sends keyboard and mouse input |
 //! | video | waits for frames and decodes them |
 //! | sound | waits for sound, which a thread of SDL takes and plays |
-//! | events | waits for the cursor, the host's statistics and the end |
+//! | events | waits for the cursor, the host's statistics, what is copied and the end |
+//! | clipboard | shares what is copied, and may go on a little after the end |
 
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
@@ -16,6 +17,7 @@ use sdl3::event::{Event, WindowEvent};
 use wr_connect_net::{Client, ClientEvent, ClientEvents, Connected, Ended, Video};
 use wr_connect_protocol::messages::InputQueue;
 
+use crate::clipboard::{self, Copies};
 use crate::cursor::CursorSender;
 use crate::decode::{Decoder, SoftwareDecoder};
 use crate::immersive::{MESSAGE_TIME, is_toggle, message};
@@ -36,7 +38,7 @@ const MOST_EVENTS: u32 = 1000;
 const KEYFRAMES_TRIED: u32 = 3;
 
 pub struct Options<'a> {
-    /// Send no input at all, and never use immersive mode.
+    /// Send no input at all, leave the clipboard alone, and never use immersive mode.
     pub view_only: bool,
     /// Whether to start in immersive mode.
     pub immersive: bool,
@@ -75,6 +77,7 @@ pub fn run(sdl: &Sdl, connected: Connected, mut options: Options) -> Result<End,
     let (mut window, pictures) = Window::open(sdl, &waiting, 1280, 720)?;
     let cursors = window.cursor_sender();
     let audio = sound::start(sdl);
+    let (copies, messages) = clipboard::start(&window, options.view_only, client.clips());
     let stats = &Stats::new(Instant::now());
     let (tell, ended) = mpsc::channel();
     thread::scope(|scope| {
@@ -88,8 +91,9 @@ pub fn run(sdl: &Sdl, connected: Connected, mut options: Options) -> Result<End,
         if audio.is_some() {
             scope.spawn(move || sound::play(sound));
         }
-        scope.spawn(move || read_events(events, &cursors, stats, &tell));
-        let end = show(&mut window, title, &client, &ended, stats, &mut options);
+        scope.spawn(move || read_events(events, &cursors, &copies, stats, &tell));
+        let news = (&ended, &messages);
+        let end = show(&mut window, title, &client, news, stats, &mut options);
         // What follows may take a while, and nothing handles keys then.
         window.let_go();
         if let Some((_, report)) = options.stats {
@@ -192,6 +196,7 @@ impl Backlog {
 fn read_events(
     mut events: ClientEvents,
     cursors: &CursorSender,
+    copies: &Copies,
     stats: &Stats,
     tell: &Sender<End>,
 ) {
@@ -202,6 +207,8 @@ fn read_events(
                 stats.encoding(Duration::from_micros(encode_us.into()));
             }
             ClientEvent::Target { kbps } => stats.target(kbps),
+            ClientEvent::Clip(clip) => copies.heard(clip),
+            ClientEvent::ClipSent => copies.sent(),
             ClientEvent::Heartbeat { .. } => {}
             ClientEvent::Ended(ended) => {
                 // An error means that the window is closing anyway.
@@ -218,7 +225,7 @@ fn show(
     window: &mut Window,
     title: &str,
     client: &Client,
-    ended: &Receiver<End>,
+    (ended, messages): (&Receiver<End>, &Receiver<&'static str>),
     stats: &Stats,
     options: &mut Options,
 ) -> Result<End, String> {
@@ -264,6 +271,9 @@ fn show(
             report(stats.report(now, window.shown()));
         }
 
+        if let Ok(text) = messages.try_recv() {
+            window.show_message(text, now + 2 * MESSAGE_TIME)?;
+        }
         window.expire_message(now)?;
         let mut timeout = controls.next_heartbeat().saturating_duration_since(now);
         if let Some(end) = window.message_end() {
