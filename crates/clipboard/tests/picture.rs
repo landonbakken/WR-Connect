@@ -320,6 +320,53 @@ fn chunk(name: &[u8; 4], data: &[u8]) -> Vec<u8> {
     .concat()
 }
 
+/// A received PNG goes onto the clipboard as it is, so it has to be right to its end.
+#[test]
+fn a_png_is_checked_to_its_end() {
+    let png = encode(SIZE, ColorType::Rgb, Compression::Fast, &[7; 18]);
+    let (data, end) = png.split_at(png.len() - 12);
+    let text = chunk(b"tEXt", b"Comment\0made here");
+    let good = [data, &text, end].concat();
+    assert_eq!(open(good.clone()), Ok(()));
+    // Cut off after its picture data.
+    for length in data.len()..good.len() {
+        assert_eq!(open(good[..length].to_vec()), Err(Bad::Unreadable));
+    }
+    // Broken chunks there: a wrong check, of one that may be left out and of the last one.
+    for at in [data.len() + text.len() - 1, good.len() - 1] {
+        let mut bad = good.clone();
+        bad[at] ^= 1;
+        assert_eq!(open(bad), Err(Bad::Unreadable), "{at}");
+    }
+    // No last chunk, and more after it.
+    assert_eq!(open([data, &text].concat()), Err(Bad::Unreadable));
+    assert_eq!(
+        open([&good[..], b"left over"].concat()),
+        Err(Bad::Unreadable)
+    );
+}
+
+/// The check at the end of the compressed data, in a small picture and in one that takes many steps.
+#[test]
+fn wrong_compressed_data_is_refused() {
+    for (width, height) in [SIZE, (1000, 1000)] {
+        let data = vec![7; (width * height * 3) as usize];
+        let png = encode((width, height), ColorType::Rgb, Compression::Fast, &data);
+        let start = png.windows(4).position(|name| name == b"IDAT").unwrap();
+        let length = u32::from_be_bytes(*png[start - 4..].first_chunk().unwrap()) as usize;
+        let mut compressed = png[start + 4..][..length].to_vec();
+        compressed[length - 1] ^= 1;
+        let bad = [
+            &png[..start - 4],
+            &chunk(b"IDAT", &compressed),
+            &png[start + 8 + length..],
+        ]
+        .concat();
+        assert_eq!(open(png), Ok(()));
+        assert_eq!(open(bad), Err(Bad::Unreadable), "{width}");
+    }
+}
+
 /// A short file that says it is huge, and one that holds far more than it says.
 #[test]
 fn a_bomb_costs_nothing() {

@@ -10,8 +10,8 @@
 use std::io::{self, Cursor, Write};
 
 use png::{
-    BitDepth, ColorType, Decoder, DeflateCompression, Encoder, EncodingError, Filter,
-    Transformations,
+    BitDepth, ColorType, DecodeOptions, Decoder, DeflateCompression, Encoder, EncodingError,
+    Filter, Reader, Transformations,
 };
 use sha2::{Digest, Sha256};
 use wr_connect_protocol::clipboard::{Kind, MAX_IMAGE_LEN};
@@ -69,6 +69,8 @@ impl Raw {
     }
 
     /// Makes the PNG to send. One that a program made stays as it is, so nothing of it is lost.
+    /// Information inside the file, such as where a photo was taken, goes along to the owner's
+    /// other computer.
     pub fn read(self) -> Result<(Vec<u8>, Hash), Bad> {
         match self {
             Self::Dib(bytes) => Dib::new(&bytes)?.encode(),
@@ -95,6 +97,10 @@ impl Picture {
     pub fn open(png: Vec<u8>) -> Result<Self, Bad> {
         const HEADER: usize = 40;
         let reader = Png::new(&png)?;
+        // Some programs refuse a file that does not end where its last chunk does.
+        if png_len(&png) != Some(png.len()) {
+            return Err(Bad::Unreadable);
+        }
         let (width, height) = (reader.width, reader.height);
         let stride = (width as usize * 3).next_multiple_of(4);
         let mut dib = zeros(HEADER + stride * height as usize)?;
@@ -112,7 +118,7 @@ impl Picture {
         }
         let mut hash = PixelHash::new(width, height);
         let mut hash_on_white = PixelHash::new(width, height);
-        reader.rows(|y, row| {
+        let mut rest = reader.rows(|y, row| {
             hash.add(row);
             for pixel in row.as_chunks_mut::<4>().0 {
                 let alpha = u32::from(pixel[3]);
@@ -127,6 +133,8 @@ impl Picture {
                 *to = [*blue, *green, *red];
             }
         })?;
+        // It goes onto the clipboard as it is, so what follows the rows has to be right too.
+        rest.finish().map_err(|_| Bad::Unreadable)?;
         let hashes = vec![hash.end(), hash_on_white.end()];
         Ok(Self { png, dib, hashes })
     }
@@ -213,7 +221,11 @@ struct Png<'a> {
 impl<'a> Png<'a> {
     fn new(bytes: &'a [u8]) -> Result<Self, Bad> {
         // Its own limit, 64 MiB, is only about single rows and what is not part of the picture.
-        let mut decoder = Decoder::new(Cursor::new(bytes));
+        let mut options = DecodeOptions::default();
+        // Both checks are off unless asked for.
+        options.set_ignore_adler32(false);
+        options.set_skip_ancillary_crc_failures(false);
+        let mut decoder = Decoder::new_with_options(Cursor::new(bytes), options);
         decoder.set_transformations(Transformations::normalize_to_color8());
         decoder.set_ignore_text_chunk(true);
         decoder.set_ignore_iccp_chunk(true);
@@ -228,8 +240,9 @@ impl<'a> Png<'a> {
     }
 
     /// Calls `each` with the number of each row and its pixels, from the top. It never reads more
-    /// than belongs to the picture, whatever else is in there.
-    fn rows(self, mut each: impl FnMut(u32, &mut [u8])) -> Result<(), Bad> {
+    /// than belongs to the picture, whatever else is in there. Returns the reader, which has not
+    /// looked at what follows.
+    fn rows(self, mut each: impl FnMut(u32, &mut [u8])) -> Result<Reader<Cursor<&'a [u8]>>, Bad> {
         let mut reader = self.decoder.read_info().map_err(|_| Bad::Unreadable)?;
         let (color, _) = reader.output_color_type();
         let mut pixels = zeros(self.width as usize * 4)?;
@@ -254,13 +267,13 @@ impl<'a> Png<'a> {
             reader.next_frame(&mut frame).map_err(|_| Bad::Unreadable)?;
             let rows = frame.chunks_exact(self.width as usize * color.samples());
             (0..self.height).zip(rows).for_each(|(y, row)| each(y, row));
-            return Ok(());
+            return Ok(reader);
         }
         for y in 0..self.height {
             let row = reader.next_row().map_err(|_| Bad::Unreadable)?;
             each(y, row.ok_or(Bad::Unreadable)?.data());
         }
-        Ok(())
+        Ok(reader)
     }
 }
 
