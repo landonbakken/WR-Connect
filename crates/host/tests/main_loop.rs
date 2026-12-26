@@ -7,7 +7,7 @@ use wr_connect_host::link::messages::{
     AgentToMain, Frame, MainToAgent, MainToNetwork, NetworkToMain,
 };
 use wr_connect_host::roles::main_loop::*;
-use wr_connect_protocol::messages::{ClientControl, Cursor, Input};
+use wr_connect_protocol::messages::{Cursor, Input};
 use wr_connect_update::VERSION;
 use wr_connect_update::contract::{ALIVE_EVERY, STOP_WITHIN, ToKeeper};
 use wr_connect_update::state::Failure;
@@ -172,7 +172,7 @@ fn one_frame_at_a_time() {
     let mut test = Test::running();
     assert_eq!(
         test.network(1, NetworkToMain::Connected),
-        ["keeper Busy", "agent: begin 15000", "agent: next 1"]
+        ["keeper Busy", "agent: begin 5000", "agent: next 1"]
     );
     assert_eq!(test.agent(2, frame(1)), ["network: frame 1"]);
     // Used up, whatever comes now.
@@ -196,7 +196,7 @@ fn what_is_left_from_an_earlier_client_changes_nothing() {
     assert_eq!(test.agent(2, frame(1)), [""; 0]);
     assert_eq!(
         test.network(1, NetworkToMain::Connected),
-        ["keeper Busy", "agent: begin 15000", "agent: next 2"]
+        ["keeper Busy", "agent: begin 5000", "agent: next 2"]
     );
     assert_eq!(test.agent(2, frame(1)), [""; 0]);
     assert_eq!(test.agent(2, frame(2)), ["network: frame 2"]);
@@ -209,10 +209,8 @@ fn client_messages_count_only_while_it_is_connected() {
     let messages = || {
         [
             NetworkToMain::Input(Input::ReleaseAll),
-            NetworkToMain::Control(ClientControl::KeyframeRequest),
-            NetworkToMain::Control(ClientControl::Settings {
-                bitrate_kbps: 9_000,
-            }),
+            NetworkToMain::KeyframeRequest,
+            NetworkToMain::Bitrate { kbps: 9_000 },
         ]
     };
     for message in messages() {
@@ -220,7 +218,7 @@ fn client_messages_count_only_while_it_is_connected() {
     }
     assert_eq!(
         test.network(1, NetworkToMain::Connected),
-        ["keeper Busy", "agent: begin 15000", "agent: next 1"]
+        ["keeper Busy", "agent: begin 5000", "agent: next 1"]
     );
     // The agent has not said yet that it runs, so input would only wait for it.
     assert_eq!(
@@ -264,12 +262,7 @@ fn cursor_and_statistics_go_to_a_client_only() {
 #[test]
 fn a_new_agent_continues_the_session() {
     let mut test = Test::connected();
-    test.network(
-        1,
-        NetworkToMain::Control(ClientControl::Settings {
-            bitrate_kbps: 9_000,
-        }),
-    );
+    test.network(1, NetworkToMain::Bitrate { kbps: 9_000 });
     assert_eq!(test.ended(2), ["kill 2"]);
     // Nobody to give it to.
     assert_eq!(
@@ -304,7 +297,7 @@ fn a_frame_that_leaves_while_there_is_no_agent_is_not_forgotten() {
     assert_eq!(test.network(1, NetworkToMain::FrameSent { id: 1 }), [""; 0]);
     assert_eq!(
         test.wait(FIRST_WAIT, &[1]),
-        ["start agent 3 in 7", "agent: begin 15000", "agent: next 2"]
+        ["start agent 3 in 7", "agent: begin 5000", "agent: next 2"]
     );
 }
 
@@ -325,7 +318,7 @@ fn the_session_ends_with_the_network_process() {
     );
     assert_eq!(
         test.network(3, NetworkToMain::Connected),
-        ["keeper Busy", "agent: begin 15000", "agent: next 2"]
+        ["keeper Busy", "agent: begin 5000", "agent: next 2"]
     );
 }
 
@@ -340,7 +333,7 @@ fn a_silent_role_is_started_again() {
     assert_eq!(test.wait(MS, &[1]), ["kill 2"]);
     assert_eq!(
         test.wait(FIRST_WAIT, &[1]),
-        ["start agent 3 in 7", "agent: begin 15000"]
+        ["start agent 3 in 7", "agent: begin 5000"]
     );
     // A new one has longer to say something.
     assert_eq!(test.wait(START_WITHIN - MS, &[1]), [""; 0]);
@@ -388,7 +381,7 @@ fn another_session_gets_its_own_agent_and_the_client_stays() {
         [
             "kill 2",
             "start agent 3 in 8",
-            "agent: begin 15000",
+            "agent: begin 5000",
             "agent: next 2"
         ]
     );
@@ -400,7 +393,7 @@ fn another_session_gets_its_own_agent_and_the_client_stays() {
     assert_eq!(test.wait(SECOND * 60, &[1]), [""; 0]);
     assert_eq!(
         test.event(Event::Console(Some(9))),
-        ["start agent 4 in 9", "agent: begin 15000", "agent: next 3"]
+        ["start agent 4 in 9", "agent: begin 5000", "agent: next 3"]
     );
 }
 

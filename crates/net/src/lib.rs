@@ -24,6 +24,7 @@
 
 mod client;
 mod host;
+mod rate;
 #[cfg(test)]
 mod tests;
 mod tls;
@@ -34,4 +35,5 @@ pub use client::{
     Client, ClientEvent, ClientEvents, Connected, Ended, NotConnected, Video, connect,
 };
 pub use host::{Host, HostEvent, HostEvents};
+pub use rate::START_KBPS;
 pub use worker::PreciseTimers;

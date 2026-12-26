@@ -33,6 +33,7 @@ fn shape(side: u16, hot: (u16, u16), inside: impl Fn(u16, u16) -> bool) -> Curso
         height: side,
         hot_x: hot.0,
         hot_y: hot.1,
+        picture: (1920, 1080),
         rgba,
     })
 }

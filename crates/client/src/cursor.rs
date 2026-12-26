@@ -92,8 +92,8 @@ pub struct Sizes {
     pub pixels: (u32, u32),
 }
 
-/// Scales a shape as much as the picture is scaled: `picture` is its own size and `drawn` its
-/// size in the window, in pixels. `window` and `output` are the window's size in points and in
+/// Scales a shape as much as the picture is scaled: `picture` is the size that the shape belongs to
+/// and `drawn` the picture's size in the window, in pixels. `window` and `output` are the window's size in points and in
 /// pixels. No side of the result is nothing or more than `MAX_BUILT`.
 pub fn sizes(
     shape: (u16, u16),

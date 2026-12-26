@@ -7,10 +7,11 @@ use windows::Win32::UI::HiDpi::{
 };
 use wr_connect_update::Outcome;
 
+use super::quality::Smaller;
 use super::video::{Change, Screen};
 use crate::roles::desktop::ThreadDesktop;
 use crate::video::capture::Capture;
-use crate::video::convert::Converter;
+use crate::video::convert::{Converter, MAX_SIZE};
 use crate::video::encode::{Encoded, Encoder, MediaFoundation};
 use crate::video::{gpu, now_us};
 
@@ -51,7 +52,14 @@ impl RealScreen {
         Ok(moved)
     }
 
-    fn try_encode(&mut self, keyframe: bool, again: bool) -> Outcome<Encoded> {
+    fn try_encode(
+        &mut self,
+        keyframe: bool,
+        again: bool,
+        smaller: Option<Smaller>,
+    ) -> Outcome<Encoded> {
+        self.encoder
+            .set_coarse(smaller.is_some_and(|smaller| smaller.coarse));
         if keyframe {
             self.encoder.request_keyframe();
         }
@@ -62,8 +70,9 @@ impl RealScreen {
         let image = self.capture.latest().ok_or("There is no picture.")?.clone();
         // The screen still looks like this now.
         let captured_us = if again { now_us() } else { image.captured_us };
+        let limit = smaller.map_or(MAX_SIZE, |smaller| smaller.limit);
         for _ in 0..TRIES {
-            let picture = self.converter.convert(&image)?;
+            let picture = self.converter.convert(&image, limit)?;
             self.encoder.submit(&picture, captured_us)?;
             if let Some(frame) = self.encoder.receive(PATIENCE)? {
                 return Ok(frame);
@@ -93,6 +102,7 @@ impl Screen for RealScreen {
         let update = self.capture.next(wait);
         Change {
             picture: update.image.is_some(),
+            area: update.area,
             cursor: update.cursor,
             cursor_shape: update.cursor_shape,
         }
@@ -103,8 +113,13 @@ impl Screen for RealScreen {
         Some((desc.Width, desc.Height))
     }
 
-    fn encode(&mut self, keyframe: bool, again: bool) -> Outcome<Encoded> {
-        let result = self.try_encode(keyframe, again);
+    fn encode(
+        &mut self,
+        keyframe: bool,
+        again: bool,
+        smaller: Option<Smaller>,
+    ) -> Outcome<Encoded> {
+        let result = self.try_encode(keyframe, again, smaller);
         if result.is_err() {
             // The graphics card may be gone, which the capture finds out when it starts.
             self.capture.restart();

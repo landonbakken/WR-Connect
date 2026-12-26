@@ -26,6 +26,14 @@ const MAX_INSIDE: usize = convert::TEXTURES - 1;
 /// than [`MAX_INSIDE`] pictures before it gives a frame: the software encoder has less delay.
 const STUCK: Duration = Duration::from_secs(1);
 
+/// The first keyframe is made with no more than this, which halves it. The frames after it get the
+/// real bitrate and sharpen it.
+const KEYFRAME_BITRATE: u32 = 300_000;
+/// Microsoft's encoder starts again only for a bitrate that differs by more than this factor.
+const WORTH_A_START: f64 = 1.5;
+/// The finest that a coarse picture may be, from 0 to 51. Text can just be read.
+const COARSE: u32 = 40;
+
 /// Parts of a frame that the client can decode at the same time.
 const SLICES: u32 = 4;
 
@@ -60,9 +68,14 @@ pub trait Encoder {
     /// Makes the next submitted picture a keyframe.
     fn request_keyframe(&mut self);
 
-    /// In bits per second, from the next picture on. An encoder that cannot change while running
-    /// starts again, with a keyframe.
+    /// In bits per second, from the next picture on. Each picture gets a 60th of it, however many
+    /// there are. An encoder that cannot change while running starts again, with a keyframe, but not
+    /// for a small difference.
     fn set_bitrate(&mut self, bitrate: u32);
+
+    /// Whether pictures stay coarse even if there are bits to spare. A change starts the encoder
+    /// again, with a keyframe.
+    fn set_coarse(&mut self, coarse: bool);
 
     /// Which encoder is in use and anything unusual about it, for the log.
     fn describe(&self) -> String;
@@ -71,23 +84,28 @@ pub trait Encoder {
 /// The graphics card's own encoder, or Microsoft's software encoder while that does not work.
 pub struct MediaFoundation {
     bitrate: u32,
+    coarse: bool,
     keyframe: bool,
     running: Option<Running>,
     fallback: Fallback,
     /// The graphics card that `fallback` is about. Another one gets a new chance.
     card: Option<LUID>,
     never_hardware: bool,
+    /// The hardware does not take another bitrate while it runs.
+    no_small_start: bool,
 }
 
 impl MediaFoundation {
     pub fn new() -> Self {
         Self {
             bitrate: START_BITRATE,
+            coarse: false,
             keyframe: false,
             running: None,
             fallback: Fallback::default(),
             card: None,
             never_hardware: false,
+            no_small_start: false,
         }
     }
 
@@ -112,6 +130,14 @@ impl MediaFoundation {
         self.keyframe = false;
     }
 
+    fn wanted(&self) -> Wanted {
+        Wanted {
+            bitrate: self.bitrate,
+            small_start: !self.no_small_start,
+            coarse: self.coarse,
+        }
+    }
+
     /// `None` if it is not its turn or it does not start.
     fn start_hardware(&mut self, device: &ID3D11Device, size: (u32, u32)) -> Option<Running> {
         let card = card_of(device).ok();
@@ -122,7 +148,7 @@ impl MediaFoundation {
         if self.never_hardware || !self.fallback.may_try_hardware(Instant::now()) {
             return None;
         }
-        Running::hardware(device, size, self.bitrate)
+        Running::hardware(device, size, self.wanted())
             .map_err(|why| self.fallback.hardware_failed(why, Instant::now()))
             .ok()
     }
@@ -130,7 +156,7 @@ impl MediaFoundation {
     fn start(&mut self, device: &ID3D11Device, size: (u32, u32)) -> Outcome<Running> {
         match self.start_hardware(device, size) {
             Some(running) => Ok(running),
-            None => Running::software(device, size, self.bitrate),
+            None => Running::software(device, size, self.wanted()),
         }
     }
 
@@ -167,6 +193,14 @@ impl MediaFoundation {
             }
             _ => self.start(&device, size)?,
         };
+        if running.has_input
+            && let Some(bitrate) = running.next_bitrate.take()
+            && !running.set_bitrate(bitrate)
+        {
+            self.no_small_start = true;
+            drop(running);
+            running = self.start(&device, size)?;
+        }
         if self.keyframe && running.has_input && !running.set(&CODECAPI_AVEncVideoForceKeyFrame, 1)
         {
             // It cannot do that, but a new one always starts with a keyframe.
@@ -203,16 +237,18 @@ impl Encoder for MediaFoundation {
     }
 
     fn set_bitrate(&mut self, bitrate: u32) {
-        let bitrate = bitrate.max(1);
-        if bitrate == self.bitrate {
-            return;
-        }
-        self.bitrate = bitrate;
-        // Microsoft's encoder takes the setting, but follows it only after seconds or never.
-        if let Some(running) = &self.running
-            && (running.events.is_none() || !running.set(&CODECAPI_AVEncCommonMeanBitRate, bitrate))
+        self.bitrate = bitrate.max(1);
+        if let Some(running) = &mut self.running
+            && !running.set_bitrate(self.bitrate)
         {
             // A new one starts with the next picture.
+            self.running = None;
+        }
+    }
+
+    fn set_coarse(&mut self, coarse: bool) {
+        if coarse != self.coarse {
+            self.coarse = coarse;
             self.running = None;
         }
     }
@@ -232,6 +268,15 @@ impl Encoder for MediaFoundation {
     }
 }
 
+/// What an encoder starts with.
+#[derive(Clone, Copy)]
+struct Wanted {
+    bitrate: u32,
+    /// Begin with [`KEYFRAME_BITRATE`].
+    small_start: bool,
+    coarse: bool,
+}
+
 /// One encoder, set up for one size on one graphics card.
 struct Running {
     media: &'static Media,
@@ -246,6 +291,9 @@ struct Running {
     size: (u32, u32),
     /// Pictures that the hardware has asked for.
     wanted: u32,
+    /// What it was told, and what it gets after its first picture.
+    bitrate: u32,
+    next_bitrate: Option<u32>,
     own_samples: bool,
     output_size: u32,
     inside: Inside,
@@ -282,16 +330,12 @@ pub struct Inside {
 
 impl Inside {
     /// In units of 100 nanoseconds, like all times here.
-    const APART: i64 = 20_000;
+    const APART: i64 = 10_000_000 / FPS as i64;
 
-    /// Notes a picture and returns the time to give the encoder. That must always go up, even if
-    /// the same image is sent again.
+    /// Notes a picture and returns the time to give the encoder. That is not the real one: some
+    /// encoders give a picture that comes late more bits, which would make the next one later still.
     pub fn enter(&mut self, captured_us: u64, now: Instant) -> i64 {
-        let captured = i64::try_from(captured_us)
-            .unwrap_or(i64::MAX / 20)
-            .saturating_mul(10)
-            .min(i64::MAX / 2);
-        let time = captured.max(self.last_time + Self::APART);
+        let time = self.last_time + Self::APART;
         self.last_time = time;
         self.frames.push_back((time, captured_us, now));
         time
@@ -316,12 +360,12 @@ impl Inside {
 }
 
 impl Running {
-    fn hardware(device: &ID3D11Device, size: (u32, u32), bitrate: u32) -> Outcome<Self> {
+    fn hardware(device: &ID3D11Device, size: (u32, u32), wanted: Wanted) -> Outcome<Self> {
         let media = Media::get()?;
         let mut problem = "the graphics card has no H.264 encoder that Windows can use".into();
         for activate in media.hardware_encoders(card_of(device)?)? {
             let name = friendly_name(&activate);
-            match Self::open_hardware(media, &activate, device, size, bitrate, &name) {
+            match Self::open_hardware(media, &activate, device, size, wanted, &name) {
                 Ok(running) => return Ok(running),
                 Err(why) => problem = format!("{name}: {why}"),
             }
@@ -334,7 +378,7 @@ impl Running {
         activate: &IMFActivate,
         device: &ID3D11Device,
         size: (u32, u32),
-        bitrate: u32,
+        wanted: Wanted,
         name: &str,
     ) -> Outcome<Self> {
         let what = "Starting the encoder";
@@ -360,16 +404,16 @@ impl Running {
                 Some((events, manager)),
                 device,
                 size,
-                bitrate,
+                wanted,
             )
         }
     }
 
-    fn software(device: &ID3D11Device, size: (u32, u32), bitrate: u32) -> Outcome<Self> {
+    fn software(device: &ID3D11Device, size: (u32, u32), wanted: Wanted) -> Outcome<Self> {
         let media = Media::get()?;
         let transform = Transform(media.microsoft(&CLSID_MSH264EncoderMFT)?);
         let name = "Microsoft's software encoder".into();
-        Self::begin(media, name, transform, None, device, size, bitrate)
+        Self::begin(media, name, transform, None, device, size, wanted)
     }
 
     fn begin(
@@ -379,7 +423,7 @@ impl Running {
         hardware: Option<(IMFMediaEventGenerator, IMFDXGIDeviceManager)>,
         device: &ID3D11Device,
         size: (u32, u32),
-        bitrate: u32,
+        wanted: Wanted,
     ) -> Outcome<Self> {
         let (events, manager) = hardware.unzip();
         let mut new = Self {
@@ -392,6 +436,8 @@ impl Running {
             device: device.clone(),
             size,
             wanted: 0,
+            bitrate: wanted.bitrate,
+            next_bitrate: None,
             own_samples: false,
             output_size: 0,
             inside: Inside::default(),
@@ -401,13 +447,19 @@ impl Running {
             frames: 0,
             _manager: manager,
         };
-        match new.set_up(bitrate) {
+        match new.set_up(wanted) {
             Ok(()) => Ok(new),
             Err(why) => Err(new.with_refused(why)),
         }
     }
 
-    fn set_up(&mut self, bitrate: u32) -> Outcome<()> {
+    fn set_up(&mut self, wanted: Wanted) -> Outcome<()> {
+        let mut bitrate = wanted.bitrate;
+        if wanted.small_start && self.events.is_some() && bitrate > KEYFRAME_BITRATE {
+            self.next_bitrate = Some(bitrate);
+            bitrate = KEYFRAME_BITRATE;
+        }
+        self.bitrate = bitrate;
         let what = "Setting up the encoder";
         // Settings come before the formats, and the output format before the input format.
         for (setting, id, value) in [
@@ -431,6 +483,9 @@ impl Running {
             if !self.set(&id, true) {
                 self.refused.push(setting);
             }
+        }
+        if wanted.coarse && !self.set(&CODECAPI_AVEncVideoMinQP, COARSE) {
+            self.refused.push("coarse pictures");
         }
         // Keyframes only when asked for. They are large, and nothing is gained by regular ones.
         if ![u32::MAX, 1000]
@@ -495,6 +550,26 @@ impl Running {
     fn set(&self, id: &GUID, value: impl Into<VARIANT>) -> bool {
         // SAFETY: a live object and a valid value.
         unsafe { self.settings.SetValue(id, &value.into()) }.is_ok()
+    }
+
+    /// Returns false if it takes a new encoder.
+    fn set_bitrate(&mut self, bitrate: u32) -> bool {
+        // Microsoft's encoder takes the setting, but follows it only after seconds or never.
+        let factor = f64::from(bitrate) / f64::from(self.bitrate);
+        let near = (1.0 / WORTH_A_START..=WORTH_A_START).contains(&factor);
+        if self.events.is_none() {
+            return near;
+        }
+        if self.next_bitrate.is_some() {
+            self.next_bitrate = Some(bitrate);
+            return true;
+        }
+        let taken = bitrate == self.bitrate || self.set(&CODECAPI_AVEncCommonMeanBitRate, bitrate);
+        if taken {
+            self.bitrate = bitrate;
+        }
+        // One that refuses keeps what it has, until the difference is worth a new one.
+        taken || near
     }
 
     fn format(&self, subtype: &GUID) -> Outcome<IMFMediaType> {

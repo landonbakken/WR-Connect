@@ -39,6 +39,7 @@ fn shape(width: u16, height: u16, hot_x: u16, hot_y: u16) -> CursorShape {
         height,
         hot_x,
         hot_y,
+        picture: (1920, 1080),
         rgba: vec![7; usize::from(width) * usize::from(height) * 4],
     }
 }
@@ -113,6 +114,12 @@ fn control() {
     round_trip(HostControl::Heartbeat {
         last_frame: Some(u32::MAX),
     });
+    for kbps in [MIN_VIDEO_KBPS, MAX_BITRATE_KBPS] {
+        round_trip(HostControl::Target { kbps });
+    }
+    for kbps in [MIN_VIDEO_KBPS - 1, MAX_BITRATE_KBPS + 1] {
+        out_of_range(HostControl::Target { kbps });
+    }
     round_trip(HostControl::Stats {
         encode_us: MAX_STAT_US,
     });

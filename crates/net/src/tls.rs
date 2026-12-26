@@ -20,6 +20,8 @@ use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName, UnixTime
 use rustls::version::TLS13;
 use rustls::{DigitallySignedStruct, Error, PeerIncompatible, SignatureScheme};
 use socket2::{Domain, Protocol, Socket, Type};
+
+use crate::rate;
 use wr_connect_protocol::handshake::{ALPN, EXPORTED_BYTES, EXPORTER_LABEL};
 
 /// Not sent, but the interface needs one. It also goes into the certificate.
@@ -50,14 +52,8 @@ pub fn provider() -> Arc<CryptoProvider> {
 }
 
 fn transport() -> TransportConfig {
-    let mut control = NewRenoConfig::default();
-    // It never slows down for a lost packet. `video::Pace` skips frames instead.
-    control
-        .initial_window(512 * 1024)
-        .loss_reduction_factor(1.0);
     let mut transport = TransportConfig::default();
     transport
-        .congestion_controller_factory(Arc::new(control))
         // An outage does not mean that the network has become slow.
         .persistent_congestion_threshold(100)
         .send_fairness(false)
@@ -92,6 +88,7 @@ pub fn server_config() -> Result<ServerConfig, String> {
 
     let mut transport = transport();
     transport
+        .congestion_controller_factory(Arc::new(rate::Factory))
         .max_concurrent_bidi_streams(1u32.into())
         .stream_receive_window(CLIENT_WINDOW.into())
         .receive_window(CLIENT_WINDOW.into());
@@ -117,7 +114,11 @@ pub fn client_config() -> Result<ClientConfig, String> {
     tls.enable_sni = false;
 
     let mut transport = transport();
+    // It never slows down for a lost packet, and `CLIENT_UNANSWERED` keeps it from sending much.
+    let mut control = NewRenoConfig::default();
+    control.loss_reduction_factor(1.0);
     transport
+        .congestion_controller_factory(Arc::new(control))
         .max_concurrent_bidi_streams(0u32.into())
         .send_window(CLIENT_UNANSWERED);
     let crypto = QuicClientConfig::try_from(tls).map_err(explain_setup)?;

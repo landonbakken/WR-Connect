@@ -8,7 +8,7 @@ use wr_connect_host::link::messages::{
 use wr_connect_host::link::{Receiver, pair};
 use wr_connect_protocol::framing::{Error, Message, decode, encode};
 use wr_connect_protocol::handshake::HostKey;
-use wr_connect_protocol::messages::{ClientControl, Cursor, Input, Key, Place};
+use wr_connect_protocol::messages::{Cursor, Input, Key, Place};
 use wr_connect_update::VERSION;
 use wr_connect_update::state::{Failure, MAX_REASON_BYTES};
 
@@ -119,8 +119,7 @@ fn values_out_of_range_are_not_sent() {
     assert!(out_of_range(AgentToMain::Stats { encode_us }));
     assert!(out_of_range(NetworkToMain::Input(bad_input())));
     assert!(out_of_range(MainToAgent::Input(bad_input())));
-    let settings = ClientControl::Settings { bitrate_kbps: 1 };
-    assert!(out_of_range(NetworkToMain::Control(settings)));
+    assert!(out_of_range(NetworkToMain::Bitrate { kbps: 1 }));
     assert!(out_of_range(MainToAgent::Begin { bitrate_kbps: 1 }));
     assert!(out_of_range(MainToAgent::Bitrate { kbps: u32::MAX }));
     for text in ["x".repeat(513), "a\nfalse line".into()] {

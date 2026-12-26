@@ -19,10 +19,11 @@ use wr_connect_protocol::handshake::{
     Status, Versions, check_client,
 };
 use wr_connect_protocol::messages::{ClientControl, Cursor, HostControl, Input, Opening, Welcome};
-use wr_connect_protocol::video::{Frame, FrameInfo, KeyframeLimit, Pace};
+use wr_connect_protocol::video::{Frame, FrameInfo, KeyframeLimit};
 use wr_connect_update::state::Failure;
 use wr_connect_update::{VERSION, Version};
 
+use crate::rate;
 use crate::tls::{allow_streams, endpoint, exported, server_config};
 use crate::wire::{STEP, close, cut, ended, last_words, read, read_bytes, write, write_bytes};
 use crate::worker::{PreciseTimers, Worker, runtime};
@@ -34,6 +35,9 @@ pub const MAX_WAITING_EACH: usize = 4;
 /// It starts QUIC again soon after the network was gone, and shows that a still screen is alive.
 const HEARTBEAT: Duration = Duration::from_millis(100);
 const ALIVE: Duration = Duration::from_secs(1);
+const LOOK_AT_RATE: Duration = Duration::from_millis(50);
+/// How soon to look again whether there is room for a frame.
+const SKIP: Duration = Duration::from_millis(3);
 /// How long the goodbye may take when the host stops.
 const GOODBYE: Duration = Duration::from_millis(300);
 /// How often whoever is connected is told again to leave.
@@ -50,8 +54,13 @@ pub enum HostEvent {
         why: String,
     },
     Input(Input),
-    /// Keyframe requests that come too often are left out.
-    Control(ClientControl),
+    /// A client needs a keyframe. Requests that come too often are left out.
+    KeyframeRequest,
+    /// How much video to send from now on, in kilobits each second: what the network carries, up
+    /// to the client's limit. It begins with [`START_KBPS`](rate::START_KBPS).
+    Bitrate {
+        kbps: u32,
+    },
     /// There is room for the next frame. Every frame gets one, also if it was thrown away, unless
     /// `Disconnected` comes first. Then the answer may come later, even after the next `Connected`,
     /// so tell them apart by the ID.
@@ -76,7 +85,7 @@ pub struct Host {
 }
 
 pub struct HostEvents {
-    events: mpsc::Receiver<HostEvent>,
+    pub(crate) events: mpsc::Receiver<HostEvent>,
     told: Arc<Told>,
 }
 
@@ -84,6 +93,10 @@ impl HostEvents {
     /// Waits for the next event. `None` once the [`Host`] is gone or cannot listen any more.
     pub fn wait(&mut self) -> Option<HostEvent> {
         let event = self.events.blocking_recv();
+        self.noticed(event)
+    }
+
+    pub(crate) fn noticed(&self, event: Option<HostEvent>) -> Option<HostEvent> {
         if matches!(event, Some(HostEvent::Connected)) {
             self.told.clients.fetch_add(1, Relaxed);
         }
@@ -92,20 +105,20 @@ impl HostEvents {
 }
 
 /// A frame, and how many clients the caller knew of when it gave it.
-type Given = (u32, Frame);
+pub(crate) type Given = (u32, Frame);
 
 /// What the caller tells and knows. It holds no sender of events, so they end with the work.
-struct Told {
+pub(crate) struct Told {
     rolled_back: Mutex<Option<Failure>>,
     /// Only the newest of each matters.
     shape: watch::Sender<Option<Cursor>>,
-    place: watch::Sender<Option<Cursor>>,
+    pub(crate) place: watch::Sender<Option<Cursor>>,
     encode_us: watch::Sender<u32>,
     /// How many times the caller was told `Connected`.
-    clients: AtomicU32,
+    pub(crate) clients: AtomicU32,
 }
 
-struct Shared {
+pub(crate) struct Shared {
     key: HostKey,
     version: Version,
     events: mpsc::Sender<HostEvent>,
@@ -151,35 +164,12 @@ impl Host {
         key: HostKey,
     ) -> io::Result<(Self, HostEvents)> {
         let address = endpoint.local_addr()?;
-        let (events, receiver) = mpsc::channel(EVENTS);
-        let (frames, seat) = mpsc::unbounded_channel();
-        let told = Arc::new(Told {
-            rolled_back: Mutex::default(),
-            shape: watch::Sender::new(None),
-            place: watch::Sender::new(None),
-            encode_us: watch::Sender::new(0),
-            clients: AtomicU32::new(0),
-        });
-        let shared = Arc::new(Shared {
-            key,
-            version,
-            events,
-            slow_down: Mutex::default(),
-            told: told.clone(),
-            waiting: Mutex::default(),
-            seat: Arc::new(Seat::new(seat)),
-            clients: AtomicU32::new(0),
-            leave: Notify::new(),
-        });
+        let (told, frames, shared, events) = parts(version, key);
         let host = Self {
-            told: told.clone(),
+            told,
             frames,
             address,
             _worker: Worker::start(runtime, |stop| serve(shared, endpoint, stop))?,
-        };
-        let events = HostEvents {
-            events: receiver,
-            told,
         };
         Ok((host, events))
     }
@@ -214,12 +204,54 @@ impl Host {
     }
 }
 
+/// Everything but the thread and the socket.
+pub(crate) fn parts(
+    version: Version,
+    key: HostKey,
+) -> (
+    Arc<Told>,
+    mpsc::UnboundedSender<Given>,
+    Arc<Shared>,
+    HostEvents,
+) {
+    let (events, receiver) = mpsc::channel(EVENTS);
+    let (frames, seat) = mpsc::unbounded_channel();
+    let told = Arc::new(Told {
+        rolled_back: Mutex::default(),
+        shape: watch::Sender::new(None),
+        place: watch::Sender::new(None),
+        encode_us: watch::Sender::new(0),
+        clients: AtomicU32::new(0),
+    });
+    let shared = Arc::new(Shared {
+        key,
+        version,
+        events,
+        slow_down: Mutex::default(),
+        told: told.clone(),
+        waiting: Mutex::default(),
+        seat: Arc::new(Seat::new(seat)),
+        clients: AtomicU32::new(0),
+        leave: Notify::new(),
+    });
+    let events = HostEvents {
+        events: receiver,
+        told: told.clone(),
+    };
+    (told, frames, shared, events)
+}
+
+/// The time that QUIC sees, which tests can speed up.
+fn now() -> Instant {
+    tokio::time::Instant::now().into_std()
+}
+
 /// A panic elsewhere cannot leave any of these half changed.
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-async fn serve(shared: Arc<Shared>, endpoint: Endpoint, stop: Arc<Notify>) {
+pub(crate) async fn serve(shared: Arc<Shared>, endpoint: Endpoint, stop: Arc<Notify>) {
     let mut alive = interval(ALIVE);
     alive.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
@@ -312,7 +344,7 @@ async fn check_key(shared: &Shared, incoming: Incoming, from: IpAddr) -> Option<
         &proof,
         &mut lock(&shared.slow_down),
         from,
-        Instant::now(),
+        now(),
     );
     match check {
         HostCheck::Proved { reply, proved } => {
@@ -483,12 +515,17 @@ impl Seated {
             place: shared.told.place.subscribe(),
             encode_us: shared.told.encode_us.subscribe(),
         };
+        // Every connection has one, because `server_config` says so.
+        let Some(rate) = rate::Shared::of(&client.connection) else {
+            return;
+        };
         // Dropping a stream ends it for the client too, which must not happen before it was told why.
         let (mut cursor, mut input) = (None, None);
         let session = Session {
             shared,
             connection: &client.connection,
             limit: Mutex::default(),
+            rate,
             number: shared.clients.fetch_add(1, Relaxed) + 1,
             sent: AtomicU32::new(0),
         };
@@ -529,6 +566,7 @@ struct Session<'a> {
     shared: &'a Shared,
     connection: &'a Connection,
     limit: Mutex<KeyframeLimit>,
+    rate: rate::Shared,
     /// Which client this is, from 1.
     number: u32,
     /// How many frames were sent, which is also the ID of the next one.
@@ -551,10 +589,12 @@ impl Session<'_> {
         write(send, &Welcome::Started).await?;
         let cursor = cursor.insert(self.connection.open_uni().await.map_err(ended)?);
         cursor.set_priority(1).map_err(cut)?;
+        let (tell, target) = watch::channel(0);
         tokio::try_join!(
             self.control_in(receive),
             self.input_in(input),
-            self.control_out(send, news.encode_us),
+            self.control_out(send, news.encode_us, target),
+            self.follow_rate(tell),
             self.cursor_out(cursor, news.shape, news.place),
             self.video_out(frames),
         )
@@ -563,13 +603,15 @@ impl Session<'_> {
 
     async fn control_in(&self, receive: &mut RecvStream) -> Broken {
         loop {
-            let control = read(receive).await?;
-            if control == ClientControl::KeyframeRequest
-                && !lock(&self.limit).allows(Instant::now())
-            {
-                continue;
+            match read(receive).await? {
+                ClientControl::Settings { bitrate_kbps } => {
+                    self.rate.lock().set_limit(bitrate_kbps);
+                }
+                ClientControl::KeyframeRequest if lock(&self.limit).allows(now()) => {
+                    self.shared.emit(HostEvent::KeyframeRequest).await;
+                }
+                ClientControl::KeyframeRequest => {}
             }
-            self.shared.emit(HostEvent::Control(control)).await;
         }
     }
 
@@ -585,11 +627,15 @@ impl Session<'_> {
         &self,
         send: &mut SendStream,
         mut encode_us: watch::Receiver<u32>,
+        mut target: watch::Receiver<u32>,
     ) -> Broken {
         let mut heartbeat = interval(HEARTBEAT);
         heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             let message = tokio::select! {
+                Ok(()) = target.changed() => HostControl::Target {
+                    kbps: *target.borrow_and_update(),
+                },
                 _ = heartbeat.tick() => HostControl::Heartbeat {
                     last_frame: self.sent.load(Relaxed).checked_sub(1),
                 },
@@ -598,6 +644,26 @@ impl Session<'_> {
                 },
             };
             write(send, &message).await?;
+        }
+    }
+
+    /// Tells the caller and the client when the network carries more or less than before.
+    async fn follow_rate(&self, tell: watch::Sender<u32>) -> Broken {
+        let mut look = interval(LOOK_AT_RATE);
+        look.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            look.tick().await;
+            let kbps = {
+                let mut rate = self.rate.lock();
+                rate.tick(now());
+                rate.target_kbps()
+            };
+            // Small steps are not worth a message, but the limit is always reached.
+            let told = *tell.borrow();
+            if kbps.abs_diff(told) > told / 20 || (kbps != told && self.rate.lock().is_enough()) {
+                tell.send_replace(kbps);
+                self.shared.emit(HostEvent::Bitrate { kbps }).await;
+            }
         }
     }
 
@@ -620,14 +686,13 @@ impl Session<'_> {
     }
 
     async fn video_out(&self, frames: &mut mpsc::UnboundedReceiver<Given>) -> Broken {
-        let mut pace = Pace::new(Instant::now(), self.connection.rtt());
         // Each task ends when the client has all of one frame.
         let mut arrivals = JoinSet::new();
         loop {
             let (client, frame) = tokio::select! {
                 frame = frames.recv() => frame.ok_or("The host is stopping.")?,
                 Some(Ok(id)) = arrivals.join_next() => {
-                    pace.acked(id);
+                    self.rate.lock().frame_arrived(id);
                     continue;
                 }
             };
@@ -637,11 +702,11 @@ impl Session<'_> {
                 self.shared.sent(frame.info.id).await;
                 continue;
             }
-            let now = Instant::now();
+            let start = now();
             if frame.info.keyframe {
-                lock(&self.limit).sent(now);
+                lock(&self.limit).sent(start);
             }
-            pace.sent(id, now);
+            self.rate.lock().frame_sent(id, frame.data.len(), start);
             self.sent.store(id.wrapping_add(1), Relaxed);
             let callers_id = frame.info.id;
             let arrived = self.send_frame(id, frame).await?;
@@ -652,14 +717,14 @@ impl Session<'_> {
 
             loop {
                 while let Some(Ok(id)) = arrivals.try_join_next() {
-                    pace.acked(id);
+                    self.rate.lock().frame_arrived(id);
                 }
-                if !pace.should_skip(Instant::now(), self.connection.rtt()) {
+                if !self.rate.lock().should_skip(now()) {
                     break;
                 }
                 tokio::select! {
-                    Some(Ok(id)) = arrivals.join_next() => pace.acked(id),
-                    () = sleep(HEARTBEAT) => {}
+                    Some(Ok(id)) = arrivals.join_next() => self.rate.lock().frame_arrived(id),
+                    () = sleep(SKIP) => {}
                 }
             }
             self.shared.sent(callers_id).await;

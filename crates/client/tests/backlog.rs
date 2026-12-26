@@ -13,7 +13,6 @@ use wr_connect_client::session::decode_frames;
 use wr_connect_client::stats::Stats;
 use wr_connect_client::window::slot;
 use wr_connect_net::{Host, HostEvent};
-use wr_connect_protocol::messages::ClientControl;
 
 mod common;
 use common::{ANY, clip, frame, key};
@@ -56,7 +55,6 @@ fn a_backlog_skips_to_a_keyframe_that_it_asks_for() {
         while !matches!(events.wait().unwrap(), HostEvent::Connected) {}
 
         // Frames come a little faster than they are decoded, until it gives up on them.
-        let request = std::mem::discriminant(&HostEvent::Control(ClientControl::KeyframeRequest));
         let mut id = 0;
         'sending: loop {
             assert!(id < 100, "no keyframe was asked for");
@@ -67,7 +65,7 @@ fn a_backlog_skips_to_a_keyframe_that_it_asks_for() {
             // Ends with the event that says the frame went.
             loop {
                 let event = events.wait().unwrap();
-                if std::mem::discriminant(&event) == request {
+                if matches!(event, HostEvent::KeyframeRequest) {
                     break 'sending;
                 }
                 if matches!(event, HostEvent::FrameSent { .. }) {

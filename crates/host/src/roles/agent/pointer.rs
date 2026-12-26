@@ -4,7 +4,7 @@ use wr_connect_protocol::messages::{
     Cursor, CursorShape as SentShape, MAX_CURSOR, MAX_HEIGHT, MAX_WIDTH, Place,
 };
 
-use crate::video::convert::output_size;
+use crate::video::convert::{MAX_SIZE, output_size};
 use crate::video::cursor::{CursorPlace, CursorShape};
 
 /// The cursor as Windows gives it, and what the client knows of it.
@@ -36,14 +36,14 @@ impl Pointer {
         let Some(desktop) = self.size else {
             return;
         };
-        let picture = output_size(desktop);
+        let picture = output_size(desktop, MAX_SIZE);
         if let Some(shape) = &self.shape
             && (new_shape || self.sent.is_none())
         {
             // A huge cursor is made smaller still.
             let side = f64::from(shape.width.max(shape.height));
             let scale = f64::from(picture.0) / f64::from(desktop.0);
-            let sent = shrink(shape, scale.min(f64::from(MAX_CURSOR) / side));
+            let sent = shrink(shape, scale.min(f64::from(MAX_CURSOR) / side), picture);
             tell(Cursor::Shape(sent.clone()));
             self.sent = Some(sent);
         }
@@ -73,7 +73,7 @@ impl Pointer {
 }
 
 /// Makes a shape smaller. Each new pixel is the average of those it covers.
-fn shrink(shape: &CursorShape, scale: f64) -> SentShape {
+fn shrink(shape: &CursorShape, scale: f64, picture: (u32, u32)) -> SentShape {
     let side = |old: u32| ((f64::from(old) * scale).round() as u32).clamp(1, MAX_CURSOR.into());
     let (width, height) = (side(shape.width), side(shape.height));
     let covers = |new: u32, new_side: u32, old_side: u32| {
@@ -107,6 +107,7 @@ fn shrink(shape: &CursorShape, scale: f64) -> SentShape {
         height: height as u16,
         hot_x: hot(shape.hot_x, width),
         hot_y: hot(shape.hot_y, height),
+        picture: (picture.0 as u16, picture.1 as u16),
         rgba,
     }
 }

@@ -127,6 +127,7 @@ pub fn decode_frames(
                 failed_keyframes = 0;
                 let decoded = Instant::now();
                 pictures.send(&picture);
+                stats.size(picture.width, picture.height);
                 stats.decoded(frame.info.captured_us, arrived, decoded, Instant::now());
             }
             Err(why) => {
@@ -187,6 +188,7 @@ fn read_events(
             ClientEvent::Stats { encode_us } => {
                 stats.encoding(Duration::from_micros(encode_us.into()));
             }
+            ClientEvent::Target { kbps } => stats.target(kbps),
             ClientEvent::Heartbeat { .. } => {}
             ClientEvent::Ended(ended) => {
                 // An error means that the window is closing anyway.

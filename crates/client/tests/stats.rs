@@ -99,6 +99,8 @@ fn a_report() {
     );
 
     stats.encoding(ms(4));
+    stats.target(4_500);
+    stats.size(1280, 720);
     let start = start + ms(500);
     for id in 0..4 {
         stats.arrived(&frame(id, 125_000));
@@ -112,8 +114,8 @@ fn a_report() {
     assert_eq!((report.shown, report.skipped), (3, 2));
     assert_eq!(
         report.to_string(),
-        "3.0 pictures a second, 4.0 Mbps, round trip 20.0 ms, encoding 4.0 ms, decoding 2.0 ms, \
-         delay about 17 ms (longest 17), 2 skipped so far"
+        "3.0 pictures a second of 1280x720, 4.0 of at most 4.5 Mbps, round trip 20.0 ms, \
+         encoding 4.0 ms, decoding 2.0 ms, delay about 17 ms (longest 17), 2 skipped so far"
     );
     // Each report starts again.
     assert_eq!(stats.report(start + ms(2000), 3).shown, 0);

@@ -10,9 +10,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use wr_connect_protocol::framing::{Error, Message};
 use wr_connect_protocol::handshake::{HostKey, MAX_TEXT};
-use wr_connect_protocol::messages::{
-    ClientControl, Cursor, Input, MAX_BITRATE_KBPS, MAX_STAT_US, MIN_BITRATE_KBPS,
-};
+use wr_connect_protocol::messages::{Cursor, Input, MAX_STAT_US, check_target};
 use wr_connect_update::state::{Failure, MAX_REASON_BYTES};
 
 /// The largest encoded video frame.
@@ -73,8 +71,13 @@ pub enum NetworkToMain {
     /// Also sent first when another client takes over.
     Disconnected,
     Input(Input),
-    /// A keyframe request also comes from the network process itself, after it gave up on a frame.
-    Control(ClientControl),
+    /// The client needs a keyframe.
+    KeyframeRequest,
+    /// How much video the network carries, up to the client's limit. It starts at
+    /// `wr_connect_net::START_KBPS`.
+    Bitrate {
+        kbps: u32,
+    },
     /// The frame has left, so there is room for the next one.
     FrameSent {
         id: u32,
@@ -93,11 +96,12 @@ impl Message for NetworkToMain {
     fn check(&self) -> Result<(), Error> {
         match self {
             Self::Input(input) => input.check(),
-            Self::Control(control) => control.check(),
+            Self::Bitrate { kbps } => check_target(*kbps),
             Self::Problem(text) => check_text(text),
             Self::Listening
             | Self::Connected
             | Self::Disconnected
+            | Self::KeyframeRequest
             | Self::FrameSent { .. }
             | Self::Check
             | Self::Retry
@@ -135,9 +139,7 @@ impl Message for MainToAgent {
 
     fn check(&self) -> Result<(), Error> {
         match self {
-            Self::Begin { bitrate_kbps: kbps } | Self::Bitrate { kbps } => {
-                in_range((MIN_BITRATE_KBPS..=MAX_BITRATE_KBPS).contains(kbps))
-            }
+            Self::Begin { bitrate_kbps: kbps } | Self::Bitrate { kbps } => check_target(*kbps),
             Self::Input(input) => input.check(),
             Self::End | Self::Keyframe | Self::SendNext { .. } | Self::Stop => Ok(()),
         }

@@ -46,11 +46,10 @@ The owner approved this design on 2026-12-24 (§3, §10): a small keeper service
 - Add fuzz targets for every network parser in `crates/protocol`. Done when a short fuzz run finds no panic.
 - Add a CI workflow: host on Windows, client on Windows and Ubuntu, with formatting, lints and tests, plus one local script that runs the same checks.
 - Add packet loss to the statistics that the client prints with `--stats`. Done when growing delay would be visible.
-- Lower the video quality by itself on a slow or shaky connection, so that it keeps at least about 5 pictures a second, and raise it again when the connection allows. Asked for by the owner on 2026-12-25, moved here from M6.
-  On bad Wi-Fi the round trip grew from 50 ms to 1.9 s and the video fell to 1 picture a second with 4 s delay, because too much was sent. Drop quickly, recover slowly.
 - Owner test, then stop: hand over exact build, run and test instructions.
   Keys and mouse to try: Right Ctrl, Right Alt/AltGr, Print Screen, Pause, numpad, arrow and media keys, both side buttons, both scroll directions, drags that leave the window, display scaling, and whether the picture freezes while the window is dragged.
   With another full-screen program in front on the host for a minute, encoding time in `--stats` must stay near its usual value.
+  On bad Wi-Fi, `--stats` must show the target and picture size fall and rise again, and text must turn sharp when the screen is still. Not yet good: the first 5 seconds when connecting at 0.5 Mbps, and links whose delay jumps by 100 ms or more.
   Include what could not be tested without the host: capture coming back after a resolution change, HDR on and off, display sleep, UAC and lock, and hardware encoding on its graphics card.
   Done when the owner can use the host from Windows and Ubuntu clients over Tailscale for 15 minutes with no crash, growing delay or stuck keys.
 

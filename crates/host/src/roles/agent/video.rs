@@ -15,6 +15,7 @@ use super::Timed;
 use super::input::LastTurn;
 use super::pointer::Pointer;
 use super::problems::Problems;
+use super::quality::{Quality, Smaller, encoder_kbps};
 use crate::link::Sender;
 use crate::link::messages::{AgentToMain, Frame, MAX_FRAME_LEN, MainToAgent};
 use crate::video::cursor::{CursorPlace, CursorShape};
@@ -51,7 +52,7 @@ pub const REFUSED_FOR: Duration = Duration::from_secs(10);
 /// The input thread hangs if its last turn is longer ago than this. It never waits this long.
 const INPUT_HANGS_AFTER: Duration = Duration::from_secs(3);
 
-/// A changed picture that takes more bytes than this is a large change: three times what a frame
+/// For an encoder with this bitrate. A changed picture that takes more bytes than this is a large change: three times what a frame
 /// may take on average. Measured at 2, 15 and 40 Mbps: carets, clocks and typed letters take up to
 /// 0.6 times. Hardware encoders also improve the whole picture now and then, in any frame, which
 /// takes up to 1.9 times again and again. Scrolling the whole screen takes at least 8 times. What
@@ -60,10 +61,16 @@ pub fn large_frame(kbps: u32) -> usize {
     kbps as usize * 1000 / 8 / 60 * 3
 }
 
+/// A picture of which less than this part changed (a 20th) never needs to be smaller. Its size says
+/// little, because encoders also improve the rest of the picture with it.
+const MUCH: u32 = 20;
+
 /// What changed on the screen since the last look. Often nothing.
 #[derive(Default)]
 pub struct Change {
     pub picture: bool,
+    /// How many pixels of the picture may be new, at most.
+    pub area: u32,
     pub cursor: Option<CursorPlace>,
     pub cursor_shape: Option<CursorShape>,
 }
@@ -76,9 +83,12 @@ pub trait Screen {
     /// The size of the desktop, or `None` while there is no picture of it.
     fn size(&self) -> Option<(u32, u32)>;
 
-    /// Encodes the newest picture. `again` means that it was sent before.
-    fn encode(&mut self, keyframe: bool, again: bool) -> Outcome<Encoded>;
+    /// Encodes the newest picture. `again` means that it was sent before. Anything else for
+    /// `smaller` than before gives a keyframe.
+    fn encode(&mut self, keyframe: bool, again: bool, smaller: Option<Smaller>)
+    -> Outcome<Encoded>;
 
+    /// What to give the encoder.
     fn set_bitrate(&mut self, kbps: u32);
 
     /// True if the encoder may leave a still picture blurred until the next keyframe.
@@ -114,7 +124,10 @@ struct Session {
     permit: Option<u32>,
     /// The newest picture has not been sent.
     fresh: bool,
+    /// How many pixels changed since the last one that was sent.
+    area: u32,
     keyframe: bool,
+    quality: Quality,
     /// See [`large_frame`].
     large_frame: usize,
     /// Extra frames that are left, and when the next one is due.
@@ -136,8 +149,10 @@ impl Session {
         Self {
             permit: None,
             fresh: false,
+            area: 0,
             keyframe: true,
-            large_frame: large_frame(bitrate_kbps),
+            quality: Quality::new(bitrate_kbps, now),
+            large_frame: large_frame(encoder_kbps(bitrate_kbps)),
             extra: 0,
             extra_at: now,
             sharpen_at: None,
@@ -179,7 +194,7 @@ impl<S: Screen> Video<S> {
         match (message, &mut self.session) {
             (MainToAgent::Begin { bitrate_kbps }, session) => {
                 self.screen.stop();
-                self.screen.set_bitrate(bitrate_kbps);
+                self.screen.set_bitrate(encoder_kbps(bitrate_kbps));
                 *session = Some(Session::new(bitrate_kbps, now));
             }
             (MainToAgent::End, session) => {
@@ -188,8 +203,9 @@ impl<S: Screen> Video<S> {
             }
             (MainToAgent::Keyframe, Some(session)) => session.keyframe = true,
             (MainToAgent::Bitrate { kbps }, Some(session)) => {
-                session.large_frame = large_frame(kbps);
-                self.screen.set_bitrate(kbps);
+                session.quality.set_target(kbps);
+                session.large_frame = large_frame(encoder_kbps(kbps));
+                self.screen.set_bitrate(encoder_kbps(kbps));
             }
             (MainToAgent::SendNext { id }, Some(session)) => session.permit = Some(id),
             // Input is for the other thread, and the rest needs a client.
@@ -238,7 +254,10 @@ impl<S: Screen> Video<S> {
                 LOOK
             };
         let change = self.screen.next(wait);
-        session.fresh |= change.picture;
+        if change.picture {
+            session.fresh = true;
+            session.area = session.area.saturating_add(change.area);
+        }
         let size = self.screen.size();
         session
             .pointer
@@ -259,29 +278,51 @@ impl<S: Screen> Video<S> {
         } else if session.refused_since.is_none() {
             session.refused_since = Some(now);
         }
-        if size.is_none() || !session.is_due(now) {
+        let Some((width, height)) = size else {
+            return;
+        };
+        let much = session.area >= width * height / MUCH;
+        session.keyframe |= !much && session.quality.is_still(now);
+        if !session.is_due(now) {
             return;
         }
         let new = session.fresh || session.keyframe;
         let sharpen = !new && session.is_blurred(now);
-        let encoded = self
-            .screen
-            .encode(session.keyframe || sharpen, !session.fresh)
-            .and_then(|frame| match frame.data.len() {
+        let keyframe = session.keyframe || sharpen;
+        let mut encode = |keyframe, smaller| {
+            let frame = self.screen.encode(keyframe, !session.fresh, smaller)?;
+            match frame.data.len() {
                 1..=MAX_FRAME_LEN => Ok(frame),
                 size => Err(format!("The encoder gave a frame of {size} bytes.")),
-            });
+            }
+        };
+        let mut encoded = encode(keyframe, session.quality.smaller());
+        if let Ok(frame) = &encoded
+            && session.fresh
+            && !frame.keyframe
+            && much
+            && session.quality.is_too_much(frame.data.len(), now)
+        {
+            // The one thrown away may be what the next refers to, so start over. The same size
+            // and settings would not do that by themselves.
+            encoded = encode(true, session.quality.smaller());
+        }
         match encoded {
             Ok(frame) => {
-                let large = session.keyframe || frame.data.len() > session.large_frame;
+                let small = session.quality.smaller().is_some();
+                // An encoder that started again by itself gives a soft keyframe, however small.
+                let large =
+                    session.keyframe || frame.keyframe || frame.data.len() > session.large_frame;
                 session.extra = match (new, sharpen) {
                     (true, _) if large => EXTRA_FRAMES,
+                    (false, false) if frame.keyframe => EXTRA_FRAMES,
                     // They also improve a keyframe.
                     (true, _) | (_, true) => session.extra.max(FEW_EXTRA_FRAMES),
                     _ => session.extra - 1,
                 };
                 session.extra_at = now + if new { STILL_AFTER } else { EXTRA_EVERY };
-                if sharpen {
+                if sharpen || small {
+                    // After a smaller one, a full keyframe comes anyway.
                     session.sharpen_at = None;
                 } else if new && self.screen.stays_blurred() {
                     session.sharpen_at = match session.sharpen_at {
@@ -291,6 +332,7 @@ impl<S: Screen> Video<S> {
                     };
                 }
                 session.fresh = false;
+                session.area = 0;
                 session.keyframe = false;
                 session.attempts.worked();
                 self.encode_times.push(frame.encode_time);

@@ -4,7 +4,7 @@
 //! to its end. The first frame of a connection is a keyframe with ID 0, and each one after it has
 //! the next ID. QUIC sends lost packets again, so only the order of the frames is left to restore.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 /// The ID (`u32`), the flags (`u8`, 1 for a keyframe) and the time of the capture (`u64`).
@@ -16,12 +16,8 @@ pub const MAX_FRAME_LEN: usize = 4 * 1024 * 1024;
 pub const MAX_HELD: usize = 120;
 pub const MAX_HELD_BYTES: usize = 16 * 1024 * 1024;
 
-/// How far the client may fall behind, on top of the round trip, before captures are skipped.
-pub const BEHIND: Duration = Duration::from_millis(75);
 /// How soon after a keyframe the host ignores requests, as they were likely sent before it arrived.
 pub const KEYFRAME_GAP: Duration = Duration::from_millis(200);
-/// The shortest round trip is forgotten after one to two of these, in case the route changed.
-const FORGET_AFTER: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FrameInfo {
@@ -111,52 +107,6 @@ impl Ordered {
 
     fn held_bytes(&self) -> usize {
         self.held.values().map(|frame| frame.data.len()).sum()
-    }
-}
-
-/// The host's side: says when the network has fallen so far behind that a capture must be skipped.
-/// QUIC is set up not to slow down for lost packets, so this alone keeps old video from piling up.
-pub struct Pace {
-    /// The frames newer than the newest that arrived, and when they were sent.
-    unanswered: VecDeque<(u32, Instant)>,
-    /// The shortest round trip since `since`, and in the time before that.
-    shortest: Duration,
-    shortest_before: Duration,
-    since: Instant,
-}
-
-impl Pace {
-    pub fn new(now: Instant, round_trip: Duration) -> Self {
-        Self {
-            unanswered: VecDeque::new(),
-            shortest: round_trip,
-            shortest_before: round_trip,
-            since: now,
-        }
-    }
-
-    pub fn sent(&mut self, id: u32, now: Instant) {
-        self.unanswered.push_back((id, now));
-    }
-
-    /// The client has all of this frame. Older ones no longer matter: if packets were lost, they
-    /// are on their way again.
-    pub fn acked(&mut self, id: u32) {
-        self.unanswered.retain(|(other, _)| *other > id);
-    }
-
-    /// Ask before each capture, with the newest measured round trip.
-    pub fn should_skip(&mut self, now: Instant, round_trip: Duration) -> bool {
-        if now.saturating_duration_since(self.since) > FORGET_AFTER {
-            self.shortest_before = self.shortest;
-            self.shortest = round_trip;
-            self.since = now;
-        }
-        self.shortest = self.shortest.min(round_trip);
-        let limit = self.shortest.min(self.shortest_before) + BEHIND;
-        self.unanswered
-            .front()
-            .is_some_and(|(_, sent)| now.saturating_duration_since(*sent) > limit)
     }
 }
 

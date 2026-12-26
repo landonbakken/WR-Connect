@@ -128,6 +128,10 @@ pub enum ClientEvent {
     Stats {
         encode_us: u32,
     },
+    /// How much video the host aims for now.
+    Target {
+        kbps: u32,
+    },
     /// Always the last one.
     Ended(Ended),
 }
@@ -434,6 +438,7 @@ impl Session {
             let event = match read(receive).await? {
                 HostControl::Heartbeat { last_frame } => ClientEvent::Heartbeat { last_frame },
                 HostControl::Stats { encode_us } => ClientEvent::Stats { encode_us },
+                HostControl::Target { kbps } => ClientEvent::Target { kbps },
                 HostControl::TakenOver => return Err(Ended::TakenOver),
             };
             self.emit(event).await;

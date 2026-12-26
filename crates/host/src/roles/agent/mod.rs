@@ -8,6 +8,7 @@
 pub mod input;
 pub mod pointer;
 pub mod problems;
+pub mod quality;
 pub mod screen;
 pub mod video;
 

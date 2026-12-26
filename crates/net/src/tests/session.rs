@@ -3,9 +3,7 @@
 use std::thread;
 use std::time::Instant;
 
-use wr_connect_protocol::messages::{
-    ClientControl, Cursor, CursorShape, Input, Key, MAX_CURSOR, Place,
-};
+use wr_connect_protocol::messages::{Cursor, CursorShape, Input, Key, MAX_CURSOR, Place};
 
 use super::relay::{Conditions, Relay};
 use super::*;
@@ -13,13 +11,6 @@ use super::*;
 fn next_input(events: &mut HostEvents) -> Input {
     wait_for(events, |event| match event {
         HostEvent::Input(input) => Some(input),
-        _ => None,
-    })
-}
-
-fn next_control(events: &mut HostEvents) -> ClientControl {
-    wait_for(events, |event| match event {
-        HostEvent::Control(control) => Some(control),
         _ => None,
     })
 }
@@ -48,16 +39,18 @@ fn every_kind_of_message() {
     for input in input {
         assert!(next_input(&mut events) == input);
     }
-    connected.client.set_bitrate(20_000);
-    let bitrate_kbps = 20_000;
-    let settings = ClientControl::Settings { bitrate_kbps };
-    assert_eq!(next_control(&mut events), settings);
+    // Less than the start, so it does not have to prove that the network carries it.
+    connected.client.set_bitrate(3_000);
+    wait_for(&mut events, |event| {
+        matches!(event, HostEvent::Bitrate { kbps: 3_000 }).then_some(())
+    });
 
     let shape = Cursor::Shape(CursorShape {
         width: MAX_CURSOR,
         height: MAX_CURSOR,
         hot_x: 0,
         hot_y: 0,
+        picture: (1920, 1080),
         rgba: vec![9; usize::from(MAX_CURSOR).pow(2) * 4],
     });
     let place = Cursor::Place(Some(Place { x: 5, y: -6 }));
@@ -65,7 +58,8 @@ fn every_kind_of_message() {
     host.send_cursor(place.clone());
     host.send_stats(1234);
     let (mut cursors, mut stats, mut heartbeats) = (Vec::new(), None, 0);
-    while cursors.len() < 2 || stats.is_none() || heartbeats < 3 {
+    let mut target = None;
+    while cursors.len() < 2 || stats.is_none() || heartbeats < 3 || target != Some(3_000) {
         match connected.events.wait().unwrap() {
             ClientEvent::Cursor(cursor) => cursors.push(cursor),
             ClientEvent::Stats { encode_us } => stats = Some(encode_us),
@@ -73,6 +67,7 @@ fn every_kind_of_message() {
                 assert_eq!(last_frame, None);
                 heartbeats += 1;
             }
+            ClientEvent::Target { kbps } => target = Some(kbps),
             ClientEvent::Ended(ended) => panic!("{ended:?}"),
         }
     }
@@ -115,10 +110,7 @@ fn request_time(events: &mut HostEvents) -> Option<Duration> {
     let start = Instant::now();
     let mut seconds = 0;
     wait_for(events, |event| match event {
-        HostEvent::Control(control) => {
-            assert_eq!(control, ClientControl::KeyframeRequest);
-            Some(Some(start.elapsed()))
-        }
+        HostEvent::KeyframeRequest => Some(Some(start.elapsed())),
         HostEvent::Alive => {
             seconds += 1;
             (seconds == 2).then_some(None)

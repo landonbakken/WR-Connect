@@ -53,6 +53,7 @@ fn the_video_driver_takes_every_size() {
             height,
             hot_x: width - 1,
             hot_y: height - 1,
+            picture: (1920, 1080),
             rgba: vec![200; usize::from(width) * usize::from(height) * 4],
         };
         window.set_cursor(&Cursor::Shape(shape)).unwrap();

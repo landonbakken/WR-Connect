@@ -102,6 +102,8 @@ struct Counts {
     delay: Delay,
     round_trip: Duration,
     encoding: Option<Duration>,
+    target_kbps: Option<u32>,
+    size: Option<(u32, u32)>,
 }
 
 /// Counts what the threads of a session do.
@@ -124,6 +126,8 @@ impl Stats {
                 delay: Delay::default(),
                 round_trip: Duration::ZERO,
                 encoding: None,
+                target_kbps: None,
+                size: None,
             }),
         }
     }
@@ -160,6 +164,15 @@ impl Stats {
         self.lock().encoding = Some(time);
     }
 
+    pub fn target(&self, kbps: u32) {
+        self.lock().target_kbps = Some(kbps);
+    }
+
+    /// Of the newest picture.
+    pub fn size(&self, width: u32, height: u32) {
+        self.lock().size = Some((width, height));
+    }
+
     pub fn round_trip(&self, time: Duration) {
         self.lock().round_trip = time;
     }
@@ -173,6 +186,8 @@ impl Stats {
             time: now - std::mem::replace(&mut counts.since, now),
             shown: shown - std::mem::replace(&mut counts.shown_before, shown),
             bytes: std::mem::take(&mut counts.bytes),
+            target_kbps: counts.target_kbps,
+            size: counts.size,
             round_trip: counts.round_trip,
             decoding: decoding.average(),
             encoding: counts.encoding,
@@ -188,6 +203,10 @@ pub struct Report {
     pub time: Duration,
     pub shown: u64,
     pub bytes: u64,
+    /// How much video the host aims for, which is less on a slow connection.
+    pub target_kbps: Option<u32>,
+    /// Of the newest picture, which is smaller on a slow connection while much moves.
+    pub size: Option<(u32, u32)>,
     pub round_trip: Duration,
     /// `None` if there were no frames, as when the screen is still.
     pub decoding: Option<Duration>,
@@ -204,13 +223,15 @@ impl fmt::Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let seconds = self.time.as_secs_f64().max(0.001);
         let ms = |time: Duration| time.as_secs_f64() * 1000.0;
-        write!(
-            f,
-            "{:.1} pictures a second, {:.1} Mbps, round trip {:.1} ms",
-            self.shown as f64 / seconds,
-            self.bytes as f64 * 8.0 / 1e6 / seconds,
-            ms(self.round_trip),
-        )?;
+        write!(f, "{:.1} pictures a second", self.shown as f64 / seconds)?;
+        if let Some((width, height)) = self.size {
+            write!(f, " of {width}x{height}")?;
+        }
+        write!(f, ", {:.1}", self.bytes as f64 * 8.0 / 1e6 / seconds)?;
+        if let Some(kbps) = self.target_kbps {
+            write!(f, " of at most {:.1}", f64::from(kbps) / 1000.0)?;
+        }
+        write!(f, " Mbps, round trip {:.1} ms", ms(self.round_trip))?;
         if let Some(time) = self.encoding {
             write!(f, ", encoding {:.1} ms", ms(time))?;
         }

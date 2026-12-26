@@ -16,6 +16,7 @@ fn shape(width: u16, height: u16, pixels: &[[u8; 4]]) -> CursorShape {
         height,
         hot_x: 0,
         hot_y: 0,
+        picture: (1920, 1080),
         rgba: pixels.concat(),
     }
 }
@@ -75,6 +76,7 @@ fn broken() -> Vec<Cursor> {
             ..good.clone()
         },
         CursorShape {
+            picture: (1920, 1080),
             rgba: vec![0; 63],
             ..good.clone()
         },

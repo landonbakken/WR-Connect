@@ -157,7 +157,7 @@ The fixed parts are written by hand and tested against literal bytes. Everything
 - Capture the primary monitor. Handle `DXGI_ERROR_ACCESS_LOST`, resolution changes, HDR being on, and display sleep by recreating capture.
 - Convert BGRA to NV12 on the GPU (BT.709 limited range, signalled in the stream). Avoid copying frames to the CPU.
 - Encode with low-latency mode, no B-frames, and no lookahead. Send keyframes on connect, on request, and after a resolution change.
-- Always send 1080p, which is the host monitor's size. Scale down only if the desktop is ever larger, keeping its aspect ratio.
+- Send 1080p, which is the host monitor's size. Scale down if the desktop is ever larger, keeping its aspect ratio, and for a while on a slow network, as described below.
 - Send nothing when the screen is unchanged, except a few extra frames after motion stops so text sharpens. Send a heartbeat so a still screen is not mistaken for a dead connection.
 
 **Network**
@@ -165,11 +165,12 @@ The fixed parts are written by hand and tested against literal bytes. Everything
 - Tailscale normally uses a 1280-byte MTU. QUIC packets are at most 1232 bytes, so they never need IP fragmentation.
 - Each frame has its own QUIC stream: a header with the frame ID, flags and capture time, then the frame. QUIC sends lost packets again, and the client puts the frames back in order.
 - This was measured at 14 Mbps with 2% loss and 20 ms each way. Datagrams with a new keyframe after each loss showed about 1% of the frames. Streams showed all of them, with a median delay of 55 ms.
-- Skip a capture when nothing newer has arrived for 75 ms longer than the round trip. QUIC does not slow down for losses, so this alone keeps old video from piling up.
+- Send a frame only when the network has room for it. QUIC does not slow down for losses, so this alone keeps old video from piling up. A capture is also skipped when nothing has arrived for 75 ms longer than usual.
 - A heartbeat 10 times a second starts QUIC again soon after an outage: 1.2 s without a new picture after 1 s without a network, instead of 1.7 s.
 - The client requests a keyframe only after a decoder error, or if it was too slow. Rate-limit these requests, and keep showing the last good picture until the keyframe arrives.
-- Start at 15 Mbps and adapt between 2 Mbps and the chosen quality's limit using loss and rising round-trip time. Drop quickly and recover slowly.
-- Quality changes only the bitrate limit, never the resolution: Low 8 Mbps, Balanced 20 Mbps, High 40 Mbps.
+- The host's network process finds out how much the network carries. It starts at 5 Mbps and stays between 0.3 Mbps and the chosen quality's limit. If even the fastest packets are later than usual for 0.2 s, there is a queue: it drops to 85% of what arrives, and sends nothing until the queue is empty. Then it rises, slowly at first. What is usual is measured only with packets that find no queue of ours, so bad Wi-Fi, a longer route or lost packets do not lower the rate for long.
+- Quality is only a limit on the bitrate: Low 8 Mbps, Balanced 20 Mbps, High 40 Mbps. The resolution follows by itself.
+- Below about 4 Mbps, a picture that moves a lot is sent as 720p, coarse below about 2 Mbps, and below about 0.8 Mbps as coarse 540p. Large and ordinary text can then still be read, small text only with effort, and there are 10 to 20 pictures a second instead of 1 to 4. Small changes stay 1080p, and a full, sharp picture follows after a second or two without much movement.
 - Reserve bandwidth for sound before setting the video bitrate.
 - Add forward error correction in milestone 6, only if measurements show it helps.
 

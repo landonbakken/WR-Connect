@@ -1,4 +1,4 @@
-//! The frame header, the order of frames, skipping captures and the keyframe limit.
+//! The frame header, the order of frames and the keyframe limit.
 
 use std::time::{Duration, Instant};
 use wr_connect_protocol::video::*;
@@ -109,49 +109,6 @@ fn what_waits_is_bounded() {
     assert!(ordered.needs_keyframe());
     // The last ID does not overflow.
     assert_eq!(add(&mut ordered, u32::MAX, true), [u32::MAX]);
-}
-
-#[test]
-fn captures_are_skipped_when_nothing_arrives() {
-    let start = Instant::now();
-    let trip = ms(40);
-    let limit = trip + BEHIND;
-    let mut pace = Pace::new(start, trip);
-    assert!(!pace.should_skip(start + ms(1000), trip));
-    let start = start + ms(1000);
-    pace.sent(0, start);
-    pace.sent(1, start + ms(10));
-    pace.sent(2, start + ms(20));
-    assert!(!pace.should_skip(start + limit, trip));
-    assert!(pace.should_skip(start + limit + ms(1), trip));
-    // A newer frame that arrived shows that the network works, even if an older one did not.
-    pace.acked(1);
-    assert!(!pace.should_skip(start + limit + ms(1), trip));
-    assert!(pace.should_skip(start + limit + ms(21), trip));
-    pace.acked(0);
-    assert!(pace.should_skip(start + limit + ms(21), trip));
-    pace.acked(2);
-    assert!(!pace.should_skip(start + limit + ms(21), trip));
-}
-
-/// A queue in the network makes the round trip longer, which must not allow an even longer one.
-#[test]
-fn shortest_round_trip_counts_until_it_is_old() {
-    let start = Instant::now();
-    let mut pace = Pace::new(start, ms(20));
-    let mut skips = |at: u64, trip| {
-        pace.sent(at as u32, start + ms(at));
-        let skip = pace.should_skip(start + ms(at + 150), ms(trip));
-        pace.acked(at as u32);
-        skip
-    };
-    assert!(skips(0, 100));
-    assert!(skips(2000, 100));
-    assert!(skips(3000, 100));
-    assert!(skips(5900, 100));
-    // The route has changed for good.
-    assert!(!skips(6500, 100));
-    assert!(skips(6600, 20));
 }
 
 #[test]

@@ -15,7 +15,7 @@
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use wr_connect_protocol::messages::ClientControl;
+use wr_connect_net::START_KBPS;
 use wr_connect_update::contract::{ALIVE_EVERY, ToKeeper};
 use wr_connect_update::state::Failure;
 
@@ -35,8 +35,6 @@ pub const LONGEST_WAIT: Duration = Duration::from_secs(5);
 pub const STEADY_AFTER: Duration = Duration::from_secs(10);
 /// Longer than this without any event means that main itself, or the whole PC, was paused.
 const PAUSED: Duration = Duration::from_secs(2);
-/// The video bitrate until the client asks for another.
-pub const FIRST_BITRATE_KBPS: u32 = 15_000;
 /// How often the log says how the video is doing.
 pub const COUNT_EVERY: Duration = Duration::from_secs(60);
 /// A role that says the same thing again is not logged before this has passed.
@@ -251,7 +249,7 @@ impl MainLoop {
             NetworkToMain::Connected => {
                 self.end_session(now);
                 self.session = Some(Session {
-                    bitrate_kbps: FIRST_BITRATE_KBPS,
+                    bitrate_kbps: START_KBPS,
                     permit: Permit::Free,
                     counts: Counts::new(now),
                 });
@@ -268,14 +266,14 @@ impl MainLoop {
                 self.pass_to_agent(MainToAgent::Input(input));
             }
             NetworkToMain::Input(_) => {}
-            NetworkToMain::Control(ClientControl::KeyframeRequest) => {
+            NetworkToMain::KeyframeRequest => {
                 self.pass_to_agent(MainToAgent::Keyframe);
             }
-            NetworkToMain::Control(ClientControl::Settings { bitrate_kbps }) => {
+            NetworkToMain::Bitrate { kbps } => {
                 if let Some(session) = &mut self.session {
-                    session.bitrate_kbps = bitrate_kbps;
+                    session.bitrate_kbps = kbps;
                 }
-                self.pass_to_agent(MainToAgent::Bitrate { kbps: bitrate_kbps });
+                self.pass_to_agent(MainToAgent::Bitrate { kbps });
             }
             NetworkToMain::FrameSent { id } => {
                 if let Some(session) = &mut self.session

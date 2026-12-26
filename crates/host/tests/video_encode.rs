@@ -17,7 +17,7 @@ use windows::Win32::Media::MediaFoundation::{
 };
 use wr_connect_host::roles::agent::screen::use_real_pixels;
 use wr_connect_host::video::capture::{Capture, Image};
-use wr_connect_host::video::convert::Converter;
+use wr_connect_host::video::convert::{Converter, MAX_SIZE, output_size};
 use wr_connect_host::video::encode::{Encoded, Encoder, MediaFoundation};
 use wr_connect_host::video::h264::units;
 use wr_connect_host::video::media::Media;
@@ -52,7 +52,7 @@ fn moving(device: &ID3D11Device, count: u32) -> Vec<Image> {
 
 fn one(encoder: &mut dyn Encoder, converter: &mut Converter, image: &Image) -> Encoded {
     let captured = now_us();
-    let nv12 = converter.convert(image).unwrap();
+    let nv12 = converter.convert(image, MAX_SIZE).unwrap();
     encoder.submit(&nv12, captured).unwrap();
     let frame = encoder.receive(LONG).unwrap().expect("a frame at once");
     assert_eq!(frame.captured_us, captured);
@@ -75,7 +75,7 @@ fn check_stream(device: &ID3D11Device, hardware: bool, sizes: &[(u32, u32)]) {
     let mut converter = Converter::new();
     for &size in sizes {
         let image = patches(device, size);
-        let sent = wr_connect_host::video::convert::output_size(size);
+        let sent = output_size(size, MAX_SIZE);
         let mut decoder = Decoder::new(sent);
         for number in 0..40 {
             if number == 20 {
@@ -178,7 +178,7 @@ fn real_screen_goes_through() {
             assert_eq!(capture.problem(), None);
             continue;
         };
-        let nv12 = converter.convert(&image).unwrap();
+        let nv12 = converter.convert(&image, MAX_SIZE).unwrap();
         encoder.submit(&nv12, image.captured_us).unwrap();
         while let Some(frame) = encoder.receive(LONG).unwrap() {
             assert_eq!(frame.captured_us, image.captured_us);
@@ -277,7 +277,7 @@ fn benchmark() {
                 std::thread::sleep(due.saturating_duration_since(Instant::now()));
                 let image = &images[number as usize % images.len()];
                 let before = now_us();
-                let nv12 = converter.convert(image).unwrap();
+                let nv12 = converter.convert(image, MAX_SIZE).unwrap();
                 encoder.submit(&nv12, before).unwrap();
                 // As fast as possible, the next picture goes in while this one is encoded.
                 let wait = if gap.is_zero() { Duration::ZERO } else { LONG };

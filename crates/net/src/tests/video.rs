@@ -1,16 +1,16 @@
-//! Video over the simulated network, with a host that captures 60 times a second.
+//! Video over the simulated network, with a host that captures 60 times a second, and an encoder that does as it is told.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::thread;
 use std::time::Instant;
 
 use super::relay::{Conditions, Relay};
+use super::simulation::frame_bytes;
 use super::*;
+use crate::START_KBPS;
 
-/// 14 Mbps.
-const FRAME: usize = 25 * 1178;
-/// What the first second shows is the connection starting.
-const WARM_UP: Duration = Duration::from_secs(1);
+/// The connection starts with less than the limit.
+const WARM_UP: Duration = Duration::from_secs(2);
 
 #[derive(Debug)]
 struct Shown {
@@ -41,15 +41,19 @@ fn measure(conditions: Conditions, seconds: u64, outage: Duration, seed: u64) ->
         scope.spawn(|| {
             // Skipped captures count too.
             let ticks = |time: Duration| (time.as_secs_f64() * 60.0) as u32;
-            let mut id = 0;
+            let (mut id, mut kbps) = (0, START_KBPS);
             while !done.load(Relaxed) {
                 let next = start + Duration::from_secs(1) * (ticks(start.elapsed()) + 1) / 60;
                 thread::sleep(next.saturating_duration_since(Instant::now()));
                 let captured = start.elapsed().as_micros() as u64;
-                let length = if id == 0 { 4 * FRAME } else { FRAME };
+                let length = frame_bytes(kbps) * if id == 0 { 4 } else { 1 };
                 host.send_frame(frame(id, id == 0, captured, length));
                 let sent = wait_for(&mut events, |event| match event {
                     HostEvent::FrameSent { id: sent } => Some(sent),
+                    HostEvent::Bitrate { kbps: new } => {
+                        kbps = new;
+                        None
+                    }
                     HostEvent::Disconnected { why } => panic!("{why}"),
                     _ => None,
                 });

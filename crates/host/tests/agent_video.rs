@@ -10,6 +10,7 @@ use wr_connect_host::link::messages::{
     AgentToMain, MAX_FRAME_LEN, MainToAgent, MainToNetwork, NetworkToMain,
 };
 use wr_connect_host::roles::agent::pointer::Pointer;
+use wr_connect_host::roles::agent::quality::Smaller;
 use wr_connect_host::roles::agent::video::{
     ALIVE_EVERY, Change, EXTRA_EVERY, EXTRA_FRAMES, FEW_EXTRA_FRAMES, PROBLEM_AFTER, REFUSED_FOR,
     SHARPEN_AFTER, SHARPEN_SMALL_AFTER, STILL_AFTER, Screen, Video, large_frame,
@@ -18,12 +19,12 @@ use wr_connect_host::roles::main_loop::{Action, Event, MainLoop};
 use wr_connect_host::video::cursor::{CursorPlace, CursorShape};
 use wr_connect_host::video::encode::Encoded;
 use wr_connect_protocol::framing::Message;
-use wr_connect_protocol::messages::{ClientControl, Cursor, Input, Place};
+use wr_connect_protocol::messages::{Cursor, Input, Place};
 use wr_connect_update::Outcome;
 
 const MS: Duration = Duration::from_millis(1);
 const BEGIN: MainToAgent = MainToAgent::Begin {
-    bitrate_kbps: 9_000,
+    bitrate_kbps: 15_000,
 };
 
 /// A screen whose picture is a number. The video is that number too.
@@ -39,6 +40,13 @@ struct Pc {
     encoder_fails: bool,
     blurs: bool,
     frame_size: Option<usize>,
+    /// The same for a smaller picture, and the size of the last one.
+    small_size: usize,
+    smaller: Option<Smaller>,
+    /// The desktop is so small that a smaller picture needs no other encoder.
+    same_encoder: bool,
+    /// The encoder starts again by itself with the next picture.
+    restarts: bool,
     kbps: u32,
     stops: u32,
     waits: Vec<Duration>,
@@ -58,6 +66,7 @@ impl Screen for Fake {
         pc.taken = Some(pc.shows);
         Change {
             picture,
+            area: 1920 * 1080,
             cursor: pc.cursor.take(),
             cursor_shape: pc.cursor_shape.take(),
         }
@@ -67,14 +76,31 @@ impl Screen for Fake {
         self.0.borrow().taken.map(|_| (1920, 1080))
     }
 
-    fn encode(&mut self, keyframe: bool, again: bool) -> Outcome<Encoded> {
-        let pc = self.0.borrow();
+    fn encode(
+        &mut self,
+        keyframe: bool,
+        again: bool,
+        smaller: Option<Smaller>,
+    ) -> Outcome<Encoded> {
+        let mut pc = self.0.borrow_mut();
+        // As a new encoder does.
+        let keyframe = std::mem::take(&mut pc.restarts)
+            || keyframe
+            || (pc.smaller != smaller && !pc.same_encoder);
+        pc.smaller = smaller;
         if pc.encoder_fails {
             return Err("The encoder\r\nis broken.".into());
         }
         let picture = pc.taken.ok_or("no picture")?;
         Ok(Encoded {
-            data: vec![picture; pc.frame_size.unwrap_or(1)],
+            data: vec![
+                picture;
+                if smaller.is_some() {
+                    pc.small_size
+                } else {
+                    pc.frame_size.unwrap_or(1)
+                }
+            ],
             keyframe,
             captured_us: again.into(),
             encode_time: 3 * MS,
@@ -291,7 +317,7 @@ fn a_still_screen_gets_the_extra_frames_and_then_nothing() {
 fn an_encoder_that_stays_blurred_gets_one_keyframe_of_a_still_picture() {
     let mut test = Test::still();
     test.pc.borrow_mut().blurs = true;
-    test.pc.borrow_mut().frame_size = Some(large_frame(9_000) + 1);
+    test.pc.borrow_mut().frame_size = Some(large_frame(15_000) + 1);
     // Not while it changes.
     for shows in 1..100 {
         test.pc.borrow_mut().shows = shows;
@@ -314,7 +340,7 @@ fn a_blinking_caret_costs_only_a_few_frames() {
         let mut pc = test.pc.borrow_mut();
         pc.blurs = blurs;
         // The most that still counts as small.
-        pc.frame_size = Some(large_frame(9_000));
+        pc.frame_size = Some(large_frame(15_000));
         drop(pc);
         let blink = |pc: &mut Pc, ms| pc.shows = (ms / 500 % 2) as u8;
         // The first picture still gets all of its extra frames.
@@ -335,16 +361,49 @@ fn a_blinking_caret_costs_only_a_few_frames() {
 fn a_large_change_gets_all_extra_frames_and_a_small_one_a_few() {
     let mut test = Test::still();
     for (more, extra) in [(0, FEW_EXTRA_FRAMES), (1, EXTRA_FRAMES)] {
-        test.pc.borrow_mut().frame_size = Some(large_frame(9_000) + more);
+        test.pc.borrow_mut().frame_size = Some(large_frame(15_000) + more);
         test.pc.borrow_mut().shows += 1;
         let (frames, _) = test.watch(Duration::from_secs(3), |_, _| {});
         assert_eq!(frames, 1 + extra);
     }
     // What is large depends on the bitrate.
-    test.tell(MainToAgent::Bitrate { kbps: 10_000 });
+    test.tell(MainToAgent::Bitrate { kbps: 20_000 });
     test.pc.borrow_mut().shows += 1;
     let (frames, _) = test.watch(Duration::from_secs(3), |_, _| {});
     assert_eq!(frames, 1 + FEW_EXTRA_FRAMES);
+}
+
+/// The first of the two was thrown away, and the next picture may refer to it.
+#[test]
+fn a_picture_encoded_again_is_a_keyframe() {
+    let mut test = Test::still();
+    test.tell(MainToAgent::Bitrate { kbps: 1_000 });
+    let mut pc = test.pc.borrow_mut();
+    pc.same_encoder = true;
+    pc.frame_size = Some(200_000);
+    pc.small_size = 5_000;
+    pc.shows = 1;
+    drop(pc);
+    assert_eq!(test.turn_after(MS), ["frame 2: 1 key"]);
+    assert!(test.pc.borrow().smaller.is_some());
+}
+
+#[test]
+fn an_encoder_that_starts_again_by_itself_gets_all_extra_frames() {
+    let mut test = Test::still();
+    // With a new picture.
+    test.pc.borrow_mut().restarts = true;
+    test.pc.borrow_mut().shows = 1;
+    let (frames, _) = test.watch(Duration::from_secs(3), |_, _| {});
+    assert_eq!(frames, 1 + EXTRA_FRAMES);
+    // And with an extra frame of one that changed little.
+    test.pc.borrow_mut().shows = 2;
+    test.next(2);
+    test.turn_after(MS);
+    test.pc.borrow_mut().restarts = true;
+    let (frames, keyframes) = test.watch(Duration::from_secs(3), |_, _| {});
+    assert_eq!(keyframes.len(), 1);
+    assert_eq!(frames, 1 + EXTRA_FRAMES);
 }
 
 #[test]
@@ -428,9 +487,9 @@ fn end_forgets_the_permission_and_begin_starts_afresh() {
 #[test]
 fn the_bitrate_is_passed_on() {
     let mut test = Test::streaming();
-    assert_eq!(test.pc.borrow().kbps, 9_000);
-    test.tell(MainToAgent::Bitrate { kbps: 4_000 });
-    assert_eq!(test.pc.borrow().kbps, 4_000);
+    assert_eq!(test.pc.borrow().kbps, 15_000);
+    test.tell(MainToAgent::Bitrate { kbps: 18_000 });
+    assert_eq!(test.pc.borrow().kbps, 18_000);
 }
 
 #[test]
@@ -699,7 +758,7 @@ impl World {
                 self.connected = false;
                 self.sending.clear();
             }
-            182..184 => self.network(NetworkToMain::Control(ClientControl::KeyframeRequest)),
+            182..184 => self.network(NetworkToMain::KeyframeRequest),
             184 => self.network(NetworkToMain::Input(Input::ReleaseAll)),
             185 => {
                 if let Some(run) = self.agent.filter(|_| random.below(4) == 0) {
@@ -779,4 +838,38 @@ fn random_events_with_the_real_main() {
         frames += world.frames;
     }
     assert!(frames > 25_000, "{frames}");
+}
+
+#[test]
+fn on_a_slow_network_only_a_moving_picture_is_smaller() {
+    let mut test = Test::still();
+    test.tell(MainToAgent::Bitrate { kbps: 1_000 });
+    test.pc.borrow_mut().small_size = 5_000;
+    // A letter.
+    test.pc.borrow_mut().shows = 1;
+    assert_eq!(test.turn_after(MS), ["frame 2: 1"]);
+    assert_eq!(test.pc.borrow().smaller, None);
+    // Another page is too much, so it is made again before anything is sent.
+    test.pc.borrow_mut().frame_size = Some(200_000);
+    for (id, name) in [(3, "frame 3: 2 key"), (4, "frame 4: 3")] {
+        test.next(id);
+        test.pc.borrow_mut().shows += 1;
+        assert_eq!(test.turn_after(MS), [name]);
+        assert_eq!(
+            test.pc.borrow().smaller,
+            Some(Smaller::new((1280, 720), true))
+        );
+    }
+    // The network is busy for long with one of them, and much still changes.
+    test.pc.borrow_mut().shows += 1;
+    for _ in 0..300 {
+        assert_eq!(test.turn_after(10 * MS), NOTHING);
+    }
+    test.next(5);
+    assert_eq!(test.turn_after(MS), ["frame 5: 4"]);
+    // Then one of the full size, which the extra frames sharpen.
+    let (frames, keyframes) = test.watch(Duration::from_secs(5), |_, _| {});
+    assert_eq!(keyframes, [1_000]);
+    assert!(frames > EXTRA_FRAMES);
+    assert_eq!(test.pc.borrow().smaller, None);
 }

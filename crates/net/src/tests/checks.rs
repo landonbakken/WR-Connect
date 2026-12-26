@@ -181,7 +181,7 @@ fn ask(host: &Host, request: Request) -> (Option<Status>, String) {
 /// The next event that is about more than the frames.
 fn next(events: &mut HostEvents) -> HostEvent {
     wait_for(events, |event| match event {
-        HostEvent::Alive | HostEvent::FrameSent { .. } => None,
+        HostEvent::Alive | HostEvent::Bitrate { .. } => None,
         event => Some(event),
     })
 }

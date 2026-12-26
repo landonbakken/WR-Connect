@@ -13,7 +13,7 @@ use windows::Win32::System::StationsAndDesktops::{
 use windows::core::w;
 use wr_connect_host::roles::agent::screen::use_real_pixels;
 use wr_connect_host::video::capture::Capture;
-use wr_connect_host::video::convert::Converter;
+use wr_connect_host::video::convert::{Converter, MAX_SIZE};
 use wr_connect_host::video::encode::{Encoder, MediaFoundation};
 
 /// As when Windows says that another desktop is showing now, but it cannot be captured.
@@ -59,7 +59,7 @@ fn a_new_client_does_not_make_a_failed_encoder_start_again() {
     // A new capture opens the card again.
     for _ in 0..2 {
         let image = common::patches(&common::software_device(), (320, 240));
-        let picture = Converter::new().convert(&image).unwrap();
+        let picture = Converter::new().convert(&image, MAX_SIZE).unwrap();
         if let Err(why) = encoder.submit(&picture, 0) {
             eprintln!("SKIPPED: this test needs Media Foundation. {why}");
             return;

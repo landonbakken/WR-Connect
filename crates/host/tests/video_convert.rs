@@ -58,11 +58,11 @@ fn only_a_larger_desktop_is_scaled_and_it_keeps_its_shape() {
         ((1, 1), (2, 2)),
         ((u32::MAX, 1), (1920, 2)),
     ] {
-        assert_eq!(output_size(desktop), sent, "{desktop:?}");
+        assert_eq!(output_size(desktop, MAX_SIZE), sent, "{desktop:?}");
     }
     for width in (1..5000).step_by(7) {
         for height in (1..5000).step_by(11) {
-            let (w, h) = output_size((width, height));
+            let (w, h) = output_size((width, height), MAX_SIZE);
             assert!(w % 2 == 0 && h % 2 == 0 && w <= MAX_SIZE.0 && h <= MAX_SIZE.1);
         }
     }
@@ -74,9 +74,11 @@ fn colours_are_bt709_limited_range() {
     let mut converter = Converter::new();
     // One converter takes every size, larger and smaller.
     for size in [(1920, 1080), (640, 360), (3840, 2160), (2560, 1600)] {
-        let nv12 = converter.convert(&patches(&device, size)).unwrap();
+        let nv12 = converter
+            .convert(&patches(&device, size), MAX_SIZE)
+            .unwrap();
         let picture = read(&device, &nv12);
-        assert_eq!(picture.size, output_size(size));
+        assert_eq!(picture.size, output_size(size, MAX_SIZE));
         picture.check_patches(1.0);
     }
 }
@@ -110,7 +112,7 @@ fn an_hdr_desktop_gives_the_same_colours() {
         [r[0], r[1], g[0], g[1], b[0], b[1], a[0], a[1]]
     });
     image.white = white;
-    let nv12 = Converter::new().convert(&image).unwrap();
+    let nv12 = Converter::new().convert(&image, MAX_SIZE).unwrap();
     read(&device, &nv12).check_patches(1.0);
 
     // Highlights become white and do not wrap around.
@@ -118,7 +120,7 @@ fn an_hdr_desktop_gives_the_same_colours() {
         let c = half(12.0);
         [c[0], c[1], c[0], c[1], c[0], c[1], 0, 0]
     });
-    let nv12 = Converter::new().convert(&bright).unwrap();
+    let nv12 = Converter::new().convert(&bright, MAX_SIZE).unwrap();
     let picture = read(&device, &nv12);
     assert_eq!(
         (picture.luma(9, 9), picture.chroma(9, 9)),
@@ -138,7 +140,10 @@ fn pixels_stay_sharp_and_colour_sits_on_the_left_column() {
                 [0, 0, 0, 255]
             }
         });
-        read(&device, &Converter::new().convert(&image).unwrap())
+        read(
+            &device,
+            &Converter::new().convert(&image, MAX_SIZE).unwrap(),
+        )
     };
     let even = picture(20);
     let row: Vec<u8> = (18..23).map(|x| even.luma(x, 30)).collect();
@@ -154,7 +159,7 @@ fn pixels_stay_sharp_and_colour_sits_on_the_left_column() {
 fn an_unknown_format_is_refused() {
     let device = software_device();
     let image = desktop(&device, (8, 8), DXGI_FORMAT_R8G8B8A8_UNORM, |_, _| [0; 4]);
-    let why = Converter::new().convert(&image).unwrap_err();
+    let why = Converter::new().convert(&image, MAX_SIZE).unwrap_err();
     assert!(why.contains("format"), "{why}");
 }
 
@@ -164,7 +169,9 @@ fn a_real_card_gives_the_same_colours() {
     let device = common::real_device();
     let mut converter = Converter::new();
     for size in [(1920, 1080), (3840, 2160)] {
-        let nv12 = converter.convert(&patches(&device, size)).unwrap();
+        let nv12 = converter
+            .convert(&patches(&device, size), MAX_SIZE)
+            .unwrap();
         read(&device, &nv12).check_patches(1.0);
     }
 }

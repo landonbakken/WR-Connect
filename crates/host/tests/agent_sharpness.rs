@@ -15,9 +15,10 @@ use std::time::{Duration, Instant};
 use decoder::Decoder;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use wr_connect_host::link::messages::{AgentToMain, MainToAgent};
+use wr_connect_host::roles::agent::quality::{Smaller, encoder_kbps};
 use wr_connect_host::roles::agent::video::{Change, Screen, Video, large_frame};
 use wr_connect_host::video::capture::Image;
-use wr_connect_host::video::convert::Converter;
+use wr_connect_host::video::convert::{Converter, MAX_SIZE, output_size};
 use wr_connect_host::video::encode::{Encoded, Encoder, MediaFoundation};
 use wr_connect_update::Outcome;
 
@@ -76,6 +77,8 @@ struct Pictures {
     /// Without and with the caret.
     images: Vec<[Image; 2]>,
     shows: Cell<(usize, usize)>,
+    /// Of the newest frame.
+    size: Cell<(u32, u32)>,
 }
 
 struct Made {
@@ -92,6 +95,7 @@ impl Screen for Made {
         let shows = Some(self.pictures.shows.get());
         Change {
             picture: std::mem::replace(&mut self.seen, shows) != shows,
+            area: SIZE.0 * SIZE.1,
             ..Change::default()
         }
     }
@@ -100,12 +104,18 @@ impl Screen for Made {
         Some(SIZE)
     }
 
-    fn encode(&mut self, keyframe: bool, _: bool) -> Outcome<Encoded> {
+    fn encode(&mut self, keyframe: bool, _: bool, smaller: Option<Smaller>) -> Outcome<Encoded> {
         if keyframe {
             self.encoder.request_keyframe();
         }
+        self.encoder
+            .set_coarse(smaller.is_some_and(|smaller| smaller.coarse));
+        let limit = smaller.map_or(MAX_SIZE, |smaller| smaller.limit);
+        self.pictures.size.set(output_size(SIZE, limit));
         let (case, caret) = self.pictures.shows.get();
-        let picture = self.converter.convert(&self.pictures.images[case][caret])?;
+        let picture = self
+            .converter
+            .convert(&self.pictures.images[case][caret], limit)?;
         self.encoder.submit(&picture, self.time_us)?;
         let frame = self.encoder.receive(Duration::from_millis(500))?;
         frame.ok_or("No frame at once.".into())
@@ -152,10 +162,11 @@ fn small_changes_are_cheap_and_everything_ends_up_sharp() {
     let pictures = Rc::new(Pictures {
         images,
         shows: Cell::default(),
+        size: Cell::new(SIZE),
     });
 
     for hardware in [true, false] {
-        for kbps in [2_000, 15_000, 40_000] {
+        for kbps in [5_000, 15_000, 40_000] {
             println!("hardware {hardware}, {kbps} kbps");
             for (number, (name, area)) in CASES.into_iter().enumerate() {
                 pictures.shows.set((0, 0));
@@ -195,6 +206,9 @@ fn small_changes_are_cheap_and_everything_ends_up_sharp() {
                             late += u32::from(step >= first + 200);
                             keyframes += u32::from(frame.keyframe);
                         }
+                        if frame.keyframe {
+                            decoder = Decoder::new(pictures.size.get());
+                        }
                         let frame = Encoded {
                             data: frame.data,
                             keyframe: frame.keyframe,
@@ -215,7 +229,7 @@ fn small_changes_are_cheap_and_everything_ends_up_sharp() {
                     off += (expected - f64::from(picture.luma(x, y))).powi(2);
                 }
                 let off = (off / f64::from(width * height)).sqrt();
-                let share = change.unwrap() * 100 / large_frame(kbps);
+                let share = change.unwrap() * 100 / large_frame(encoder_kbps(kbps));
                 let rate = f64::from(late) / f64::from(SECONDS - 2);
                 println!(
                     "  {name}: first frame {share}% of a large one; then {rate:.1} frames per \

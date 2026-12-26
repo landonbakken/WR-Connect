@@ -16,6 +16,10 @@ pub const LAST_KEY: u8 = 0xE7;
 pub const MAX_HELD_KEYS: usize = 32;
 /// The most one scroll message moves, either way. One notch of a wheel is 120.
 pub const MAX_SCROLL: i16 = 120 * 100;
+/// The limit until the client asks for another, in kilobits each second.
+pub const FIRST_LIMIT_KBPS: u32 = 15_000;
+/// The least video on a slow connection. With less, a picture of text takes too long to be of use.
+pub const MIN_VIDEO_KBPS: u32 = 300;
 /// The range of the video bitrate limit, in kilobits each second.
 pub const MIN_BITRATE_KBPS: u32 = 2_000;
 pub const MAX_BITRATE_KBPS: u32 = 40_000;
@@ -29,6 +33,11 @@ pub const MAX_HEIGHT: i16 = 1080;
 
 fn in_range(ok: bool) -> Result<(), Error> {
     if ok { Ok(()) } else { Err(Error::OutOfRange) }
+}
+
+/// Whether the host can aim for this much video.
+pub fn check_target(kbps: u32) -> Result<(), Error> {
+    in_range((MIN_VIDEO_KBPS..=MAX_BITRATE_KBPS).contains(&kbps))
 }
 
 /// A key by its position on the keyboard. The host's layout decides the character.
@@ -178,6 +187,9 @@ pub enum HostControl {
         /// How long a frame takes to encode, in microseconds.
         encode_us: u32,
     },
+    /// How much video the host aims for now, in kilobits each second. It is less than the limit
+    /// while the connection cannot carry that.
+    Target { kbps: u32 },
     /// The last message: another computer took over. Do not connect again without being asked.
     TakenOver,
 }
@@ -189,6 +201,7 @@ impl Message for HostControl {
         match self {
             Self::Heartbeat { .. } | Self::TakenOver => Ok(()),
             Self::Stats { encode_us } => in_range(*encode_us <= MAX_STAT_US),
+            Self::Target { kbps } => check_target(*kbps),
         }
     }
 }
@@ -220,6 +233,8 @@ pub struct CursorShape {
     /// The pixel of the shape that points, counted from its top-left corner.
     pub hot_x: u16,
     pub hot_y: u16,
+    /// The size of the picture that this is measured on. The video may be smaller for a while.
+    pub picture: (u16, u16),
     /// Rows from the top, four bytes a pixel: red, green, blue, alpha.
     pub rgba: Vec<u8>,
 }
@@ -229,6 +244,7 @@ impl CursorShape {
         let sides = 1..=MAX_CURSOR;
         in_range(sides.contains(&self.width) && sides.contains(&self.height))?;
         in_range(self.hot_x < self.width && self.hot_y < self.height)?;
+        in_range(self.picture.0 > 0 && self.picture.1 > 0)?;
         in_range(self.rgba.len() == usize::from(self.width) * usize::from(self.height) * 4)
     }
 }

@@ -4,8 +4,12 @@
 mod checks;
 mod hostile;
 mod leftovers;
+mod link;
+mod quality;
+mod rate;
 mod relay;
 mod session;
+mod simulation;
 mod take_over;
 mod video;
 

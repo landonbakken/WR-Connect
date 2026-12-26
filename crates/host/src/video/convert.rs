@@ -22,23 +22,23 @@ pub const TEXTURES: usize = 4;
 const SHADERS: &str = include_str!("convert.hlsl");
 
 /// The size to send for a desktop: its own, or smaller with the same shape if it is larger than
-/// [`MAX_SIZE`]. Both sides are even, as NV12 needs.
-pub fn output_size((width, height): (u32, u32)) -> (u32, u32) {
+/// `limit`. Both sides are even, as NV12 needs.
+pub fn output_size((width, height): (u32, u32), limit: (u32, u32)) -> (u32, u32) {
     let (w, h) = (f64::from(width.max(1)), f64::from(height.max(1)));
-    let scale = (f64::from(MAX_SIZE.0) / w)
-        .min(f64::from(MAX_SIZE.1) / h)
+    let scale = (f64::from(limit.0) / w)
+        .min(f64::from(limit.1) / h)
         .min(1.0);
     let even = |side: f64, max: u32| ((side * scale).round() as u32 & !1).clamp(2, max);
-    (even(w, MAX_SIZE.0), even(h, MAX_SIZE.1))
+    (even(w, limit.0), even(h, limit.1))
 }
 
-/// Converts images. It adapts by itself when their size, format or graphics card changes.
+/// Converts images. It adapts by itself when a size, the format or the graphics card changes.
 #[derive(Default)]
 pub struct Converter {
     ready: Option<Ready>,
 }
 
-/// Everything prepared for one card and one image size.
+/// Everything prepared for one card, one image size and one picture size.
 struct Ready {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -64,9 +64,9 @@ impl Converter {
         Self::default()
     }
 
-    /// Returns an NV12 texture, BT.709 limited range. It is overwritten after [`TEXTURES`] more
-    /// images.
-    pub fn convert(&mut self, image: &Image) -> Outcome<ID3D11Texture2D> {
+    /// Returns an NV12 texture of the [`output_size`], BT.709 limited range. It is overwritten
+    /// after [`TEXTURES`] more images.
+    pub fn convert(&mut self, image: &Image, limit: (u32, u32)) -> Outcome<ID3D11Texture2D> {
         let desc = gpu::describe(&image.texture);
         let white = match desc.Format {
             DXGI_FORMAT_B8G8R8A8_UNORM => 0.0,
@@ -81,18 +81,22 @@ impl Converter {
         // SAFETY: a live texture.
         let device = unsafe { image.texture.GetDevice() }.explain("Using the graphics card")?;
         let source = (desc.Width, desc.Height);
+        let size = output_size(source, limit);
         let ready = match self.ready.take() {
-            Some(ready) if ready.source == source && ready.device == device => ready,
-            _ => Ready::new(device, source)?,
+            Some(ready)
+                if ready.device == device && (ready.source, ready.size) == (source, size) =>
+            {
+                ready
+            }
+            _ => Ready::new(device, source, size)?,
         };
         self.ready.insert(ready).draw(&image.texture, white)
     }
 }
 
 impl Ready {
-    fn new(device: ID3D11Device, source: (u32, u32)) -> Outcome<Self> {
+    fn new(device: ID3D11Device, source: (u32, u32), size: (u32, u32)) -> Outcome<Self> {
         let what = "Preparing colour conversion on the graphics card";
-        let size = output_size(source);
         let (mut vertex, mut luma, mut chroma) = (None, None, None);
         let (mut sampler, mut settings) = (None, None);
         let sampler_desc = D3D11_SAMPLER_DESC {

@@ -14,7 +14,7 @@ use wr_connect_client::connect::connect;
 use wr_connect_client::session::{End, Options, run};
 use wr_connect_client::stats::Report;
 use wr_connect_net::{Host, HostEvent, HostEvents};
-use wr_connect_protocol::messages::{Button, ClientControl, Cursor, Input, Key};
+use wr_connect_protocol::messages::{Button, Cursor, Input, Key};
 
 mod common;
 use common::{ANY, clip, frame, key};
@@ -93,10 +93,7 @@ impl Player {
     }
 
     fn wait_keyframe_request(&mut self) {
-        self.wait(|event| {
-            let request = HostEvent::Control(ClientControl::KeyframeRequest);
-            (std::mem::discriminant(&event) == std::mem::discriminant(&request)).then_some(())
-        });
+        self.wait(|event| matches!(event, HostEvent::KeyframeRequest).then_some(()));
     }
 
     /// Sends this many keyframes that cannot be decoded.
@@ -315,7 +312,10 @@ fn a_damaged_frame(sdl: &Sdl) {
         // Once the keyframe has come, it asks no more.
         let mut quiet = 0;
         player.wait(|event| {
-            assert!(!matches!(event, HostEvent::Control(_)), "it asked again");
+            assert!(
+                !matches!(event, HostEvent::KeyframeRequest),
+                "it asked again"
+            );
             quiet += u32::from(matches!(event, HostEvent::Alive));
             (quiet == 2).then_some(())
         });

@@ -10,6 +10,8 @@ workspace = true
 
 [dependencies]
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+# Names a type in quinn's interface for congestion control that quinn itself does not export.
+quinn-proto = { version = "0.11.19", default-features = false }
 # Makes the host's throwaway certificate.
 rcgen = { version = "0.14.12", default-features = false, features = ["ring"] }
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std"] }
@@ -18,3 +20,7 @@ socket2 = "0.6.7"
 tokio = { version = "1.55.0", features = ["macros", "net", "rt", "sync", "time"] }
 wr-connect-protocol = { path = "../protocol" }
 wr-connect-update.workspace = true
+
+[dev-dependencies]
+# A clock that jumps, so that tests of a slow network do not take long.
+tokio = { version = "1.55.0", features = ["test-util"] }

@@ -118,6 +118,7 @@ fn the_largest_shape_fits_its_stream() {
         height: 256,
         hot_x: 255,
         hot_y: 255,
+        picture: (1920, 1080),
         rgba: vec![0xff; 256 * 256 * 4],
     });
     let bytes = encode(&shape).unwrap();

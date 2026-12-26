@@ -447,7 +447,7 @@ impl Window {
                 let rect = letterbox.rect();
                 cursor::sizes(
                     (shape.width, shape.height),
-                    (self.held.width, self.held.height),
+                    (shape.picture.0.into(), shape.picture.1.into()),
                     (rect.width, rect.height),
                     self.canvas.window().size(),
                     output,

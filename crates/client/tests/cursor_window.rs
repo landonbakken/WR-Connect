@@ -18,6 +18,7 @@ fn shape(side: u16) -> Cursor {
         height: side,
         hot_x: side / 2,
         hot_y: side / 2,
+        picture: (640, 360),
         rgba: vec![255; usize::from(side).pow(2) * 4],
     })
 }
@@ -90,6 +91,7 @@ fn the_cursor_follows_the_host_and_the_mouse() {
         height: 9,
         hot_x: 0,
         hot_y: 0,
+        picture: (640, 360),
         rgba: Vec::new(),
     });
     assert!(window.set_cursor(&broken).is_err());

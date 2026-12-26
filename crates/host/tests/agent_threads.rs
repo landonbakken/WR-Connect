@@ -12,6 +12,7 @@ use wr_connect_host::input::{Event, Injector, Press};
 use wr_connect_host::link::messages::{AgentToMain, MainToAgent};
 use wr_connect_host::link::{Receiver, Sender, pair};
 use wr_connect_host::roles::agent::input::Place;
+use wr_connect_host::roles::agent::quality::Smaller;
 use wr_connect_host::roles::agent::video::{ALIVE_EVERY, Change, Screen};
 use wr_connect_host::roles::agent::{run, serve};
 use wr_connect_host::video::encode::Encoded;
@@ -124,7 +125,7 @@ impl Screen for FakeScreen {
         None
     }
 
-    fn encode(&mut self, _: bool, _: bool) -> Outcome<Encoded> {
+    fn encode(&mut self, _: bool, _: bool, _: Option<Smaller>) -> Outcome<Encoded> {
         Err("no picture".into())
     }
 
