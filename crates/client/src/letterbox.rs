@@ -40,6 +40,9 @@ const SLACK: f64 = 0.001;
 
 /// One window and picture size. Positions on the host's screen are 0 to 65535 on each axis,
 /// where 0 is the first pixel of the picture and 65535 the last.
+///
+/// The host takes pixel `position * width / 65536`, rounded down, so every other pixel is given
+/// the position of its middle, which cannot round into a neighbour.
 #[derive(Clone, Copy, Debug)]
 pub struct Letterbox {
     window: (u32, u32),
@@ -80,8 +83,15 @@ impl Letterbox {
     pub fn to_host_clamped(&self, x: f32, y: f32) -> (u16, u16) {
         let (px, py) = self.to_pixels(x, y);
         let along = |p: f64, start: u32, length: u32| {
-            let last = f64::from(length.saturating_sub(1).max(1));
-            (((p - f64::from(start)) / last).clamp(0.0, 1.0) * 65535.0).round() as u16
+            let last = u64::from(length.saturating_sub(1));
+            let pixel = ((p - f64::from(start) + SLACK).floor().max(0.0) as u64).min(last);
+            if pixel == 0 {
+                0
+            } else if pixel == last {
+                u16::MAX
+            } else {
+                ((2 * pixel + 1) * 32768 / u64::from(length)) as u16
+            }
         };
         (
             along(px, self.rect.x, self.rect.width),

@@ -1,0 +1,253 @@
+//! Turns the window's keyboard and mouse events into input for the host, and keeps track of what
+//! is held down so that nothing stays stuck there.
+//!
+//! Nothing here may be logged: it is what the user types.
+
+use std::time::{Duration, Instant};
+
+use sdl3::event::{Event, WindowEvent};
+use sdl3::keyboard::Scancode;
+use sdl3::mouse::MouseButton;
+use wr_connect_protocol::messages::{
+    Button, FIRST_KEY, Input, InputQueue, Key, LAST_KEY, MAX_HELD_KEYS, MAX_SCROLL,
+};
+
+use crate::letterbox::Letterbox;
+
+/// How often the host is told what is held. It releases everything after one second without
+/// hearing this, so a few can be late.
+pub const HEARTBEAT: Duration = Duration::from_millis(250);
+
+/// The key a scancode stands for, or `None` if the protocol has none. Scancodes go by the key's
+/// place on the keyboard, so the host's layout decides the character.
+pub fn key_for(scancode: Scancode) -> Option<Key> {
+    match scancode {
+        Scancode::MediaPlay | Scancode::MediaPause | Scancode::MediaPlayPause => {
+            Some(Key::PlayPause)
+        }
+        Scancode::MediaStop => Some(Key::Stop),
+        Scancode::MediaNextTrack => Some(Key::NextTrack),
+        Scancode::MediaPreviousTrack => Some(Key::PreviousTrack),
+        // SDL's other scancodes up to here are the HID keyboard page's numbers.
+        _ => u8::try_from(scancode.to_i32())
+            .ok()
+            .filter(|usage| (FIRST_KEY..=LAST_KEY).contains(usage))
+            .map(Key::Board),
+    }
+}
+
+/// SDL has already swapped left and right if this computer is set to, and the host's Windows
+/// swaps them again if the host is set to.
+fn button_for(button: MouseButton) -> Option<Button> {
+    match button {
+        MouseButton::Left => Some(Button::Left),
+        MouseButton::Right => Some(Button::Right),
+        MouseButton::Middle => Some(Button::Middle),
+        MouseButton::X1 => Some(Button::Back),
+        MouseButton::X2 => Some(Button::Forward),
+        MouseButton::Unknown => None,
+    }
+}
+
+/// Whole 120ths of a notch out of `saved` plus `notches`. The fraction stays in `saved`.
+fn steps(saved: &mut f64, notches: f32) -> i16 {
+    if !notches.is_finite() {
+        return 0;
+    }
+    *saved += f64::from(notches) * 120.0;
+    let whole = saved.trunc();
+    *saved -= whole;
+    whole.clamp(-f64::from(MAX_SCROLL), f64::from(MAX_SCROLL)) as i16
+}
+
+/// One connection's keyboard and mouse. Positions are in window points, as SDL gives them, and
+/// `map` is `Window::letterbox`.
+pub struct Controls {
+    // What the host has been told is down, and not yet told is up.
+    keys: Vec<Key>,
+    buttons: Vec<Button>,
+    /// Scrolling not yet sent, sideways and up.
+    scroll: (f64, f64),
+    focused: bool,
+    heartbeat_at: Instant,
+}
+
+impl Controls {
+    pub fn new(now: Instant) -> Self {
+        Self {
+            keys: Vec::new(),
+            buttons: Vec::new(),
+            scroll: (0.0, 0.0),
+            focused: true,
+            heartbeat_at: now,
+        }
+    }
+
+    /// Takes what `Window::wait` returned. Events that are not input are ignored.
+    pub fn event(&mut self, event: &Event, map: Option<Letterbox>, queue: &mut InputQueue) {
+        match *event {
+            Event::KeyDown {
+                scancode: Some(scancode),
+                repeat,
+                ..
+            } => self.key(scancode, true, repeat, queue),
+            Event::KeyUp {
+                scancode: Some(scancode),
+                ..
+            } => self.key(scancode, false, false, queue),
+            Event::MouseMotion { x, y, .. } => self.mouse_move((x, y), map, queue),
+            Event::MouseButtonDown {
+                mouse_btn, x, y, ..
+            } => {
+                if let Some(button) = button_for(mouse_btn) {
+                    self.button(button, true, (x, y), map, queue);
+                }
+            }
+            Event::MouseButtonUp {
+                mouse_btn, x, y, ..
+            } => {
+                if let Some(button) = button_for(mouse_btn) {
+                    self.button(button, false, (x, y), map, queue);
+                }
+            }
+            Event::MouseWheel {
+                x,
+                y,
+                mouse_x,
+                mouse_y,
+                ..
+            } => {
+                // Already in the direction that this computer is set to scroll ("natural" or not),
+                // so the host scrolls the way everything else here does.
+                self.scroll((x, y), (mouse_x, mouse_y), map, queue);
+            }
+            Event::Window {
+                win_event: WindowEvent::FocusLost,
+                ..
+            } => self.focus(false, queue),
+            Event::Window {
+                win_event: WindowEvent::FocusGained,
+                ..
+            } => self.focus(true, queue),
+            _ => {}
+        }
+    }
+
+    pub fn key(&mut self, scancode: Scancode, down: bool, repeat: bool, queue: &mut InputQueue) {
+        let Some(key) = key_for(scancode) else {
+            return;
+        };
+        let held = self.keys.contains(&key);
+        if down {
+            // A repeat of a key that is not held is left over from before the window lost focus.
+            // A key past the most a heartbeat names would be released by the next one.
+            if !self.focused || (!held && (repeat || self.keys.len() >= MAX_HELD_KEYS)) {
+                return;
+            }
+            if !held {
+                self.keys.push(key);
+            }
+        } else {
+            if !held {
+                return;
+            }
+            self.keys.retain(|other| *other != key);
+        }
+        queue.push(Input::Key { key, down });
+    }
+
+    /// Moves over the black bars are only sent during a drag, which stops at the picture's edge.
+    pub fn mouse_move(&mut self, at: (f32, f32), map: Option<Letterbox>, queue: &mut InputQueue) {
+        let Some(map) = map else { return };
+        if !self.focused {
+            return;
+        }
+        let place = if self.buttons.is_empty() {
+            map.to_host(at.0, at.1)
+        } else {
+            Some(map.to_host_clamped(at.0, at.1))
+        };
+        if let Some((x, y)) = place {
+            queue.push(Input::MouseMove { x, y });
+        }
+    }
+
+    /// A press in the black bars is not sent, and so neither is its release.
+    pub fn button(
+        &mut self,
+        button: Button,
+        down: bool,
+        at: (f32, f32),
+        map: Option<Letterbox>,
+        queue: &mut InputQueue,
+    ) {
+        let held = self.buttons.contains(&button);
+        if down {
+            let on_picture = map.and_then(|map| map.to_host(at.0, at.1)).is_some();
+            if !self.focused || held || !on_picture {
+                return;
+            }
+            // So the click lands where it was made.
+            self.mouse_move(at, map, queue);
+            self.buttons.push(button);
+        } else {
+            if !held {
+                return;
+            }
+            self.mouse_move(at, map, queue);
+            self.buttons.retain(|other| *other != button);
+        }
+        queue.push(Input::Button { button, down });
+    }
+
+    /// In notches, positive to the right and up (away from the user). `at` is the mouse.
+    pub fn scroll(
+        &mut self,
+        notches: (f32, f32),
+        at: (f32, f32),
+        map: Option<Letterbox>,
+        queue: &mut InputQueue,
+    ) {
+        let on_picture = map.and_then(|map| map.to_host(at.0, at.1)).is_some();
+        if !self.focused || (self.buttons.is_empty() && !on_picture) {
+            return;
+        }
+        let x = steps(&mut self.scroll.0, notches.0);
+        let y = steps(&mut self.scroll.1, notches.1);
+        if (x, y) != (0, 0) {
+            self.mouse_move(at, map, queue);
+            queue.push(Input::Scroll { x, y });
+        }
+    }
+
+    /// Without focus everything is released and nothing is sent but heartbeats.
+    pub fn focus(&mut self, focused: bool, queue: &mut InputQueue) {
+        self.focused = focused;
+        if !focused {
+            self.release_all(queue);
+        }
+    }
+
+    pub fn release_all(&mut self, queue: &mut InputQueue) {
+        self.keys.clear();
+        self.buttons.clear();
+        self.scroll = (0.0, 0.0);
+        queue.push(Input::ReleaseAll);
+    }
+
+    /// Queues a heartbeat if one is due.
+    pub fn tick(&mut self, now: Instant, queue: &mut InputQueue) {
+        if now >= self.heartbeat_at {
+            self.heartbeat_at = now + HEARTBEAT;
+            queue.push(Input::Heartbeat {
+                keys: self.keys.clone(),
+                buttons: self.buttons.clone(),
+            });
+        }
+    }
+
+    /// When `tick` next has something to do.
+    pub fn next_heartbeat(&self) -> Instant {
+        self.heartbeat_at
+    }
+}
