@@ -123,3 +123,39 @@ fn a_way_that_got_longer_does_not_hold_video_back() {
     assert!(since < ms(100), "no video for {since:?}");
     assert!(rate.target_kbps() >= START_KBPS, "{}", rate.target_kbps());
 }
+
+/// The first picture fills a deep queue at once. Packets sent after the drop find a shorter queue than
+/// most of it did, but a longer one than its first packets. That is still our queue.
+#[test]
+fn a_large_first_picture_is_not_a_longer_way() {
+    /// Of 0.35 Mbps, for each packet.
+    const EACH: u64 = 27;
+    let start = Instant::now();
+    let mut rate = Rate::new(start);
+    rate.packets_sent(start, 100);
+    rate.packet_arrived(start + ms(60), start, 100);
+    rate.arrived_with(start + ms(60), 0);
+    let sent = start + ms(200);
+    let mut on_the_way: VecDeque<_> = [sent; 60].into();
+    for _ in 0..60 {
+        rate.packets_sent(sent, PACKET);
+    }
+    let mut now = sent + ms(60);
+    let mut dropped = false;
+    let mut more = 20;
+    while let Some(sent) = on_the_way.pop_front() {
+        now += ms(EACH);
+        rate.packet_arrived(now, sent, PACKET);
+        rate.arrived_with(now, on_the_way.len() as u64 * PACKET);
+        rate.tick(now);
+        dropped |= rate.target_kbps() < 1_000;
+        assert!(!dropped || rate.target_kbps() < 1_000, "{:?}", now - start);
+        // QUIC held these back until less was on its way.
+        if on_the_way.len() < 16 && more > 0 {
+            more -= 1;
+            rate.packets_sent(now, PACKET);
+            on_the_way.push_back(now);
+        }
+    }
+    assert!(dropped);
+}

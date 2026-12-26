@@ -112,7 +112,9 @@ pub struct Rate {
 struct Draining {
     /// The rate from before the drop, in case the queue turns out to be somebody else's.
     before: f64,
-    /// The fastest packet since, and when the last one was that got faster.
+    since: Instant,
+    /// The fastest packet sent since, and when the last one was that got faster. Those from before
+    /// are the queue itself, and its first ones hardly waited.
     fastest: Duration,
     faster_at: Instant,
 }
@@ -215,7 +217,7 @@ impl Rate {
         let stays_late = is_late
             && !alone
             && self.draining.as_mut().is_some_and(|draining| {
-                if trip.saturating_add(FASTER) < draining.fastest {
+                if sent >= draining.since && trip.saturating_add(FASTER) < draining.fastest {
                     (draining.fastest, draining.faster_at) = (trip, now);
                 }
                 sent.saturating_duration_since(draining.faster_at) >= DRAINS_WITHIN
@@ -300,6 +302,7 @@ impl Rate {
             let least = f64::from(MIN_VIDEO_KBPS) * 1000.0;
             self.draining.get_or_insert(Draining {
                 before: self.target,
+                since: now,
                 fastest: Duration::MAX,
                 faster_at: now,
             });
