@@ -38,9 +38,7 @@ Windows client first. Ubuntu follows in Stage 4, so keep code that depends on th
 
 ### Sound
 
-- Add the user helper: a host role that main starts as the signed-in user, for sound and clipboard. Done when it starts after sign-in, ends at sign-out, is restarted if it dies, and video works without it. `[alone]`
-  Main talks to it over the same kind of restricted named pipes as the session agent, and checks its messages. It follows the user who has the monitor.
-- Capture what the host plays with WASAPI loopback in the user helper, encode it as Opus and send it as datagrams. after: Add the user helper
+- Capture what the host plays with WASAPI loopback in the user helper, encode it as Opus and send it as datagrams.
   48 kHz stereo, about 128 kbps, 10 ms packets with sequence numbers and timestamps. Follow changes of default device and format. No data during silence counts as silence, not an error. Reserve its bandwidth before setting the video bitrate. The host's speakers keep playing.
 - Play the sound on the client with a 30-60 ms adaptive buffer and Opus loss concealment. Done when a video on the host plays cleanly and in time, and the delay does not grow. after: Capture what the host plays
   Correct clock drift gradually. Stay within about 80 ms of the picture, but never delay the picture for sound.
@@ -49,7 +47,7 @@ Windows client first. Ubuntu follows in Stage 4, so keep code that depends on th
 
 Everything on the clipboard works both ways, host to client and client to host: text, images, and files in Stage 2.
 
-- Sync clipboard text both ways while connected, Unicode up to 1 MB. Done when copying on either computer and pasting on the other works without loops. after: Add the user helper
+- Sync clipboard text both ways while connected, Unicode up to 1 MB. Done when copying on either computer and pasting on the other works without loops.
   Use a content hash and origin marker to prevent loops. Lowest priority, so it never delays input. Skip items that password managers mark as private. Say so when something is too large.
 - Sync clipboard images both ways as PNG, up to 20 MB each. Done when a large image causes no input lag. after: Sync clipboard text
   Check the decoded dimensions before allocating memory.
