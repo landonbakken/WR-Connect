@@ -110,6 +110,38 @@ impl Message for Input {
     }
 }
 
+/// The first message on the control stream, from the client. Only then does the client count as
+/// connected, if the host answers with [`Welcome::Started`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Opening {
+    /// Disconnect another computer if one is connected. Only when the owner has agreed.
+    pub take_over: bool,
+}
+
+impl Message for Opening {
+    const LIMIT: usize = 16;
+
+    fn check(&self) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+/// The host's answer to [`Opening`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Welcome {
+    Started,
+    /// Another computer is connected. Nothing follows. To take over, connect again.
+    InUse,
+}
+
+impl Message for Welcome {
+    const LIMIT: usize = 16;
+
+    fn check(&self) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
 /// What the client sends on the control stream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClientControl {
@@ -146,6 +178,8 @@ pub enum HostControl {
         /// How long a frame takes to encode, in microseconds.
         encode_us: u32,
     },
+    /// The last message: another computer took over. Do not connect again without being asked.
+    TakenOver,
 }
 
 impl Message for HostControl {
@@ -153,7 +187,7 @@ impl Message for HostControl {
 
     fn check(&self) -> Result<(), Error> {
         match self {
-            Self::Heartbeat { .. } => Ok(()),
+            Self::Heartbeat { .. } | Self::TakenOver => Ok(()),
             Self::Stats { encode_us } => in_range(*encode_us <= MAX_STAT_US),
         }
     }
