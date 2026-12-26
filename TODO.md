@@ -46,9 +46,9 @@ The owner approved this design on 2026-12-24 (§3, §10): a small keeper service
 - Add fuzz targets for every network parser in `crates/protocol`. Done when a short fuzz run finds no panic.
 - Add a CI workflow: host on Windows, client on Windows and Ubuntu, with formatting, lints and tests, plus one local script that runs the same checks.
 - Add packet loss to the statistics that the client prints with `--stats`. Done when growing delay would be visible.
-- Find out why video slowed after about 15 seconds when host and client ran on the laptop together: from 60 pictures a second and 15 ms delay to 35-45 and 33 ms. Done when the cause is known, and fixed if it is ours.
 - Owner test, then stop: hand over exact build, run and test instructions.
   Keys and mouse to try: Right Ctrl, Right Alt/AltGr, Print Screen, Pause, numpad, arrow and media keys, both side buttons, both scroll directions, drags that leave the window, display scaling, and whether the picture freezes while the window is dragged.
+  With another full-screen program in front on the host for a minute, encoding time in `--stats` must stay near its usual value.
   Include what could not be tested without the host: capture coming back after a resolution change, HDR on and off, display sleep, UAC and lock, and hardware encoding on its graphics card.
   Done when the owner can use the host from Windows and Ubuntu clients over Tailscale for 15 minutes with no crash, growing delay or stuck keys.
 
