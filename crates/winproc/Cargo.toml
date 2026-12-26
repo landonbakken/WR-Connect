@@ -1,0 +1,13 @@
+[package]
+name = "wr-connect-winproc"
+description = "Starts the programs that the WR-Connect keeper and host depend on, with limited rights"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
+wr-connect-update.workspace = true

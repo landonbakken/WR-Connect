@@ -20,6 +20,7 @@ wr-connect-update.workspace = true
 [target.'cfg(windows)'.dependencies]
 # The extra feature is for a clock that stands still while the PC sleeps.
 windows = { workspace = true, features = ["Win32_System_WindowsProgramming"] }
+wr-connect-winproc.workspace = true
 
 [dev-dependencies]
 minisign.workspace = true
