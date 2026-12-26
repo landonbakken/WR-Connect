@@ -67,10 +67,7 @@ fn agent() {
     let words: Vec<String> = std::env::args().skip(2).collect();
     let words = AgentWords::parse(&words).unwrap();
     let main = words.open_main().unwrap();
-    write_whole(
-        "agent.txt",
-        &format!("{} {}", words.to_agent, words.to_main),
-    );
+    write_whole("agent.txt", &words.pipe);
     main.wait(None);
     exit(8)
 }
@@ -143,8 +140,7 @@ fn answer(output: File) -> String {
 
 fn start_agent(exe: &Path, main: u32) -> Agent {
     let words = AgentWords {
-        to_agent: r"\\.\pipe\test.one".into(),
-        to_main: r"\\.\pipe\test.two".into(),
+        pipe: "test1".into(),
         main,
     };
     let session = Mode::Console.session().unwrap();
@@ -185,10 +181,7 @@ fn screen_role_gets_its_words_and_its_exit_is_noticed() {
     });
     let report = copy.0.join("agent.txt");
     until("the report", || report.exists());
-    assert_eq!(
-        fs::read_to_string(report).unwrap(),
-        r"\\.\pipe\test.one \\.\pipe\test.two"
-    );
+    assert_eq!(fs::read_to_string(report).unwrap(), "test1");
     assert_eq!(running.process().wait(Some(Duration::ZERO)), None);
     main.kill().unwrap();
     main.wait().unwrap();
@@ -264,34 +257,31 @@ fn both_roles_end_when_the_program_that_started_them_is_killed() {
 #[test]
 fn command_line_words_are_checked() {
     let words = |list: &[&str]| -> Vec<String> { list.iter().map(|w| w.to_string()).collect() };
-    let good = AgentWords::parse(&words(&["a-1", r"\\.\pipe\b_2", "77"])).unwrap();
-    assert_eq!(
-        (good.to_agent.as_str(), good.to_main.as_str(), good.main),
-        ("a-1", r"\\.\pipe\b_2", 77)
-    );
+    let good = AgentWords::parse(&words(&["a1", "77"])).unwrap();
+    assert_eq!((good.pipe.as_str(), good.main), ("a1", 77));
     let long = "x".repeat(201);
     for bad in [
         &[][..],
-        &["a", "b"],
-        &["a", "b", "1", "c"],
-        &["a", "b", "-1"],
-        &["a", "b", "4294967296"],
-        &["", "b", "1"],
-        &["a", "", "1"],
-        &["a b", "b", "1"],
-        &["a", "b\"", "1"],
-        &["a", "\u{e9}", "1"],
-        &[&long, "b", "1"],
+        &["a"],
+        &["a", "1", "b"],
+        &["a", "-1"],
+        &["a", "4294967296"],
+        &["", "1"],
+        &["a b", "1"],
+        &["a\"", "1"],
+        &[r"a\b", "1"],
+        &["\u{e9}", "1"],
+        &[&long, "1"],
     ] {
         assert!(AgentWords::parse(&words(bad)).is_err(), "{bad:?}");
     }
     // Checked before anything is started, too.
     let bad = AgentWords {
-        to_agent: "a\" b".into(),
+        pipe: "a\" b".into(),
         ..good
     };
     let why = Agent::start(Path::new("none.exe"), Mode::Console, 0, &bad).err();
-    assert!(why.unwrap().contains("name of a pipe"));
+    assert!(why.unwrap().contains("name of the agent's pipes"));
 }
 
 #[test]

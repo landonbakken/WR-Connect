@@ -1,13 +1,33 @@
 //! The graphics card that drives the main monitor.
 
-use super::Explain;
+use super::{Explain, library};
+use std::ffi::c_void;
+use std::ptr::{null, null_mut};
 use windows::Win32::Foundation::{HMODULE, LUID};
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
+use windows::Win32::Graphics::Direct3D::{
+    D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL,
+};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::*;
-use windows::core::Interface;
+use windows::core::{GUID, HRESULT, Interface, s};
 use wr_connect_update::Outcome;
+
+// Both libraries are loaded when first used, because the network role, which is this same program,
+// must start without anything that needs a desktop.
+type CreateFactory = unsafe extern "system" fn(*const GUID, *mut Option<IDXGIFactory1>) -> HRESULT;
+type CreateDevice = unsafe extern "system" fn(
+    adapter: *mut c_void,
+    kind: D3D_DRIVER_TYPE,
+    software: HMODULE,
+    flags: D3D11_CREATE_DEVICE_FLAG,
+    levels: *const D3D_FEATURE_LEVEL,
+    level_count: u32,
+    sdk: u32,
+    device: *mut Option<ID3D11Device>,
+    level: *mut D3D_FEATURE_LEVEL,
+    context: *mut Option<ID3D11DeviceContext>,
+) -> HRESULT;
 
 /// The main monitor and the card it is connected to.
 pub struct Monitor {
@@ -23,9 +43,15 @@ pub struct Monitor {
 /// Finds the main monitor, whichever card it is on. Virtual display drivers add cards of their
 /// own, so the first card is not always the right one.
 pub fn main_monitor() -> Outcome<Monitor> {
-    // SAFETY: plain COM calls. The results are checked before use.
+    // SAFETY: the type matches the documentation, then plain COM calls. The results are checked
+    // before use.
     unsafe {
-        let factory: IDXGIFactory1 = CreateDXGIFactory1().explain("Listing the graphics cards")?;
+        let create: CreateFactory = library::function("dxgi.dll", s!("CreateDXGIFactory1"))?;
+        let mut factory = None;
+        create(&IDXGIFactory1::IID, &mut factory)
+            .ok()
+            .explain("Listing the graphics cards")?;
+        let factory = factory.ok_or("Windows gave no list of graphics cards.")?;
         for a in 0.. {
             let Ok(adapter) = factory.EnumAdapters1(a) else {
                 break;
@@ -56,22 +82,26 @@ pub fn main_monitor() -> Outcome<Monitor> {
 /// works, with the software encoder.
 pub fn open_device(adapter: &IDXGIAdapter1) -> Outcome<ID3D11Device> {
     let what = "Starting the graphics card";
+    // SAFETY: the type matches the documentation.
+    let create: CreateDevice = unsafe { library::function("d3d11.dll", s!("D3D11CreateDevice")) }?;
     let open = |flags| {
         let mut device = None;
-        // SAFETY: valid out pointer; checked before use.
+        // SAFETY: a live adapter and a valid out pointer, which is checked before use.
         unsafe {
-            D3D11CreateDevice(
-                adapter,
+            create(
+                adapter.as_raw(),
                 D3D_DRIVER_TYPE_UNKNOWN,
                 HMODULE::default(),
                 flags,
-                None,
+                null(),
+                0,
                 D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                None,
+                &mut device,
+                null_mut(),
+                null_mut(),
             )
         }
+        .ok()
         .map(|()| device)
     };
     let device = open(D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT)

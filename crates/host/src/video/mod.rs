@@ -5,8 +5,8 @@
 //! Capture::next -> Image -> Converter::convert -> NV12 texture -> Encoder::submit, receive
 //! ```
 //!
-//! Each part adapts by itself when the screen's size or the graphics card changes. Nothing uses
-//! this yet. It is a library module so that tests can reach it.
+//! Each part adapts by itself when the screen's size or the graphics card changes. The session
+//! agent (`roles::agent`) uses them.
 
 pub mod capture;
 pub mod convert;

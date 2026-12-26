@@ -99,6 +99,12 @@ impl MediaFoundation {
         }
     }
 
+    /// Whether Microsoft's encoder is running. After pictures that were hard to encode it sends
+    /// almost nothing for seconds, even if the picture is still, so only a keyframe sharpens it.
+    pub fn is_software(&self) -> bool {
+        self.running.as_ref().is_some_and(|r| r.events.is_none())
+    }
+
     /// `None` if it is not its turn or it does not start.
     fn start_hardware(&mut self, device: &ID3D11Device, size: (u32, u32)) -> Option<Running> {
         if self.never_hardware || !self.fallback.may_try_hardware(Instant::now()) {

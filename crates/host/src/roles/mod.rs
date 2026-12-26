@@ -2,6 +2,8 @@
 //! same `.exe`.
 
 #[cfg(windows)]
+pub mod agent;
+#[cfg(windows)]
 pub mod desktop;
 pub mod main_loop;
 #[cfg(windows)]
