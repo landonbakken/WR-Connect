@@ -215,7 +215,8 @@ fn main_does_not_wait_for_an_agent_for_ever() {
     let limit = Duration::from_millis(50);
     let error = Waiting::new().unwrap().accept(this_process(), limit);
     assert!(error.err().unwrap().contains("in time"));
-    assert!(begun.elapsed() >= limit);
+    // Windows can end a wait one clock tick early.
+    assert!(begun.elapsed() + Duration::from_millis(20) >= limit);
 
     // One that has ended is noticed at once.
     let mut other = Other::start("no such pipe");
