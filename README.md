@@ -2,7 +2,7 @@
 
 A personal remote desktop: control one Windows PC from my other computers over Tailscale.
 
-It is unfinished and made for one person. A Windows host updates itself and gives remote control over Tailscale: video, keyboard and mouse. There is no sound, clipboard or client installer yet, and no support.
+It is unfinished and made for one person. A Windows host updates itself and gives remote control over Tailscale: video, sound, keyboard and mouse, an immersive mode, and a shared clipboard for text and pictures. There is no client installer yet, and no support.
 
 - [docs/HOST.md](docs/HOST.md): owner's guide to keys, releases and installing the host
 - [docs/PLAN.md](docs/PLAN.md): the full plan

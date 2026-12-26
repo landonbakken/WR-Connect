@@ -2,7 +2,7 @@
 
 WR-Connect, a personal remote desktop: a Windows host and a client for Windows and Ubuntu, over Tailscale. The full plan, including the owner's setup and decisions, is in [docs/PLAN.md](docs/PLAN.md); `§` numbers below point to its sections. Finished items are deleted from this file, so the plan is where the full spec stays.
 
-**Status:** remote control from a Windows client over Tailscale works, and the video is good enough for now (0.1.4). On 2026-12-26 the owner replaced the old milestones with the four stages below. Next is sound, in Stage 1.
+**Status:** remote control from a Windows client over Tailscale works, and the video is good enough for now (0.1.4). On 2026-12-26 the owner replaced the old milestones with the four stages below. Stage 1 is built and waits for a release and the owner's try-out.
 
 **Tags:** `[design]` needs the owner's approval on a choice first. `[alone]` can't run beside other work. `after:` needs that item merged first. `(?)` is unclear; the text holds the best guess.
 
@@ -36,14 +36,14 @@ These are standing rules, not tasks.
 
 Windows client first. Ubuntu follows in Stage 4, so keep code that depends on the OS in its own files.
 
-### Clipboard
+Everything is built and passes the automatic tests, but none of it has been used between two computers yet.
 
-Everything on the clipboard works both ways, host to client and client to host: text, images, and files in Stage 2.
-
-- Sync clipboard images both ways as PNG, up to 20 MB each. Done when a large image causes no input lag.
-  Check the decoded dimensions before allocating memory.
-
-- Owner try-out, then stop: sound, text and images both ways, and the hotkeys above.
+- Owner try-out, then stop. It needs a release first, because the host and client must match.
+  Sound: a video plays cleanly and in time for several minutes; headphones unplugged or switched; the laptop asleep and awake; the host muted.
+  Hotkeys: with immersive mode on, Alt+Tab, Alt+Shift+Tab, Alt+Esc, Alt+F4, Win alone and with Tab, D, E, R, V, arrows and Shift+S, Ctrl+Esc, Ctrl+Shift+Esc and Print Screen act on the host only; with it off, on the client only. Ctrl+Shift+I always toggles and leaves no key stuck.
+  Volume and mute act once, on the client only. Play/pause, stop, next and previous act once, on the host with the mode on and on the client with it off.
+  Clipboard, both ways: text with accents, emoji and several lines, about 1 MB, and too much; pictures from the Snipping Tool, a browser, Paint and Office; cells from Excel, which stay text; a password, which is not sent; a large picture while typing.
+  Host: sound and the clipboard start after sign-in, stop at sign-out, and follow a user switch.
 
 ## Stage 2: Advanced systems
 
@@ -71,7 +71,7 @@ Works both ways. The estimated transfer time decides what happens:
 
 ### Advanced screenshot
 
-- Make Win+Shift+S in immersive mode take the screenshot on the host and put it on the client's clipboard at full quality. Done when it can be pasted on the client both as a picture and as a file. (§8) after: Sync clipboard images
+- Make Win+Shift+S in immersive mode take the screenshot on the host and put it on the client's clipboard at full quality. Done when it can be pasted on the client both as a picture and as a file. (§8)
   Use the picture that the host's Snipping Tool puts on the clipboard, sent as lossless PNG and not taken from the video.
   A path on the host means nothing on the client. So the client saves the PNG in the same temporary folder as small copied files and puts both the picture and that file on its clipboard. It then pastes into chats and documents as a picture, into folders as a file, and into a terminal as a path that works.
   Treat a picture as a screenshot only when it comes from the Snipping Tool. Other copied pictures stay ordinary pictures. Try it in the owner's usual programs, since each chooses between picture and file itself.

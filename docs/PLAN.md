@@ -74,6 +74,8 @@ Put the encoder and decoder behind traits. If Media Foundation latency is poor o
 ```text
 crates/
   protocol/   message types, shared version number, order and pace of video, host key check, shared tests
+  sound/      Opus encoding and decoding, shared by host and client
+  clipboard/  what is copied, what is sent, and pictures; also the Windows clipboard, shared by host and client
   net/        the QUIC connection, shared by host and client, tested on a simulated network
   update/     manifest, signature, version and state checks, shared by host and client
   keeper/     Windows only: the service that updates, starts and rolls back the host
@@ -193,7 +195,8 @@ The client prints basic statistics with `--stats`.
 - The client uses a small adaptive buffer (about 30-60 ms) and Opus loss concealment. Correct clock drift gradually so delay never builds up.
 - Loopback may deliver nothing during silence. Treat that as silence, not an error.
 - Keep sound within about 80 ms of video, but never delay video to wait for it.
-- Sound also keeps playing on the host's speakers. The client has its own mute and volume.
+- Sound also keeps playing on the host's speakers. The volume keys change the client computer's own volume.
+- When less than about 1 Mbps is left for video, sound drops to 48 kbps.
 - No sound is expected before sign-in. It starts automatically afterwards without reconnecting.
 
 ## 7. Input and immersive mode
@@ -201,7 +204,7 @@ The client prints basic statistics with `--stats`.
 **Keyboard**
 
 - Send physical key positions as USB HID usages (SDL scancodes) and map them to Windows scancodes on the host, including extended keys. The host's layout decides the character.
-- Volume up, volume down and mute change only the client's volume, which is what the owner hears. Play/pause, stop, next and previous go to the host.
+- Volume up, volume down and mute change only the client's volume, which is what the owner hears. Play/pause, stop, next and previous go to the host only in immersive mode.
 - Test Right Ctrl, Right Alt/AltGr, Print Screen, Pause, numpad, arrow keys and media keys.
 
 **Mouse**
@@ -235,7 +238,9 @@ Ctrl+Alt+Del cannot be captured by the client, so the host service generates it 
 
 - Sync Unicode text and images (sent as PNG) both ways, only while connected.
 - Prevent echo loops using a content hash and origin marker.
-- Limits: 1 MB of text, 20 MB per image. Check decoded image dimensions before allocating memory. Notify the user when something is too large.
+- Connecting changes neither clipboard. `--view-only` leaves the client's alone.
+- A copy that holds both text and an image is sent as text. One that holds files is not sent until files work.
+- Limits: 1 MB of text, 20 MB and 67 megapixels per image. Check decoded image dimensions before allocating memory. Notify the user when something is too large.
 - On Windows, respect clipboard markers that tell monitoring apps to ignore an item, as password managers use.
 - On Wayland, clipboard access may require focus, so also sync when the client gains focus.
 - Provide an on/off setting on the client.
