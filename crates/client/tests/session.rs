@@ -1,0 +1,368 @@
+//! Whole sessions over 127.0.0.1, with a real host connection, video of generated pictures, and
+//! SDL's dummy video driver. Events go in SDL's own queue, so no real input is made or read.
+
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use sdl3::Sdl;
+use sdl3::event::{Event, EventSender, WindowEvent};
+use sdl3::keyboard::{Keycode, Mod, Scancode};
+use sdl3::mouse::{MouseButton, MouseState};
+use sdl3::sys::mouse::SDL_CursorVisible;
+use wr_connect_client::connect::connect;
+use wr_connect_client::session::{End, Options, run};
+use wr_connect_client::stats::Report;
+use wr_connect_net::{Host, HostEvent, HostEvents};
+use wr_connect_protocol::messages::{Button, ClientControl, Cursor, Input, Key};
+
+mod common;
+use common::{ANY, clip, frame, key};
+
+/// A host that a test tells what to do.
+struct Player {
+    host: Host,
+    events: HostEvents,
+    window: EventSender,
+    /// How many pictures the client has shown.
+    shown: Receiver<u64>,
+    clip: Vec<Vec<u8>>,
+    next: u32,
+}
+
+impl Player {
+    /// The first result of `pick`. Panics after about 10 seconds without one.
+    fn wait<T>(&mut self, mut pick: impl FnMut(HostEvent) -> Option<T>) -> T {
+        let mut seconds = 0;
+        loop {
+            let event = self.events.wait().expect("the host ended");
+            seconds += u32::from(matches!(event, HostEvent::Alive));
+            assert!(seconds < 10, "it did not happen");
+            if let Some(found) = pick(event) {
+                return found;
+            }
+        }
+    }
+
+    fn send(&mut self, keyframe: bool, data: &[u8]) {
+        self.host.send_frame(frame(self.next, keyframe, 0, data));
+        self.next += 1;
+        self.wait(|event| matches!(event, HostEvent::FrameSent { .. }).then_some(()));
+    }
+
+    /// Sends these frames of the clip, slowly enough for each to be shown.
+    fn play(&mut self, frames: std::ops::Range<usize>) {
+        for index in frames {
+            let data = self.clip[index].clone();
+            self.send(index % 6 == 0, &data);
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn wait_shown(&self, count: u64) {
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            let shown = self.shown.recv_timeout(left).expect("not all were shown");
+            assert!(shown <= count, "{shown} were shown, not {count}");
+            if shown == count {
+                return;
+            }
+        }
+    }
+
+    fn push(&self, event: Event) {
+        self.window.push_event(event).unwrap();
+    }
+
+    /// The next input that is not a heartbeat.
+    fn input(&mut self) -> Input {
+        self.wait(|event| match event {
+            HostEvent::Input(Input::Heartbeat { .. }) => None,
+            HostEvent::Input(input) => Some(input),
+            _ => None,
+        })
+    }
+
+    fn expect(&mut self, wanted: Input) {
+        let input = self.input();
+        assert!(input == wanted, "another input came first");
+    }
+
+    fn wait_disconnected(&mut self) {
+        self.wait(|event| matches!(event, HostEvent::Disconnected { .. }).then_some(()));
+    }
+}
+
+struct Outcome {
+    end: End,
+    last: Report,
+    /// Whether SDL's cursor was ever hidden, which only the host asks for.
+    hidden: bool,
+}
+
+/// Runs a client against `script`.
+fn session(sdl: &Sdl, view_only: bool, script: impl FnOnce(Player) + Send + 'static) -> Outcome {
+    let (host, events) = Host::listen(ANY, key()).unwrap();
+    let address = host.address();
+    let (tell, shown) = mpsc::channel();
+    let player = Player {
+        host,
+        events,
+        window: sdl.event().unwrap().event_sender(),
+        shown,
+        clip: clip(),
+        next: 0,
+    };
+    let script = thread::spawn(move || {
+        let mut player = player;
+        player.wait(|event| matches!(event, HostEvent::Connected).then_some(()));
+        script(player);
+    });
+
+    let connected = connect(&[address], &key(), false).unwrap();
+    let mut last = None;
+    let mut total = 0;
+    let mut hidden = false;
+    let mut report = |report: Report| {
+        total += report.shown;
+        // SAFETY: it only reads SDL's state, on its thread.
+        hidden |= !unsafe { SDL_CursorVisible() };
+        // The script may be done already.
+        let _ = tell.send(total);
+        last = Some(report);
+    };
+    let options = Options {
+        view_only,
+        stats: Some((Duration::from_millis(20), &mut report)),
+    };
+    let end = run(sdl, connected, options).unwrap();
+    script.join().unwrap();
+    Outcome {
+        end,
+        last: last.unwrap(),
+        hidden,
+    }
+}
+
+/// Only the scancode counts, but SDL cannot queue an event without a keycode.
+fn key_event(scancode: Scancode, keymod: Mod, down: bool) -> Event {
+    let (timestamp, window_id, keycode, scancode) = (0, 0, Some(Keycode::A), Some(scancode));
+    let (repeat, which, raw) = (false, 0, 0);
+    match down {
+        true => Event::KeyDown {
+            timestamp,
+            window_id,
+            keycode,
+            scancode,
+            keymod,
+            repeat,
+            which,
+            raw,
+        },
+        false => Event::KeyUp {
+            timestamp,
+            window_id,
+            keycode,
+            scancode,
+            keymod,
+            repeat,
+            which,
+            raw,
+        },
+    }
+}
+
+fn press(scancode: Scancode) -> Event {
+    key_event(scancode, Mod::NOMOD, true)
+}
+
+fn mouse_move(x: f32, y: f32) -> Event {
+    Event::MouseMotion {
+        timestamp: 0,
+        window_id: 0,
+        which: 0,
+        mousestate: MouseState::from_sdl_state(0),
+        x,
+        y,
+        xrel: 0.0,
+        yrel: 0.0,
+    }
+}
+
+fn click(x: f32, y: f32) -> Event {
+    Event::MouseButtonDown {
+        timestamp: 0,
+        window_id: 0,
+        which: 0,
+        mouse_btn: MouseButton::Left,
+        clicks: 1,
+        x,
+        y,
+    }
+}
+
+fn focus(win_event: WindowEvent) -> Event {
+    Event::Window {
+        timestamp: 0,
+        window_id: 0,
+        win_event,
+    }
+}
+
+const QUIT: Event = Event::Quit { timestamp: 0 };
+const A: Key = Key::Board(4);
+const B: Key = Key::Board(5);
+
+fn down(key: Key) -> Input {
+    Input::Key { key, down: true }
+}
+
+fn pictures_and_input(sdl: &Sdl) {
+    let outcome = session(sdl, false, |mut player| {
+        player.play(0..12);
+        player.wait_shown(12);
+
+        player.push(press(Scancode::A));
+        player.push(click(0.0, 0.0));
+        player.push(mouse_move(1280.0, 720.0));
+        player.push(key_event(Scancode::A, Mod::NOMOD, false));
+        player.push(press(Scancode::B));
+        player.expect(down(A));
+        player.expect(Input::MouseMove { x: 0, y: 0 });
+        player.expect(Input::Button {
+            button: Button::Left,
+            down: true,
+        });
+        player.expect(Input::MouseMove { x: 65535, y: 65535 });
+        player.expect(Input::Key {
+            key: A,
+            down: false,
+        });
+        player.expect(down(B));
+        // Heartbeats name what is held.
+        player.wait(|event| match event {
+            HostEvent::Input(Input::Heartbeat { keys, buttons }) => {
+                (keys == [B] && buttons == [Button::Left]).then_some(())
+            }
+            _ => None,
+        });
+
+        player.push(focus(WindowEvent::FocusLost));
+        player.expect(Input::ReleaseAll);
+        player.push(press(Scancode::A));
+        player.push(focus(WindowEvent::FocusGained));
+        // Alt+F4 only closes this window.
+        player.push(key_event(Scancode::F4, Mod::LALTMOD, true));
+        player.push(press(Scancode::B));
+        player.expect(down(B));
+
+        // Closing with a key held.
+        player.push(QUIT);
+        player.expect(Input::ReleaseAll);
+        player.wait_disconnected();
+    });
+    assert_eq!(outcome.end, End::Closed);
+    assert_eq!(outcome.last.skipped, 0);
+}
+
+fn a_damaged_frame(sdl: &Sdl) {
+    let outcome = session(sdl, false, |mut player| {
+        player.play(0..2);
+        player.wait_shown(2);
+        // Past the time in which the host ignores requests, so the first one gets through.
+        thread::sleep(Duration::from_millis(220));
+        let half = player.clip[2].len() / 2;
+        let damaged = player.clip[2][..half].to_vec();
+        player.send(false, &damaged);
+        player.wait(|event| {
+            let request = HostEvent::Control(ClientControl::KeyframeRequest);
+            (std::mem::discriminant(&event) == std::mem::discriminant(&request)).then_some(())
+        });
+        // Useless without the damaged one.
+        player.play(3..6);
+        player.play(6..12);
+        player.wait_shown(8);
+
+        // It asks every 250 ms until the keyframe comes, and then no more.
+        let mut quiet = 0;
+        player.wait(|event| {
+            assert!(!matches!(event, HostEvent::Control(_)), "it asked again");
+            quiet += u32::from(matches!(event, HostEvent::Alive));
+            (quiet == 2).then_some(())
+        });
+        player.push(QUIT);
+        player.wait_disconnected();
+    });
+    assert_eq!(outcome.last.skipped, 4);
+}
+
+fn view_only(sdl: &Sdl) {
+    let outcome = session(sdl, true, |mut player| {
+        player.play(0..1);
+        player.wait_shown(1);
+        for event in [
+            press(Scancode::A),
+            click(640.0, 360.0),
+            mouse_move(600.0, 300.0),
+            focus(WindowEvent::FocusLost),
+            focus(WindowEvent::FocusGained),
+        ] {
+            player.push(event);
+        }
+        // Longer than two heartbeats.
+        thread::sleep(Duration::from_millis(600));
+        player.push(press(Scancode::B));
+        player.push(QUIT);
+        player.wait(|event| {
+            assert!(!matches!(event, HostEvent::Input(_)), "it sent input");
+            matches!(event, HostEvent::Disconnected { .. }).then_some(())
+        });
+    });
+    assert_eq!(outcome.end, End::Closed);
+}
+
+fn taken_over(sdl: &Sdl) {
+    let outcome = session(sdl, false, |mut player| {
+        player.play(0..1);
+        let second = connect(&[player.host.address()], &key(), true).unwrap();
+        // The first one is gone, and does not come back.
+        player.wait_disconnected();
+        player.wait(|event| matches!(event, HostEvent::Connected).then_some(()));
+        thread::sleep(Duration::from_millis(300));
+        drop(second);
+        player.wait_disconnected();
+    });
+    assert_eq!(outcome.end, End::TakenOver);
+}
+
+fn the_host_stops(sdl: &Sdl) {
+    let outcome = session(sdl, false, |mut player| {
+        player.play(0..3);
+        player.wait_shown(3);
+        // The cursor and the host's times arrive too.
+        player.push(mouse_move(640.0, 360.0));
+        player.host.send_cursor(Cursor::Place(None));
+        player.host.send_stats(4_000);
+        thread::sleep(Duration::from_millis(300));
+    });
+    let End::Lost(why) = outcome.end else {
+        panic!("it ended in another way");
+    };
+    assert_eq!(why, "The other computer ended the connection.");
+    assert_eq!(outcome.last.encoding, Some(Duration::from_millis(4)));
+    assert!(outcome.hidden);
+}
+
+// One test, because SDL must stay on the thread that started it.
+#[test]
+fn sessions() {
+    sdl3::hint::set("SDL_VIDEO_DRIVER", "dummy");
+    sdl3::hint::set("SDL_RENDER_DRIVER", "software");
+    let sdl = sdl3::init().unwrap();
+    pictures_and_input(&sdl);
+    a_damaged_frame(&sdl);
+    view_only(&sdl);
+    taken_over(&sdl);
+    the_host_stops(&sdl);
+}

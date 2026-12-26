@@ -1,0 +1,113 @@
+//! What the words on the command line ask for.
+//!
+//! No error repeats a word, because it could be the host key, typed in the wrong place.
+
+use std::ffi::OsString;
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+
+/// The same as in the host's `config.rs`, which Linux clients cannot use.
+pub const DEFAULT_PORT: u16 = 47850;
+
+pub const HELP: &str = "\
+wr-connect-client <host> [options]
+<host> is the host's IP address or name, with :port if it is not 47850.
+  --key <file>  the file with the host key, if it is not in the usual place
+  --take-over   disconnect another computer that is connected
+  --view-only   send no keyboard or mouse input
+  --stats       show statistics every 5 seconds
+  --help        show this
+Exit codes: 0 window closed, 1 could not start or connect, 2 unknown words,
+3 connection lost, 4 another computer took over.";
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Command {
+    Help,
+    Connect(Wanted),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Wanted {
+    /// A name or an IP address.
+    pub host: String,
+    pub port: u16,
+    pub key_file: Option<PathBuf>,
+    pub take_over: bool,
+    pub view_only: bool,
+    pub stats: bool,
+}
+
+pub fn parse(words: impl IntoIterator<Item = OsString>) -> Result<Command, String> {
+    let mut words = words.into_iter();
+    let (mut host, mut key_file) = (None, None);
+    let (mut take_over, mut view_only, mut stats) = (false, false, false);
+    while let Some(word) = words.next() {
+        match word.to_str() {
+            Some("--help" | "-h" | "/?") => return Ok(Command::Help),
+            Some("--take-over") => take_over = true,
+            Some("--view-only") => view_only = true,
+            Some("--stats") => stats = true,
+            Some("--key") => {
+                let file = words.next().ok_or("\"--key\" needs a file after it.")?;
+                if file.to_str().is_some_and(is_key) {
+                    return Err(NOT_THE_KEY.into());
+                }
+                key_file = Some(file.into());
+            }
+            Some(word) if !word.starts_with('-') && host.is_none() => host = Some(address(word)?),
+            _ => {
+                return Err(
+                    "There is a word that is not an option, or more than one host. Put quotes \
+                     around a file name with spaces."
+                        .into(),
+                );
+            }
+        }
+    }
+    let (host, port) = host.ok_or("Which host? Give its IP address or name.")?;
+    Ok(Command::Connect(Wanted {
+        host,
+        port,
+        key_file,
+        take_over,
+        view_only,
+        stats,
+    }))
+}
+
+const NOT_THE_KEY: &str = "Do not type the host key here, where other programs can see it. Put it \
+                           in a file, and give the file's name after \"--key\".";
+
+/// Also true for a key with a mistake in it.
+fn is_key(word: &str) -> bool {
+    let digits = word.chars().filter(char::is_ascii_hexdigit).count();
+    let others = |c: char| c.is_ascii_hexdigit() || c.is_whitespace() || c == '-';
+    digits >= 32 && word.chars().all(others)
+}
+
+/// The name or IP address, and the port.
+fn address(word: &str) -> Result<(String, u16), String> {
+    // Looking it up would send it to other computers.
+    if is_key(word) {
+        return Err(NOT_THE_KEY.into());
+    }
+    // An IPv6 address without a port has colons too.
+    let bare = word.strip_prefix('[').and_then(|w| w.strip_suffix(']'));
+    if let Ok(ip) = bare.unwrap_or(word).parse::<IpAddr>() {
+        return Ok((ip.to_string(), DEFAULT_PORT));
+    }
+    if let Ok(address) = word.parse::<SocketAddr>()
+        && address.port() > 0
+    {
+        return Ok((address.ip().to_string(), address.port()));
+    }
+    let (name, port) = match word.split_once(':') {
+        None => (word, Some(DEFAULT_PORT)),
+        Some((name, port)) => (name, port.parse().ok().filter(|port| *port > 0)),
+    };
+    let good = |c: char| c.is_alphanumeric() || matches!(c, '-' | '.' | '_');
+    match port {
+        Some(port) if !name.is_empty() && name.chars().all(good) => Ok((name.into(), port)),
+        _ => Err("The host must be an IP address or a name, with :port after it if needed.".into()),
+    }
+}

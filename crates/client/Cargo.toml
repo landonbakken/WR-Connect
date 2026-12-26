@@ -17,6 +17,7 @@ test = false
 [dependencies]
 # Exact, because its interface changes between small versions.
 sdl3 = "=0.24.0"
+wr-connect-net = { path = "../net" }
 wr-connect-protocol = { path = "../protocol" }
 wr-connect-update.workspace = true
 

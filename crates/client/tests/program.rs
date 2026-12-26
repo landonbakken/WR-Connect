@@ -1,0 +1,64 @@
+//! The program itself: its exit codes and what it prints. SDL's dummy video driver keeps its
+//! window off the screen.
+
+use std::fs;
+use std::process::{Command, Output};
+use std::thread;
+use std::time::Duration;
+
+use wr_connect_net::{Host, HostEvent};
+
+mod common;
+use common::{ANY, clip, frame, key};
+
+fn run(words: &[&str]) -> Output {
+    let program = env!("CARGO_BIN_EXE_wr-connect-client");
+    let mut command = Command::new(program);
+    command.args(words);
+    command.env("SDL_VIDEO_DRIVER", "dummy");
+    command.env("SDL_RENDER_DRIVER", "software");
+    command.output().unwrap()
+}
+
+fn text(output: &Output) -> String {
+    let (out, err) = (&output.stdout, &output.stderr);
+    String::from_utf8([&out[..], err].concat()).unwrap()
+}
+
+#[test]
+fn exit_codes_and_what_is_printed() {
+    assert_eq!(run(&["--help"]).status.code(), Some(0));
+    assert_eq!(run(&[]).status.code(), Some(2));
+    let missing = run(&["127.0.0.1", "--key", "no-such-file"]);
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(text(&missing).contains("There is no host key"));
+
+    let name = format!("wr-connect-program-{}.key", std::process::id());
+    let path = std::env::temp_dir().join(name);
+    fs::write(&path, key().to_text()).unwrap();
+    let (host, mut events) = Host::listen(ANY, key()).unwrap();
+    let address = host.address().to_string();
+    // Shows one picture, then stops.
+    let host = thread::spawn(move || {
+        while let Some(event) = events.wait() {
+            match event {
+                HostEvent::Connected => host.send_frame(frame(0, true, 0, &clip()[0])),
+                HostEvent::FrameSent { .. } => break,
+                _ => {}
+            }
+        }
+        thread::sleep(Duration::from_millis(500));
+    });
+    let key_file = path.to_str().unwrap();
+    let lost = run(&[&address, "--key", key_file, "--stats", "--view-only"]);
+    host.join().unwrap();
+    let left = fs::read_to_string(&path);
+    fs::remove_file(&path).unwrap();
+    assert!(left.unwrap() == key().to_text());
+
+    let text = text(&lost);
+    assert_eq!(lost.status.code(), Some(3), "{text}");
+    assert!(text.contains("pictures a second"), "{text}");
+    assert!(text.contains("The connection to the host ended."), "{text}");
+    assert!(!text.contains(&address) && !text.contains(&key().to_text()[..8]));
+}

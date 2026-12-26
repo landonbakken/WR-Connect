@@ -1,5 +1,56 @@
-//! The client program.
+//! The client program. It is started from a command line until it has a window of its own to
+//! connect from.
 
-fn main() {
-    println!("{}", wr_connect_update::title("client"));
+use std::process::ExitCode;
+use std::time::Duration;
+
+use wr_connect_client::args::{self, Command, HELP, Wanted};
+use wr_connect_client::connect::{connect, default_key_file, find, read_key};
+use wr_connect_client::session::{self, End, Options};
+use wr_connect_client::stats::Report;
+
+const STATS_EVERY: Duration = Duration::from_secs(5);
+
+fn main() -> ExitCode {
+    let wanted = match args::parse(std::env::args_os().skip(1)) {
+        Ok(Command::Connect(wanted)) => wanted,
+        Ok(Command::Help) => {
+            println!("{}\n\n{HELP}", wr_connect_update::title("client"));
+            return ExitCode::SUCCESS;
+        }
+        Err(why) => {
+            eprintln!("{why}\n\n{HELP}");
+            return ExitCode::from(2);
+        }
+    };
+    let (text, code) = match run(wanted) {
+        Ok(End::Closed) => return ExitCode::SUCCESS,
+        Ok(End::Lost(why)) => (format!("The connection to the host ended. {why}"), 3),
+        Ok(End::TakenOver) => (
+            "Another computer took over the host, so this one was disconnected.".into(),
+            4,
+        ),
+        Err(why) => (why, 1),
+    };
+    eprintln!("{text}");
+    ExitCode::from(code)
+}
+
+fn run(wanted: Wanted) -> Result<End, String> {
+    let key = read_key(&match wanted.key_file {
+        Some(file) => file,
+        None => default_key_file()?,
+    })?;
+    eprintln!("Connecting...");
+    let addresses = find(&wanted.host, wanted.port)?;
+    let connected = connect(&addresses, &key, wanted.take_over)?;
+    eprintln!("Connected. Close the window to disconnect.");
+
+    let sdl = sdl3::init().map_err(|e| format!("Could not start the display: {e}"))?;
+    let mut print = |report: Report| eprintln!("{report}");
+    let options = Options {
+        view_only: wanted.view_only,
+        stats: wanted.stats.then_some((STATS_EVERY, &mut print)),
+    };
+    session::run(&sdl, connected, options)
 }

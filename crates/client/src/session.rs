@@ -1,0 +1,258 @@
+//! One connection from start to end: the window, and the threads that feed it.
+//!
+//! | Thread | Does |
+//! |---|---|
+//! | the caller's, which must be the main one | shows pictures, sends keyboard and mouse input |
+//! | video | waits for frames and decodes them |
+//! | events | waits for the cursor, the host's statistics and the end |
+
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use sdl3::Sdl;
+use sdl3::event::{Event, WindowEvent};
+use sdl3::keyboard::{Mod, Scancode};
+use wr_connect_net::{Client, ClientEvent, ClientEvents, Connected, Ended, Video};
+use wr_connect_protocol::messages::InputQueue;
+
+use crate::cursor::CursorSender;
+use crate::decode::{Decoder, SoftwareDecoder};
+use crate::input::Controls;
+use crate::stats::{Report, Stats};
+use crate::window::{PictureSender, Window};
+
+/// How long the decoder may be busy without once catching up.
+const BUSY: Duration = Duration::from_millis(300);
+/// A frame that took this long to come was not waiting for the decoder.
+const WAITED: Duration = Duration::from_millis(1);
+/// The longest that closing waits for the last input to be sent.
+const LAST_INPUT: Duration = Duration::from_millis(300);
+
+pub struct Options<'a> {
+    /// Send no input at all.
+    pub view_only: bool,
+    /// How often to report statistics, and to whom. There is a last report at the end.
+    pub stats: Option<(Duration, &'a mut dyn FnMut(Report))>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum End {
+    /// The user closed the window.
+    Closed,
+    /// Do not connect again unless the user asks for it.
+    TakenOver,
+    /// Why, in plain English.
+    Lost(String),
+}
+
+/// Shows the host in a window until either side ends it. Must be called on the main thread.
+pub fn run(sdl: &Sdl, connected: Connected, mut options: Options) -> Result<End, String> {
+    let Connected {
+        client,
+        video,
+        events,
+    } = connected;
+    let decoder = SoftwareDecoder::new()?;
+    let title = match options.view_only {
+        true => "WR-Connect (view only)",
+        false => "WR-Connect",
+    };
+    let waiting = format!("{title} - waiting for the first picture");
+    let (mut window, pictures) = Window::open(sdl, &waiting, 1280, 720)?;
+    let cursors = window.cursor_sender();
+    let stats = &Stats::new(Instant::now());
+    let (tell, ended) = mpsc::channel();
+    thread::scope(|scope| {
+        scope.spawn(move || decode_frames(video, decoder, pictures, stats));
+        scope.spawn(move || read_events(events, &cursors, stats, &tell));
+        let end = show(&mut window, title, &client, &ended, stats, &mut options);
+        if let Some((_, report)) = options.stats {
+            report(stats.report(Instant::now(), window.shown()));
+        }
+        // Says goodbye, which also ends both threads.
+        drop(client);
+        end
+    })
+}
+
+/// Decodes until the connection is over. After a frame that cannot be decoded, or when the
+/// decoder cannot keep up, it skips to the next keyframe, and the last picture stays.
+pub fn decode_frames(
+    mut video: Video,
+    mut decoder: impl Decoder,
+    mut pictures: PictureSender,
+    stats: &Stats,
+) {
+    let mut backlog = Backlog::new(Instant::now());
+    let mut skipping = false;
+    let mut problem = String::new();
+    loop {
+        let asked = Instant::now();
+        let Some(frame) = video.wait() else { return };
+        let arrived = Instant::now();
+        stats.arrived(&frame);
+        if frame.info.keyframe {
+            skipping = false;
+            backlog = Backlog::new(arrived);
+        } else if !skipping && backlog.too_long(asked, arrived) {
+            skipping = true;
+            video.request_keyframe();
+        }
+        if skipping {
+            continue;
+        }
+        match decoder.decode(&frame.data) {
+            Ok(picture) => {
+                let decoded = Instant::now();
+                pictures.send(&picture);
+                stats.decoded(frame.info.captured_us, arrived, decoded, Instant::now());
+            }
+            Err(why) => {
+                skipping = true;
+                video.request_keyframe();
+                // Once, because an unsuitable video fails again at every keyframe.
+                if why != problem {
+                    eprintln!("{why}");
+                    problem = why;
+                }
+            }
+        }
+    }
+}
+
+/// Notices when frames keep waiting for the decoder. Decoding every one of them would show each
+/// picture later than the one before, so it is better to skip some.
+pub struct Backlog {
+    since: Instant,
+}
+
+impl Backlog {
+    pub fn new(now: Instant) -> Self {
+        Self { since: now }
+    }
+
+    /// The decoder asked for a frame and got it at these times.
+    pub fn too_long(&mut self, asked: Instant, got: Instant) -> bool {
+        if got - asked >= WAITED {
+            self.since = got;
+        }
+        got - self.since > BUSY
+    }
+}
+
+fn read_events(
+    mut events: ClientEvents,
+    cursors: &CursorSender,
+    stats: &Stats,
+    tell: &Sender<End>,
+) {
+    while let Some(event) = events.wait() {
+        match event {
+            ClientEvent::Cursor(cursor) => cursors.send(&cursor),
+            ClientEvent::Stats { encode_us } => {
+                stats.encoding(Duration::from_micros(encode_us.into()));
+            }
+            ClientEvent::Heartbeat { .. } => {}
+            ClientEvent::Ended(ended) => {
+                // An error means that the window is closing anyway.
+                let _ = tell.send(match ended {
+                    Ended::TakenOver => End::TakenOver,
+                    Ended::Lost(why) => End::Lost(why),
+                });
+            }
+        }
+    }
+}
+
+fn show(
+    window: &mut Window,
+    title: &str,
+    client: &Client,
+    ended: &Receiver<End>,
+    stats: &Stats,
+    options: &mut Options,
+) -> Result<End, String> {
+    let view_only = options.view_only;
+    // The only way that input leaves this computer.
+    let send = |queue: &mut InputQueue| {
+        while let Some(input) = queue.pop() {
+            if !view_only {
+                client.input(input);
+            }
+        }
+    };
+    let mut now = Instant::now();
+    let mut controls = Controls::new(now);
+    let mut queue = InputQueue::default();
+    let mut waiting = true;
+    let mut reported = now;
+    let end = loop {
+        match ended.try_recv() {
+            // There is nobody left to send a release to.
+            Ok(end) => return Ok(end),
+            Err(TryRecvError::Disconnected) => {
+                return Ok(End::Lost("The connection stopped working.".into()));
+            }
+            Err(TryRecvError::Empty) => {}
+        }
+        if now >= controls.next_heartbeat() {
+            controls.tick(now, &mut queue);
+            stats.round_trip(client.round_trip());
+        }
+        send(&mut queue);
+        if let Some((every, report)) = &mut options.stats
+            && now - reported >= *every
+        {
+            reported = now;
+            report(stats.report(now, window.shown()));
+        }
+
+        let event = window.wait(controls.next_heartbeat().saturating_duration_since(now));
+        now = Instant::now();
+        if waiting && window.shown() > 0 {
+            waiting = false;
+            // Only the title would be wrong.
+            let _ = window.sdl_window().set_title(title);
+        }
+        match event {
+            Ok(None) => {}
+            Ok(Some(event)) if closes(&event) => break Ok(End::Closed),
+            Ok(Some(event)) if is_alt_f4(&event) => {}
+            Ok(Some(event)) => controls.event(&event, window.letterbox(), &mut queue),
+            Err(why) => break Err(why),
+        }
+    };
+    controls.release_all(&mut queue);
+    send(&mut queue);
+    if !view_only {
+        // Closing the connection throws away whatever has not arrived yet.
+        let time = client.round_trip() * 2 + Duration::from_millis(50);
+        thread::sleep(time.min(LAST_INPUT));
+    }
+    end
+}
+
+fn closes(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Quit { .. }
+            | Event::Window {
+                win_event: WindowEvent::CloseRequested,
+                ..
+            }
+    )
+}
+
+/// SDL closes this window for it, but also reports the key. The host must not get that, or it
+/// would close a program there too.
+fn is_alt_f4(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::KeyDown {
+            scancode: Some(Scancode::F4),
+            keymod,
+            ..
+        } if keymod.intersects(Mod::LALTMOD | Mod::RALTMOD)
+    )
+}
