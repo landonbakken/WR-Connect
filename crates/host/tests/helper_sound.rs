@@ -142,7 +142,7 @@ fn a_device_that_hangs_does_not_hold_up_the_helper() {
     let (mut to_helper, from_main) = pair().unwrap();
     let (to_main, mut from_helper) = pair().unwrap();
     let work = spawn(move || {
-        helper::serve(from_main, to_main, |orders, mut say| {
+        helper::serve(from_main, to_main, |orders, mut say, _pulse| {
             assert!(matches!(
                 orders.recv(),
                 Ok(MainToHelper::Begin { sound_kbps: 128 })

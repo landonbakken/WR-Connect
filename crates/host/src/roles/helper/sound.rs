@@ -14,6 +14,7 @@ use wr_connect_sound::{Encoder, Samples};
 use wr_connect_update::Outcome;
 
 use super::loopback::{Devices, Loopback};
+use super::pulse::Pulse;
 use crate::link::messages::{HelperToMain, MainToHelper};
 use crate::video::now_us;
 
@@ -30,15 +31,20 @@ const QUIETEST: f32 = 1.0 / 65536.0;
 const SAY_SILENT_EVERY_US: u64 = 100_000;
 
 /// Until `orders` ends. `tell` must not wait.
-pub fn run(orders: Receiver<MainToHelper>, mut tell: impl FnMut(HelperToMain)) {
+pub fn run(orders: Receiver<MainToHelper>, mut tell: impl FnMut(HelperToMain), pulse: Pulse) {
     // A game may keep every processor busy. If this fails, sound only has more gaps then.
     // SAFETY: the handle always means this thread.
     let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
-    while let Ok(order) = orders.recv() {
+    loop {
+        pulse.rest();
+        let Ok(order) = orders.recv() else {
+            return;
+        };
+        pulse.beat();
         let mut order = Some(order);
         while let Some(MainToHelper::Begin { sound_kbps }) = order {
             let mut problem = Problem::default();
-            order = match capture(&orders, sound_kbps, &mut problem, &mut tell) {
+            order = match capture(&orders, sound_kbps, &mut problem, &mut tell, &pulse) {
                 Ok(next) => next,
                 Err(why) => {
                     problem.say(why, &mut tell);
@@ -71,12 +77,14 @@ fn capture(
     kbps: u32,
     problem: &mut Problem,
     tell: &mut impl FnMut(HelperToMain),
+    pulse: &Pulse,
 ) -> Outcome<Option<MainToHelper>> {
     let mut packer = Packer::new(kbps, now_us())?;
     let devices = Devices::new()?;
     let mut device: Option<Loopback> = None;
     let mut look_at = Instant::now();
     loop {
+        pulse.beat();
         match orders.try_recv() {
             Ok(MainToHelper::SoundBitrate { kbps }) => packer.set_kbps(kbps)?,
             Ok(order) => return Ok(Some(order)),

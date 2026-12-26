@@ -425,9 +425,16 @@ impl Rate {
         self.owed_at = now;
     }
 
-    /// Bytes in this time, of everything.
+    /// Bytes in this time, of everything. With sound that is never less than the least video and the
+    /// sound, which are sent whatever the target is. It is not raised to that for good, or each
+    /// start of sound could leave a slow link with more video than before.
     fn carries(&self, time: Duration) -> f64 {
-        self.target / 8.0 * time.as_secs_f64()
+        let least = if self.sound > 0.0 {
+            LEAST + self.sound
+        } else {
+            0.0
+        };
+        self.target.max(least) / 8.0 * time.as_secs_f64()
     }
 
     /// Whether everything that is wanted gets through.

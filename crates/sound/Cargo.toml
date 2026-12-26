@@ -10,7 +10,8 @@ workspace = true
 
 [dependencies]
 # The reference encoder and decoder, version 1.3.1, translated to Rust. So there is no C library to
-# build or to ship, on Windows or Linux. Its known mistake is in SILK, the part for speech, which
-# the settings here never use.
+# build or to ship, on Windows or Linux. There is an open bug report about how SILK, the part for
+# speech, hides lost packets. The encoder's settings never use SILK, and the decoder refuses a packet
+# that would, because it goes by what each packet says.
 unsafe-libopus = "0.2.0"
 wr-connect-protocol = { path = "../protocol" }

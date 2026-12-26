@@ -15,6 +15,7 @@ use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
 };
 use wr_connect_host::link::messages::{HelperToMain, MainToHelper};
+use wr_connect_host::roles::helper::pulse::Pulse;
 use wr_connect_host::roles::helper::sound;
 use wr_connect_host::video::now_us;
 use wr_connect_protocol::sound::FULL_KBPS;
@@ -80,9 +81,10 @@ fn a_tone_is_captured() {
     let (orders, for_sound) = mpsc::channel();
     let (tell, told) = mpsc::channel();
     let work = spawn(move || {
-        sound::run(for_sound, move |message| {
+        let tell = move |message| {
             let _ = tell.send((now_us(), message));
-        });
+        };
+        sound::run(for_sound, tell, Pulse::default());
     });
     let sound_kbps = FULL_KBPS;
     orders.send(MainToHelper::Begin { sound_kbps }).unwrap();

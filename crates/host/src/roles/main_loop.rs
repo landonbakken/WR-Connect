@@ -53,6 +53,9 @@ pub const ASK_AGAIN_AFTER: Duration = Duration::from_secs(3);
 pub const MOST_SOUND: u32 = 150;
 /// The most different things in that time that roles can put in the log.
 const MOST_SAID: usize = 50;
+/// The same for the user helper alone. It runs as an ordinary user, so another program could make it
+/// say anything, which must not leave no room for the others, such as for a wrong host key.
+pub const MOST_HELPER_SAID: usize = 5;
 
 /// Something that happened. `run` is the number that came with the start of that process.
 pub enum Event {
@@ -138,6 +141,8 @@ pub struct MainLoop {
     last_event: Instant,
     /// What roles said not long ago, and when.
     said: Vec<(String, Instant)>,
+    /// The same for the problems of the user helper.
+    helper_said: Vec<(String, Instant)>,
     /// What clients asked of the keeper not long ago, and when.
     asked: Vec<(ToKeeper, Instant)>,
     stopping: bool,
@@ -210,6 +215,7 @@ impl MainLoop {
             told: None,
             last_event: now,
             said: Vec::new(),
+            helper_said: Vec::new(),
             asked: Vec::new(),
             stopping: false,
             exited: false,
@@ -310,6 +316,7 @@ impl MainLoop {
                 });
                 // Whatever is wrong matters for this client too.
                 self.said.clear();
+                self.helper_said.clear();
                 self.log("A client connected.".into());
                 self.report(now);
                 self.begin();
@@ -365,7 +372,12 @@ impl MainLoop {
     fn heard_helper(&mut self, message: HelperToMain, now: Instant) {
         match message {
             HelperToMain::Alive => self.helper.alive(now, &mut self.actions),
-            HelperToMain::Problem(text) => self.say(format!("User helper: {text}"), now),
+            HelperToMain::Problem(text) => {
+                let text = format!("User helper: {text}");
+                if is_news(&mut self.helper_said, MOST_HELPER_SAID, &text, now) {
+                    self.log(text);
+                }
+            }
             HelperToMain::Sound(packet) => self.sound(packet, now),
         }
     }
@@ -497,10 +509,7 @@ impl MainLoop {
     /// Logs what a role said, unless it was said not long ago. So a role that keeps failing, or a
     /// stranger who keeps trying, does not push everything else out of the log.
     fn say(&mut self, text: String, now: Instant) {
-        self.said
-            .retain(|(_, at)| now.saturating_duration_since(*at) < SAY_AGAIN_AFTER);
-        if self.said.len() < MOST_SAID && self.said.iter().all(|(said, _)| *said != text) {
-            self.said.push((text.clone(), now));
+        if is_news(&mut self.said, MOST_SAID, &text, now) {
             self.log(text);
         }
     }
@@ -591,6 +600,16 @@ impl MainLoop {
             self.actions.push(Action::Exit);
         }
     }
+}
+
+/// Whether to log this, which then counts towards `most`.
+fn is_news(said: &mut Vec<(String, Instant)>, most: usize, text: &str, now: Instant) -> bool {
+    said.retain(|(_, at)| now.saturating_duration_since(*at) < SAY_AGAIN_AFTER);
+    let news = said.len() < most && said.iter().all(|(said, _)| said != text);
+    if news {
+        said.push((text.into(), now));
+    }
+    news
 }
 
 /// One of the other processes. It runs at a place: an address or a session.

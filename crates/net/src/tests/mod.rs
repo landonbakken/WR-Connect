@@ -2,6 +2,8 @@
 //! the parts of the connection to play a faulty or hostile computer.
 
 mod checks;
+mod datagrams;
+mod floor;
 mod hostile;
 mod leftovers;
 mod link;
