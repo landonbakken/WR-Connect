@@ -242,7 +242,7 @@ fn sdl_events_are_understood() {
         moved(PICTURE),
         Input::Scroll { x: 120, y: 120 },
         moved(PICTURE),
-        Input::Scroll { x: -120, y: -120 },
+        Input::Scroll { x: 120, y: 120 },
         Input::ReleaseAll,
     ];
     assert!(drain(&mut queue) == expected);

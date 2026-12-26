@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use sdl3::event::{Event, WindowEvent};
 use sdl3::keyboard::Scancode;
-use sdl3::mouse::{MouseButton, MouseWheelDirection};
+use sdl3::mouse::MouseButton;
 use wr_connect_protocol::messages::{
     Button, FIRST_KEY, Input, InputQueue, Key, LAST_KEY, MAX_HELD_KEYS, MAX_SCROLL,
 };
@@ -113,17 +113,13 @@ impl Controls {
             Event::MouseWheel {
                 x,
                 y,
-                direction,
                 mouse_x,
                 mouse_y,
                 ..
             } => {
-                // SDL gives a flipped wheel's amounts backwards.
-                let sign = match direction {
-                    MouseWheelDirection::Flipped => -1.0,
-                    _ => 1.0,
-                };
-                self.scroll((x * sign, y * sign), (mouse_x, mouse_y), map, queue);
+                // Already in the direction that this computer is set to scroll ("natural" or not),
+                // so the host scrolls the way everything else here does.
+                self.scroll((x, y), (mouse_x, mouse_y), map, queue);
             }
             Event::Window {
                 win_event: WindowEvent::FocusLost,
