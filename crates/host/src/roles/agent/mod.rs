@@ -123,7 +123,7 @@ where
 
     let first = parts.recv().map_err(|_| "The agent did not start.")?;
     let mut ended = vec![first];
-    let mut finish = |part, to: &SyncSender<MainToAgent>, limit| {
+    let mut finish = |part, to: &SyncSender<MainToAgent>, limit: Duration| {
         let end = Instant::now() + limit;
         // A full queue may still empty itself in time.
         while let Err(TrySendError::Full(_)) = to.try_send(MainToAgent::Stop)
