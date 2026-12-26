@@ -1,9 +1,9 @@
 [workspace]
 resolver = "3"
-members = ["crates/client", "crates/host", "crates/keeper", "crates/protocol", "crates/release", "crates/update", "crates/winproc"]
+members = ["crates/client", "crates/host", "crates/keeper", "crates/net", "crates/protocol", "crates/release", "crates/update", "crates/winproc"]
 # Everything except the client, which does not build until its libraries are fetched.
 # `--workspace` includes it.
-default-members = ["crates/host", "crates/keeper", "crates/protocol", "crates/release", "crates/update", "crates/winproc"]
+default-members = ["crates/host", "crates/keeper", "crates/net", "crates/protocol", "crates/release", "crates/update", "crates/winproc"]
 # The M0 proof is a separate throwaway program with its own Cargo.lock.
 exclude = ["proof"]
 
