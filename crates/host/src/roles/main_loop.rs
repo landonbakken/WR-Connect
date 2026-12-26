@@ -41,6 +41,9 @@ pub const FIRST_BITRATE_KBPS: u32 = 15_000;
 pub const COUNT_EVERY: Duration = Duration::from_secs(60);
 /// A role that says the same thing again is not logged before this has passed.
 pub const SAY_AGAIN_AFTER: Duration = Duration::from_secs(600);
+/// The keeper hears the same request of a client again only after this. Until then it has just begun
+/// to check, or keeps the first request for later, so nothing is lost.
+pub const ASK_AGAIN_AFTER: Duration = Duration::from_secs(3);
 /// The most different things in that time that roles can put in the log.
 const MOST_SAID: usize = 50;
 
@@ -109,6 +112,8 @@ pub struct MainLoop {
     last_event: Instant,
     /// What roles said not long ago, and when.
     said: Vec<(String, Instant)>,
+    /// What clients asked of the keeper not long ago, and when.
+    asked: Vec<(ToKeeper, Instant)>,
     stopping: bool,
     exited: bool,
     actions: Vec<Action>,
@@ -174,6 +179,7 @@ impl MainLoop {
             told: None,
             last_event: now,
             said: Vec::new(),
+            asked: Vec::new(),
             stopping: false,
             exited: false,
             actions: Vec::new(),
@@ -240,8 +246,8 @@ impl MainLoop {
             NetworkToMain::Alive => self.network.alive(now, &mut self.actions),
             NetworkToMain::Listening => self.say("Clients can connect.".into(), now),
             NetworkToMain::Problem(text) => self.say(format!("Network process: {text}"), now),
-            NetworkToMain::Check => self.actions.push(Action::Keeper(ToKeeper::Check)),
-            NetworkToMain::Retry => self.actions.push(Action::Keeper(ToKeeper::Retry)),
+            NetworkToMain::Check => self.ask(ToKeeper::Check, now),
+            NetworkToMain::Retry => self.ask(ToKeeper::Retry, now),
             NetworkToMain::Connected => {
                 self.end_session(now);
                 self.session = Some(Session {
@@ -373,6 +379,15 @@ impl MainLoop {
         } else {
             ToKeeper::Alive
         }));
+    }
+
+    fn ask(&mut self, word: ToKeeper, now: Instant) {
+        self.asked
+            .retain(|(_, at)| now.saturating_duration_since(*at) < ASK_AGAIN_AFTER);
+        if self.asked.iter().all(|(asked, _)| *asked != word) {
+            self.asked.push((word, now));
+            self.actions.push(Action::Keeper(word));
+        }
     }
 
     fn send_update_status(&mut self) {

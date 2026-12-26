@@ -110,7 +110,8 @@ mod windows_only {
                 format!(
                     "The host key in {} is damaged: {why} It was not replaced, because a new key \
                      shuts out every computer that has the old one. To make a new key anyway, \
-                     delete that file, then show the key and enter it on each computer again.",
+                     delete that file and restart the PC, then show the key and enter it on each \
+                     computer again.",
                     path.display()
                 )
             })?;
@@ -122,8 +123,8 @@ mod windows_only {
         if !known.contains(&hash(&key)?) {
             return Err(format!(
                 "The host key in {} is not used, because this installation did not make it, so \
-                 somebody else may know it. To make a new key, delete that file, then show the \
-                 key and enter it on each computer.",
+                 somebody else may know it. To make a new key, delete that file and restart \
+                 the PC, then show the key and enter it on each computer.",
                 path.display()
             ));
         }

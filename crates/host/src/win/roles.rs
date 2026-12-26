@@ -5,24 +5,20 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::os::windows::io::AsHandle;
 use std::path::Path;
-use std::time::Duration;
 use wr_connect_host::args::Console;
 use wr_connect_host::roles::log::{self, Log};
 use wr_connect_host::roles::running::{Programs, wait_for};
 use wr_connect_host::roles::start::NO_INPUT;
 use wr_connect_host::roles::watch::Home;
 use wr_connect_host::roles::{agent, network, no_input};
-use wr_connect_host::run::{self, Setup};
+use wr_connect_host::run::{self, LOG_WITHIN, Setup};
 use wr_connect_host::{config, key};
 use wr_connect_update::{Outcome, title};
-
-/// How long the last lines of the log may take.
-const LOG_WITHIN: Duration = Duration::from_secs(1);
 
 /// Main, started by the keeper. Only contract messages may reach standard output from here on.
 pub fn main() -> u8 {
     system::keep_pipes_to_ourselves();
-    let write = |line: &str| {
+    let write: fn(&str) = |line| {
         // Asked for each line, because the keeper may move a folder that it does not trust.
         if let Ok(layout) = machine::layout() {
             log::add_line(&log::logs_folder(&layout), &log::local_time(), line);
@@ -30,6 +26,9 @@ pub fn main() -> u8 {
     };
     // Any other account is a person or a test, and then nothing on this PC may change.
     let real = system::is_system();
+    run::end_on_panic(if real { write } else { |_| {} }, || {
+        system::leave_at_once(FAILED)
+    });
     let started = if real {
         Log::new(write)
     } else {

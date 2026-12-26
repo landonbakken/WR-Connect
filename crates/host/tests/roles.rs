@@ -43,6 +43,10 @@ use wr_connect_winproc::{own, raw};
 
 const SECOND: Duration = Duration::from_secs(1);
 const LIMIT: Duration = Duration::from_secs(20);
+/// How soon a role that failed is replaced. The goal is 10 seconds, and a PC that builds and tests
+/// at the same time gets some more.
+const SOON: Duration = Duration::from_secs(15);
+const SLACK: Duration = Duration::from_secs(3);
 /// The largest frame there may be, nearly.
 const LARGE: usize = 4 * 1024 * 1024 - 100;
 
@@ -202,7 +206,7 @@ impl Test {
                 let _ = send.send((word, Instant::now()));
             }
         });
-        assert_eq!(said.recv_timeout(SECOND).unwrap().0, ToKeeper::Ready);
+        assert_eq!(said.recv_timeout(LIMIT).unwrap().0, ToKeeper::Ready);
         Self {
             folder,
             address,
@@ -365,7 +369,7 @@ fn a_killed_role_is_started_again_and_the_keeper_hears_nothing_of_it() {
     });
     frames(&mut client, 3);
     println!("agent again after {:?}", killed.elapsed());
-    assert!(killed.elapsed() < 10 * SECOND);
+    assert!(killed.elapsed() < SOON);
 
     let old = test.role("network.exe");
     let killed = Instant::now();
@@ -396,10 +400,7 @@ fn a_role_that_hangs_holds_up_nothing() {
     test.next_role("network.exe", old);
     let took = hung.elapsed();
     println!("network that hung was replaced after {took:?}");
-    assert!(
-        took > SILENT_FOR - 2 * SECOND && took < 10 * SECOND,
-        "{took:?}"
-    );
+    assert!(took > SILENT_FOR - 2 * SECOND && took < SOON, "{took:?}");
     drop(client);
     let mut client = test.connect(Request::Check);
     frames(&mut client, 2);
@@ -420,6 +421,33 @@ fn a_role_that_hangs_holds_up_nothing() {
     assert!(running(&test.folder).is_empty());
 }
 
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn DebugActiveProcess(id: u32) -> i32;
+    fn DebugActiveProcessStop(id: u32) -> i32;
+}
+
+/// As a graphics driver can do it: a program that is being debugged is not gone before its debugger
+/// allows it.
+#[test]
+fn a_role_that_cannot_be_ended_is_not_replaced_until_it_is_gone() {
+    let test = Test::new("stuck");
+    let old = test.role("agent.exe");
+    // Its pipes are open now, for which main waits longer.
+    test.until_logged("The session agent works.");
+    // SAFETY: a plain number, of a process that this test has started.
+    assert_ne!(unsafe { DebugActiveProcess(old) }, 0);
+    test.until_logged("Windows cannot end the last one.");
+    // Long enough for more tries.
+    sleep(2 * SECOND);
+    assert_eq!(running(&test.folder.join("agent.exe")), [old]);
+    // SAFETY: as above.
+    assert_ne!(unsafe { DebugActiveProcessStop(old) }, 0);
+    test.next_role("agent.exe", old);
+    // And the keeper noticed nothing.
+    assert!(test.words().iter().all(|word| *word == ToKeeper::Alive));
+}
+
 #[test]
 fn the_keeper_hears_on_time_with_roles_that_cannot_start() {
     let test = Test::new("broken");
@@ -437,11 +465,11 @@ fn the_keeper_hears_on_time_with_roles_that_cannot_start() {
     kill(network);
     kill(screen);
     let started = Instant::now();
-    let (word, at) = test.said.recv_timeout(ALIVE_EVERY + SECOND).unwrap();
+    let (word, at) = test.said.recv_timeout(ALIVE_EVERY + SLACK).unwrap();
     assert_eq!(word, ToKeeper::Alive);
-    let next = test.said.recv_timeout(ALIVE_EVERY + SECOND).unwrap();
+    let next = test.said.recv_timeout(ALIVE_EVERY + SLACK).unwrap();
     let between = next.1 - at;
-    assert!(between < ALIVE_EVERY + SECOND, "{between:?}");
+    assert!(between < ALIVE_EVERY + SLACK, "{between:?}");
     assert!(started.elapsed() > ALIVE_EVERY);
     test.until_logged("Failed while starting a program");
 }

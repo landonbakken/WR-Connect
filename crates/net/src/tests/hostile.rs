@@ -320,5 +320,8 @@ fn host_that_stops() {
     let why = "The other computer ended the connection.";
     assert_eq!(ended, Ended::Lost(why.into()));
     // The port is free again at once.
-    Host::listen(address, key()).unwrap();
+    let _host = Host::listen(address, key()).unwrap();
+    let why = Host::listen(address, key()).err().unwrap();
+    assert!(why.contains(&address.port().to_string()), "{why}");
+    assert!(!why.contains(&address.ip().to_string()), "{why}");
 }

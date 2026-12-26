@@ -28,6 +28,9 @@ const CONNECT_WITHIN: Duration = Duration::from_secs(10);
 /// not.
 const EXIT_WITHIN: Duration = Duration::from_secs(1);
 
+/// Why a role is not started while its last process is there. Another one would hang as well.
+const STUCK: &str = "Windows cannot end the last one. If this stays so, restart the PC.";
+
 /// The program that each role is, which differ only in tests.
 #[derive(Clone)]
 pub struct Programs {
@@ -56,9 +59,11 @@ impl Roles {
             let mut to = Sender::<_, MainToNetwork>::new(input);
             // Only here, so that the key never waits in a queue. A new pipe has room for it.
             let key = key.to_text().parse()?;
-            to.send(&MainToNetwork::Start { address, key })
-                .map_err(|e| format!("Could not tell it the address: {e}"))?;
-            Ok((child, to, Receiver::new(output)))
+            let link = to
+                .send(&MainToNetwork::Start { address, key })
+                .map_err(|e| format!("Could not tell it the address: {e}"))
+                .map(|()| (to, Receiver::new(output)));
+            Ok((child, link))
         };
         let versions = agent.ancestors().nth(2).map(PathBuf::from);
         // At once, even if nobody is at the screen yet: their files are in the keeper's way.
@@ -81,8 +86,8 @@ impl Roles {
                 main: std::process::id(),
             };
             let agent = Agent::start(&agent, mode, session, &words)?;
-            let (to, from) = waiting.accept(&agent, CONNECT_WITHIN)?;
-            Ok((agent, to, from))
+            let link = waiting.accept(&agent, CONNECT_WITHIN);
+            Ok((agent, link))
         };
         Ok(Self {
             network: Role::new(
@@ -153,6 +158,9 @@ impl Running for Agent {
     }
 }
 
+/// A new process, and its pipes if it opened them.
+type Started<C, W, M, R, N> = (C, Outcome<(Sender<W, M>, Receiver<R, N>)>);
+
 enum Order<P, M> {
     Start {
         run: u32,
@@ -176,7 +184,7 @@ impl<P: Send + 'static, M: Message + Send + 'static> Role<P, M> {
     fn new<C, W, R, N>(
         tell: &SyncSender<Event>,
         first: impl FnOnce() + Send + 'static,
-        mut start: impl FnMut(P) -> Outcome<(C, Sender<W, M>, Receiver<R, N>)> + Send + 'static,
+        mut start: impl FnMut(P) -> Outcome<Started<C, W, M, R, N>> + Send + 'static,
         event: fn(u32, N) -> Event,
     ) -> io::Result<Self>
     where
@@ -190,6 +198,8 @@ impl<P: Send + 'static, M: Message + Send + 'static> Role<P, M> {
         let thread = Builder::new().spawn(move || {
             first();
             let mut current: Option<(u32, C)> = None;
+            // One that was ended but is still there, for example because it hangs in a driver.
+            let mut stuck: Option<Process> = None;
             for order in ordered {
                 match order {
                     Order::Start {
@@ -197,9 +207,17 @@ impl<P: Send + 'static, M: Message + Send + 'static> Role<P, M> {
                         place,
                         messages,
                     } => {
-                        let started = start(place).and_then(|(child, to, from)| {
+                        stuck.take_if(|old| old.wait(Some(Duration::ZERO)).is_some());
+                        let started = if stuck.is_some() {
+                            Err(STUCK.into())
+                        } else {
+                            start(place)
+                        };
+                        let started = started.and_then(|(child, link)| {
                             let process = child.process().clone();
+                            // Also without a link, so that `Kill` ends it.
                             current = Some((run, child));
+                            let (to, from) = link?;
                             talk(run, process, to, messages, from, &tell, event)
                                 .map_err(|e| format!("Could not start a thread: {e}."))
                         });
@@ -209,7 +227,10 @@ impl<P: Send + 'static, M: Message + Send + 'static> Role<P, M> {
                     }
                     Order::Kill { run } => {
                         if let Some((_, child)) = current.take_if(|(current, _)| *current == run) {
+                            let process = child.process().clone();
                             child.end();
+                            // The next start finds out whether it is gone.
+                            stuck = Some(process);
                         }
                     }
                 }

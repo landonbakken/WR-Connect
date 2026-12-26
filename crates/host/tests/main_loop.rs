@@ -436,6 +436,22 @@ fn a_take_over_frees_the_host_before_the_check() {
 }
 
 #[test]
+fn the_keeper_hears_the_same_request_only_every_few_seconds() {
+    let mut test = Test::running();
+    assert_eq!(test.network(1, NetworkToMain::Check), ["keeper Check"]);
+    test.now += ASK_AGAIN_AFTER - MS;
+    for _ in 0..100 {
+        assert_eq!(test.network(1, NetworkToMain::Check), [""; 0]);
+    }
+    // The other request does not wait for this one.
+    assert_eq!(test.network(1, NetworkToMain::Retry), ["keeper Retry"]);
+    assert_eq!(test.network(1, NetworkToMain::Retry), [""; 0]);
+    test.now += MS;
+    assert_eq!(test.network(1, NetworkToMain::Check), ["keeper Check"]);
+    assert_eq!(test.network(1, NetworkToMain::Retry), [""; 0]);
+}
+
+#[test]
 fn the_network_process_always_knows_what_was_rolled_back() {
     let mut test = Test::running();
     let failure = || {

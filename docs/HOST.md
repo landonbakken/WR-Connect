@@ -237,9 +237,9 @@ If you give up, type `6` to uninstall. The PC is then as before, apart from the 
    ```
 
    The host then ends as soon as the service starts it. The release command's own checks still pass.
-2. Raise the version to 0.1.2, commit all of it, push and publish. The install test on GitHub will fail this time, which is expected.
-3. Within about 15 minutes, the host's log shows `Installed version 0.1.2.`, three failures, and `Switching to version 0.1.1.` The last part takes about a minute.
-4. Take the three lines out, raise the version to 0.1.3 and publish. The host installs it, because it is newer than the one that failed.
+2. Raise the version to the next number, commit all of it, push and publish. The install test on GitHub will fail this time, which is expected.
+3. Within about 15 minutes, the host's log shows `Installed version` with that number, three failures, and `Switching to version` with the version before it. The last part takes about a minute.
+4. Take the three lines out, raise the version to the next number again and publish. The host installs it, because it is newer than the one that failed.
 
 **Restart, do not shut down.** With Windows' Fast Startup, *Shut down* does not start the service afresh. *Restart* does.
 

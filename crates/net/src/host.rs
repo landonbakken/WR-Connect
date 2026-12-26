@@ -133,7 +133,9 @@ impl Host {
         address: SocketAddr,
         key: HostKey,
     ) -> Result<(Self, HostEvents), String> {
-        let cannot = |e| format!("The host cannot listen on {address}: {e}.");
+        // Without the address, because this ends up in the log.
+        let port = address.port();
+        let cannot = |e| format!("The host cannot listen on port {port}: {e}.");
         let runtime = runtime().map_err(cannot)?;
         let endpoint = {
             let _inside = runtime.enter();

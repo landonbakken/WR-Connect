@@ -124,6 +124,7 @@ fn a_damaged_key_is_reported_and_never_replaced() {
         fs::write(folder.key(), damaged).unwrap();
         let why = load(&folder).err().unwrap();
         assert!(why.contains("is damaged"));
+        assert!(why.contains("restart the PC"));
         assert!(!why.contains(&text[..8]), "The error repeats the key.");
         assert!(fs::read(folder.key()).unwrap() == damaged);
     }
@@ -163,6 +164,7 @@ fn a_key_that_was_planted_is_never_used() {
     let refused = || {
         let why = load(&folder).err().unwrap();
         assert!(why.contains("did not make it"));
+        assert!(why.contains("restart the PC"));
         assert!(!why.contains(&text[..8]), "The error repeats the key.");
         assert!(fs::read_to_string(folder.key()).unwrap() == text);
     };

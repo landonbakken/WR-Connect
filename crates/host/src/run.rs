@@ -15,7 +15,7 @@ use wr_connect_update::contract::{Receiver, ToHost, send};
 
 use crate::roles::log::Log;
 use crate::roles::main_loop::{Action, Event, MainLoop, TICK_EVERY};
-use crate::roles::running::{Programs, Roles};
+use crate::roles::running::{Programs, Roles, wait_for};
 use crate::roles::watch::{self, Home, SharedKey};
 
 /// Events that may wait. When they are full, whoever has more waits.
@@ -24,10 +24,29 @@ const EVENTS: usize = 256;
 /// themselves, it is less than the keeper gives main.
 const GONE_WITHIN: Duration = Duration::from_secs(4);
 
+/// How long the last lines of the log may take.
+pub const LOG_WITHIN: Duration = Duration::from_secs(1);
+
 /// What the roles are.
 pub struct Setup {
     pub programs: Programs,
     pub home: Home,
+}
+
+/// Makes a panic on any thread end the whole program at once, with `end`. Otherwise only that thread
+/// would end, and main would go on telling the keeper that all is well. `write` gets a line for the
+/// log first.
+pub fn end_on_panic(write: fn(&str), end: fn() -> !) {
+    std::panic::set_hook(Box::new(move |info| {
+        // Not the message, which can repeat what the program was working on.
+        let place = info.location().map(ToString::to_string).unwrap_or_default();
+        let line = format!("The host ends, because of a mistake in it at {place}.");
+        // On a thread of its own, because a disk that hangs must not prevent the end.
+        if let Ok(writing) = Builder::new().spawn(move || write(&line)) {
+            wait_for(vec![writing], LOG_WITHIN);
+        }
+        end()
+    }));
 }
 
 /// Runs until `STOP` arrives or `input` closes. An error means that the output could no longer be

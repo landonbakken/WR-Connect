@@ -97,6 +97,7 @@ An ordinary app cannot see or control UAC prompts, the lock screen, or the login
 - These are real, separate processes from M1. For development, `wr-connect-host console` runs the same roles as the current user, on this PC only, without installing anything.
 - Main is in the middle, and the others never talk to each other. Each link is two one-way pipes: inherited ones for the network process, and named ones for the session agent, because handles cannot be passed to another session. The names are random, only main's own account can open them, and each side checks the other's process ID.
 - Main checks every message from the network process again, and accepts input only while a client is connected.
+- The split keeps somebody who takes over the network process away from the files, the updater and the key file, but not from the desktop: that process can send input and receive the video, and that means control of the PC.
 - Video moves one frame at a time. The agent captures only with main's permission, which comes back once the network process has sent the frame, so old video never queues up.
 - Each role reports every second from the loop that does its work. Main restarts one that ends, breaks the rules or goes silent for 5 seconds, waiting a little longer each time. This never ends main: a missing network, monitor or client must not look like a bad release to the keeper.
 - The user helper is absent before sign-in. Video and input must work without it.

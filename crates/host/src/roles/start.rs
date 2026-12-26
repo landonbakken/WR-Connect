@@ -182,7 +182,7 @@ impl Agent {
         unsafe { GetProcessId(raw(&self.0)) }
     }
 
-    /// Ends it and waits for it to be gone.
+    /// Ends it and waits for it to be gone, but not for ever: a graphics driver can hold it.
     pub fn end(self) {
         self.terminate();
         self.0.wait(Some(Duration::from_secs(5)));
