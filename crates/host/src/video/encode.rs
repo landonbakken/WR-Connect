@@ -26,6 +26,9 @@ const MAX_INSIDE: usize = convert::TEXTURES - 1;
 /// than [`MAX_INSIDE`] pictures before it gives a frame: the software encoder has less delay.
 const STUCK: Duration = Duration::from_secs(1);
 
+/// Parts of a frame that the client can decode at the same time.
+const SLICES: u32 = 4;
+
 /// One frame of H.264 with start codes (Annex B).
 #[derive(Debug)]
 pub struct Encoded {
@@ -417,6 +420,14 @@ impl Running {
             .any(|frames| self.set(&CODECAPI_AVEncMPVGOPSize, *frames))
         {
             self.refused.push("no regular keyframes");
+        }
+        // Mode 2 counts the size in rows of blocks, which are 16 pixels high. Without the mode the
+        // size could mean something else.
+        let rows = self.size.1.div_ceil(16).div_ceil(SLICES);
+        if !self.set(&CODECAPI_AVEncSliceControlMode, 2)
+            || !self.set(&CODECAPI_AVEncSliceControlSize, rows)
+        {
+            self.refused.push("a chosen number of slices");
         }
 
         let output = self.format(&MFVideoFormat_H264)?;

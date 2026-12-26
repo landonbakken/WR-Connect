@@ -58,6 +58,17 @@ fn one(encoder: &mut dyn Encoder, converter: &mut Converter, image: &Image) -> E
     frame
 }
 
+/// The number of the first block of each slice, which is the first number in it.
+fn slice_starts(frame: &[u8]) -> Vec<u32> {
+    units(frame)
+        .filter(|unit| matches!(unit[0] & 0x1f, 1 | 5) && unit.len() > 4)
+        .map(|unit| {
+            let bits = u32::from_be_bytes([unit[1], unit[2], unit[3], unit[4]]);
+            (bits >> (31 - 2 * bits.leading_zeros())) - 1
+        })
+        .collect()
+}
+
 fn check_stream(device: &ID3D11Device, hardware: bool, sizes: &[(u32, u32)]) {
     let mut encoder = encoder(hardware);
     let mut converter = Converter::new();
@@ -70,8 +81,12 @@ fn check_stream(device: &ID3D11Device, hardware: bool, sizes: &[(u32, u32)]) {
                 encoder.request_keyframe();
             }
             let frame = one(&mut encoder, &mut converter, &image);
-            if number == 0 {
-                println!("{size:?}: {}", encoder.describe());
+            if number < 2 {
+                println!(
+                    "{size:?}, frame {number}: slices start at blocks {:?}; {}",
+                    slice_starts(&frame.data),
+                    encoder.describe()
+                );
                 assert!(!hardware || !encoder.describe().contains("Microsoft"));
             }
             let kinds: Vec<u8> = units(&frame.data).map(|unit| unit[0] & 0x1f).collect();
@@ -142,11 +157,9 @@ fn a_card_without_an_encoder_uses_the_software_one() {
     let frame = one(&mut encoder, &mut Converter::new(), &image);
     assert!(frame.keyframe);
     println!("{}", encoder.describe());
-    assert!(
-        encoder
-            .describe()
-            .starts_with("Microsoft's software encoder; the hardware")
-    );
+    let text = encoder.describe();
+    assert!(text.starts_with("Microsoft's software encoder"));
+    assert!(text.contains("; the hardware encoder is not used: "));
 }
 
 /// The whole path at once. The video is thrown away without being looked at.
