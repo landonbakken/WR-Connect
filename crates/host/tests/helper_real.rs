@@ -136,7 +136,7 @@ fn it_refuses_a_start_by_hand() {
 fn its_work_ends_with_the_pipe() {
     let (to_helper, from_main) = pair().unwrap();
     let (to_main, mut from_helper) = pair().unwrap();
-    let work = spawn(move || helper::serve(from_main, to_main));
+    let work = spawn(move || helper::serve(from_main, to_main, |_, _| {}));
     assert!(from_helper.next_message().unwrap().is_some());
     drop(to_helper);
     work.join().unwrap().unwrap();

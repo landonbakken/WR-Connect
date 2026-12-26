@@ -16,6 +16,7 @@ fn name(action: &Action) -> Option<String> {
     Some(match action {
         Action::StartHelper { run, session } => format!("start {run} in {session}"),
         Action::ToHelper(MainToHelper::Stop) => "stop".into(),
+        Action::ToHelper(_) => "helper".into(),
         Action::Kill { run } => format!("kill {run}"),
         Action::StartAgent { run, .. } => format!("start agent {run}"),
         Action::StartNetwork { run, .. } => format!("start network {run}"),
@@ -195,7 +196,7 @@ fn its_failures_touch_nothing_else() {
     );
     let message = NetworkToMain::Connected;
     test.event(Event::Network { run: 2, message });
-    assert_eq!(test.event(Event::User(Some(7))), ["start 3 in 7"]);
+    assert_eq!(test.event(Event::User(Some(7))), ["start 3 in 7", "helper"]);
     for run in 3..10 {
         assert_eq!(test.ended(run), [format!("kill {run}")]);
         let mut started = Vec::new();
@@ -206,6 +207,8 @@ fn its_failures_touch_nothing_else() {
         }
         // A client is there, so this is what the keeper hears regularly.
         started.retain(|name| name != "keeper Busy");
+        // The new one hears about the client at once.
+        assert_eq!(started.pop().as_deref(), Some("helper"));
         assert_eq!(started.pop(), Some(format!("start {} in 7", run + 1)));
         assert_eq!(started, NOTHING);
     }

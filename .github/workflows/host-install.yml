@@ -18,6 +18,7 @@ on:
       - "crates/net/**"
       - "crates/protocol/**"
       - "crates/release/**"
+      - "crates/sound/**"
       - "crates/update/**"
       - "crates/winproc/**"
       - "proof/**"
@@ -98,8 +99,8 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy
-      - run: cargo clippy --locked -p wr-connect-update -p wr-connect-protocol -p wr-connect-net --all-targets -- -D warnings
-      - run: cargo test --locked -p wr-connect-update -p wr-connect-protocol -p wr-connect-net --no-fail-fast
+      - run: cargo clippy --locked -p wr-connect-update -p wr-connect-protocol -p wr-connect-net -p wr-connect-sound --all-targets -- -D warnings
+      - run: cargo test --locked -p wr-connect-update -p wr-connect-protocol -p wr-connect-net -p wr-connect-sound --no-fail-fast
 
   build:
     name: Build the programs to test

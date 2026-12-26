@@ -137,7 +137,7 @@ fn too_many_streams() {
         assert!(timeout(ms(200), connection.open_bi()).await.is_err());
         assert!(timeout(ms(200), connection.open_uni()).await.is_err());
         let datagram = connection.send_datagram(vec![1].into());
-        assert_eq!(datagram, Err(SendDatagramError::UnsupportedByPeer));
+        assert_eq!(datagram, Err(SendDatagramError::TooLarge));
         drop(connection);
 
         let (_endpoint, (connection, _send, _receive)) = joined(host.address()).await;

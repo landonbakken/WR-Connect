@@ -9,6 +9,7 @@ use std::time::Duration;
 use quinn::{
     Connection, ConnectionError, Endpoint, RecvStream, SendStream, TransportErrorCode, VarInt,
 };
+use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until, timeout};
@@ -19,6 +20,7 @@ use wr_connect_protocol::messages::{
     ClientControl, Cursor, HostControl, Input, InputQueue, MAX_BITRATE_KBPS, MIN_BITRATE_KBPS,
     Opening, Welcome,
 };
+use wr_connect_protocol::sound::Packet;
 use wr_connect_protocol::video::{Frame, FrameInfo, MAX_FRAME_LEN, Ordered};
 use wr_connect_update::{VERSION, Version};
 
@@ -32,6 +34,8 @@ const STREAMS: u32 = 64;
 /// How many frames may wait for the decoder, half a second. If it is slower than that, everything
 /// up to the next keyframe is thrown away.
 const FRAMES: usize = 30;
+/// How many packets of sound may wait for the player, a third of a second.
+const SOUNDS: usize = 32;
 const EVENTS: usize = 256;
 /// How often an unanswered keyframe request is repeated.
 const ASK_AGAIN: Duration = Duration::from_millis(250);
@@ -101,6 +105,7 @@ impl std::error::Error for NotConnected {}
 pub struct Connected {
     pub client: Client,
     pub video: Video,
+    pub sound: Sound,
     pub events: ClientEvents,
 }
 
@@ -115,6 +120,8 @@ pub struct Video {
     frames: mpsc::Receiver<Frame>,
     shared: Arc<Shared>,
 }
+
+pub struct Sound(broadcast::Receiver<Packet>);
 
 pub struct ClientEvents(mpsc::Receiver<ClientEvent>);
 
@@ -192,6 +199,21 @@ impl Video {
     }
 }
 
+impl Sound {
+    /// Waits for the next packet, in the order of their arrival. Each is valid and comes only once,
+    /// but its Opus data can still be damaged. If nobody takes them, the oldest are thrown away.
+    /// `None` once the connection is over.
+    pub fn wait(&mut self) -> Option<Packet> {
+        loop {
+            match self.0.blocking_recv() {
+                Ok(packet) => return Some(packet),
+                Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => return None,
+            }
+        }
+    }
+}
+
 impl ClientEvents {
     /// Waits for the next event. `None` once the connection is over.
     pub fn wait(&mut self) -> Option<ClientEvent> {
@@ -238,11 +260,13 @@ pub(crate) fn connect_as(
         wants_keyframe: watch::Sender::new(false),
     });
     let (frames, video) = mpsc::channel(FRAMES);
+    let (sounds, sound) = broadcast::channel(SOUNDS);
     let (events, receiver) = mpsc::channel(EVENTS);
     let session = Session {
         shared: shared.clone(),
         connection: connection.clone(),
         frames,
+        sounds,
         events,
     };
     let worker = Worker::start(runtime, |stop| session.run(endpoint, send, receive, stop));
@@ -256,6 +280,7 @@ pub(crate) fn connect_as(
             frames: video,
             shared,
         },
+        sound: Sound(sound),
         events: ClientEvents(receiver),
     })
 }
@@ -386,6 +411,7 @@ struct Session {
     shared: Arc<Shared>,
     connection: Connection,
     frames: mpsc::Sender<Frame>,
+    sounds: broadcast::Sender<Packet>,
     events: mpsc::Sender<ClientEvent>,
 }
 
@@ -407,6 +433,7 @@ impl Session {
                 async { self.control_out(&mut send).await.map_err(Ended::Lost) },
                 async { self.input_out().await.map_err(Ended::Lost) },
                 async { self.streams_in().await.map_err(Ended::Lost) },
+                async { self.sound_in().await.map_err(Ended::Lost) },
             )
         };
         let ended = tokio::select! {
@@ -418,7 +445,7 @@ impl Session {
             Ended::TakenOver => ended,
         });
         say_goodbye(&endpoint).await;
-        drop(self.frames);
+        drop((self.frames, self.sounds));
         if let Some(ended) = ended {
             // If nobody reads the events, this must still stop.
             tokio::select! {
@@ -483,6 +510,16 @@ impl Session {
                 Some(input) => write(&mut stream, &input).await?,
                 None => self.shared.input_waits.notified().await,
             }
+        }
+    }
+
+    async fn sound_in(&self) -> Broken {
+        loop {
+            let bytes = self.connection.read_datagram().await.map_err(ended)?;
+            // Both sides have the same version, so there is no other kind.
+            let packet = Packet::from_bytes(&bytes).ok_or("The host sent damaged sound.")?;
+            // An error means that nobody wants to hear it.
+            let _ = self.sounds.send(packet);
         }
     }
 

@@ -8,8 +8,9 @@ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use quinn::{Connection, Endpoint, Incoming, RecvStream, SendStream, VarInt};
+use quinn::{Connection, Endpoint, Incoming, RecvStream, SendDatagramError, SendStream, VarInt};
 use tokio::runtime::Runtime;
+use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::sync::{Mutex as Seat, Notify, OwnedMutexGuard, mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
@@ -19,6 +20,7 @@ use wr_connect_protocol::handshake::{
     Status, Versions, check_client,
 };
 use wr_connect_protocol::messages::{ClientControl, Cursor, HostControl, Input, Opening, Welcome};
+use wr_connect_protocol::sound::Packet;
 use wr_connect_protocol::video::{Frame, FrameInfo, KeyframeLimit};
 use wr_connect_update::state::Failure;
 use wr_connect_update::{VERSION, Version};
@@ -44,6 +46,9 @@ const GOODBYE: Duration = Duration::from_millis(300);
 const TELL_AGAIN: Duration = Duration::from_millis(100);
 /// How many events may wait. When they are full, the network waits too.
 const EVENTS: usize = 256;
+/// How many packets of sound may wait for this thread, which is hardly ever busy. A new one takes
+/// the place of the oldest.
+const SOUNDS: usize = 4;
 
 /// What happened. No `Debug`, because it can hold keystrokes.
 pub enum HostEvent {
@@ -114,6 +119,7 @@ pub(crate) struct Told {
     shape: watch::Sender<Option<Cursor>>,
     pub(crate) place: watch::Sender<Option<Cursor>>,
     encode_us: watch::Sender<u32>,
+    pub(crate) sound: broadcast::Sender<Packet>,
     /// How many times the caller was told `Connected`.
     pub(crate) clients: AtomicU32,
 }
@@ -198,6 +204,12 @@ impl Host {
         self.told.encode_us.send_replace(encode_us);
     }
 
+    /// Never waits. Thrown away if no client is connected, or if the network is too slow for it.
+    pub fn send_sound(&self, packet: Packet) {
+        // An error means that no client is connected.
+        let _ = self.told.sound.send(packet);
+    }
+
     /// The version that was rolled back, if any, to tell clients about.
     pub fn set_update_status(&self, rolled_back: Option<Failure>) {
         *lock(&self.told.rolled_back) = rolled_back;
@@ -221,6 +233,7 @@ pub(crate) fn parts(
         shape: watch::Sender::new(None),
         place: watch::Sender::new(None),
         encode_us: watch::Sender::new(0),
+        sound: broadcast::Sender::new(SOUNDS),
         clients: AtomicU32::new(0),
     });
     let shared = Arc::new(Shared {
@@ -514,6 +527,7 @@ impl Seated {
             shape: shared.told.shape.subscribe(),
             place: shared.told.place.subscribe(),
             encode_us: shared.told.encode_us.subscribe(),
+            sound: shared.told.sound.subscribe(),
         };
         // Every connection has one, because `server_config` says so.
         let Some(rate) = rate::Shared::of(&client.connection) else {
@@ -560,6 +574,7 @@ struct News {
     shape: watch::Receiver<Option<Cursor>>,
     place: watch::Receiver<Option<Cursor>>,
     encode_us: watch::Receiver<u32>,
+    sound: broadcast::Receiver<Packet>,
 }
 
 struct Session<'a> {
@@ -597,6 +612,7 @@ impl Session<'_> {
             self.follow_rate(tell),
             self.cursor_out(cursor, news.shape, news.place),
             self.video_out(frames),
+            self.sound_out(news.sound),
         )
         .map(|(never, ..)| never)
     }
@@ -681,6 +697,28 @@ impl Session<'_> {
             };
             if let Some(cursor) = cursor {
                 write(stream, &cursor).await?;
+            }
+        }
+    }
+
+    async fn sound_out(&self, mut sound: broadcast::Receiver<Packet>) -> Broken {
+        loop {
+            let packet = match sound.recv().await {
+                Ok(packet) => packet,
+                // The oldest were thrown away.
+                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => return Err("The host is stopping.".into()),
+            };
+            let bytes = packet.to_bytes();
+            if packet.data.is_some() {
+                // First, so that the video makes room before the sound needs it.
+                self.rate.lock().sound_sent(now(), bytes.len());
+            }
+            // There is no other error: every path takes packets this small, and so does the client.
+            if let Err(SendDatagramError::ConnectionLost(error)) =
+                self.connection.send_datagram(bytes.into())
+            {
+                return Err(ended(error));
             }
         }
     }

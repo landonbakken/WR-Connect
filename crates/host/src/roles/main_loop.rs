@@ -10,12 +10,16 @@
 //! process says that the frame has left. So nothing queues up, and what is left over from an
 //! earlier client or process has an old ID and is ignored.
 //!
+//! Sound comes from the user helper as it is played, and goes on at once. Whoever does the actions
+//! throws it away when the network process is slow, so it does not queue up either.
+//!
 //! No failure of another role ends main, because the keeper would take that for a bad release.
 
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use wr_connect_net::START_KBPS;
+use wr_connect_protocol::sound::{FULL_KBPS, Packet, kbps_beside};
 use wr_connect_update::contract::{ALIVE_EVERY, ToKeeper};
 use wr_connect_update::state::Failure;
 
@@ -44,6 +48,9 @@ pub const SAY_AGAIN_AFTER: Duration = Duration::from_secs(600);
 /// The keeper hears the same request of a client again only after this. Until then it has just begun
 /// to check, or keeps the first request for later, so nothing is lost.
 pub const ASK_AGAIN_AFTER: Duration = Duration::from_secs(3);
+/// The most packets of sound in a second. There are 100, and what a short pause held up. The helper
+/// belongs to the user, so another program could make it send more, which the video would pay for.
+pub const MOST_SOUND: u32 = 150;
 /// The most different things in that time that roles can put in the log.
 const MOST_SAID: usize = 50;
 
@@ -141,6 +148,9 @@ pub struct MainLoop {
 /// From `Connected` to `Disconnected`, or to the end of the network process.
 struct Session {
     bitrate_kbps: u32,
+    sound_kbps: u32,
+    /// The packets of sound since then, for less than a second.
+    sound: (Instant, u32),
     permit: Permit,
     counts: Counts,
 }
@@ -293,6 +303,8 @@ impl MainLoop {
                 self.end_session(now);
                 self.session = Some(Session {
                     bitrate_kbps: START_KBPS,
+                    sound_kbps: FULL_KBPS,
+                    sound: (now, 0),
                     permit: Permit::Free,
                     counts: Counts::new(now),
                 });
@@ -301,6 +313,7 @@ impl MainLoop {
                 self.log("A client connected.".into());
                 self.report(now);
                 self.begin();
+                self.begin_helper();
             }
             NetworkToMain::Disconnected => self.end_session(now),
             // Not kept for an agent that is still starting, which would do it all much later. The
@@ -313,10 +326,15 @@ impl MainLoop {
                 self.pass_to_agent(MainToAgent::Keyframe);
             }
             NetworkToMain::Bitrate { kbps } => {
+                self.pass_to_agent(MainToAgent::Bitrate { kbps });
                 if let Some(session) = &mut self.session {
                     session.bitrate_kbps = kbps;
+                    let sound_kbps = kbps_beside(kbps, session.sound_kbps);
+                    if sound_kbps != session.sound_kbps {
+                        session.sound_kbps = sound_kbps;
+                        self.tell_helper(MainToHelper::SoundBitrate { kbps: sound_kbps });
+                    }
                 }
-                self.pass_to_agent(MainToAgent::Bitrate { kbps });
             }
             NetworkToMain::FrameSent { id } => {
                 if let Some(session) = &mut self.session
@@ -347,6 +365,21 @@ impl MainLoop {
     fn heard_helper(&mut self, message: HelperToMain, now: Instant) {
         match message {
             HelperToMain::Alive => self.helper.alive(now, &mut self.actions),
+            HelperToMain::Problem(text) => self.say(format!("User helper: {text}"), now),
+            HelperToMain::Sound(packet) => self.sound(packet, now),
+        }
+    }
+
+    fn sound(&mut self, packet: Packet, now: Instant) {
+        if let Some(session) = &mut self.session {
+            let (since, count) = &mut session.sound;
+            if now.saturating_duration_since(*since) >= Duration::from_secs(1) {
+                (*since, *count) = (now, 0);
+            }
+            *count += 1;
+            if *count <= MOST_SOUND {
+                self.pass_to_client(MainToNetwork::Sound(packet));
+            }
         }
     }
 
@@ -380,6 +413,20 @@ impl MainLoop {
         }
     }
 
+    fn tell_helper(&mut self, message: MainToHelper) {
+        if self.helper.running().is_some() {
+            self.actions.push(Action::ToHelper(message));
+        }
+    }
+
+    /// Lets the helper know about the session, when either of them is new.
+    fn begin_helper(&mut self) {
+        if let Some(session) = &self.session {
+            let sound_kbps = session.sound_kbps;
+            self.tell_helper(MainToHelper::Begin { sound_kbps });
+        }
+    }
+
     /// Lets the agent know about the session, when either of them is new.
     fn begin(&mut self) {
         if let Some(session) = &self.session {
@@ -406,6 +453,7 @@ impl MainLoop {
             self.log(session.counts.line(now));
             self.log("The client is disconnected.".into());
             self.tell_agent(MainToAgent::End);
+            self.tell_helper(MainToHelper::End);
             self.report(now);
         }
     }
@@ -531,6 +579,7 @@ impl MainLoop {
                 Change::Started { run, place } => {
                     let session = place;
                     self.actions.push(Action::StartHelper { run, session });
+                    self.begin_helper();
                 }
                 Change::Leaving => self.actions.push(Action::ToHelper(MainToHelper::Stop)),
                 Change::Failed => {}

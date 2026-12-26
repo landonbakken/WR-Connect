@@ -64,6 +64,7 @@ fn hear_main(mut from_main: Receiver<impl Read, MainToNetwork>, host: &Host) -> 
                 data: frame.data,
             }),
             MainToNetwork::Cursor(cursor) => host.send_cursor(cursor),
+            MainToNetwork::Sound(packet) => host.send_sound(packet),
             MainToNetwork::Stats { encode_us } => host.send_stats(encode_us),
             MainToNetwork::UpdateStatus(rolled_back) => host.set_update_status(rolled_back),
             MainToNetwork::Stop => break,

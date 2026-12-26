@@ -62,6 +62,7 @@ pub fn run(sdl: &Sdl, connected: Connected, mut options: Options) -> Result<End,
         client,
         video,
         events,
+        ..
     } = connected;
     let decoder = SoftwareDecoder::new()?;
     let title = match options.view_only {
