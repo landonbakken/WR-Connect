@@ -720,6 +720,7 @@ dependencies = [
  "serde",
  "sha2",
  "subtle",
+ "wr-connect-update",
 ]
 
 [[package]]
