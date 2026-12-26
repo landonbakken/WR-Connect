@@ -403,7 +403,8 @@ impl<W: World> Run<'_, W> {
     /// A cargo command in the repo, with nothing from the environment that changes the build.
     fn cargo(&mut self, args: &[&str], env: &[(&str, &str)]) -> Outcome<()> {
         let mut cmd = Cmd::new(self.config.cargo.clone(), args);
-        // Any of these would replace or add to the flags in .cargo/config.toml.
+        // Any of these would replace or add to the flags in .cargo/config.toml, which link the
+        // C runtime in.
         for name in [
             "RUSTFLAGS",
             "CARGO_ENCODED_RUSTFLAGS",
@@ -444,11 +445,12 @@ impl<W: World> Run<'_, W> {
             )?;
             let mut clippy = vec!["clippy"];
             clippy.extend(common);
-            clippy.extend(["--workspace", "--all-targets", "--", "-D", "warnings"]);
+            // Not --workspace: that adds the client, which needs libraries that this PC may not
+            // have, and is not part of a release yet. The checks on GitHub include it.
+            clippy.extend(["--all-targets", "--", "-D", "warnings"]);
             self.cargo(&clippy, &[])?;
             let mut test = vec!["test"];
             test.extend(common);
-            test.push("--workspace");
             self.cargo(&test, &[])?;
         }
         Ok(())

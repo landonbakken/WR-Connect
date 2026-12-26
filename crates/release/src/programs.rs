@@ -9,7 +9,7 @@ pub struct Private<'a> {
     pub user_name: &'a str,
 }
 
-/// Value of `DependentLoadFlags`: load DLLs from System32 only.
+/// Value of `DependentLoadFlags`: load DLLs from System32 only. Each program's build.rs sets it.
 const SYSTEM32_ONLY: u16 = 0x800;
 
 /// Checks one program: no local paths or user name, no C runtime DLL, and DLLs only from

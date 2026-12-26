@@ -1,5 +1,3 @@
 # Runs on a PC with no developer tools, so the C runtime is linked in.
-# DEPENDENTLOADFLAG 0x800 makes Windows load this program's DLLs from System32 only,
-# so a DLL dropped next to the .exe is never loaded with full rights.
 [target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/DEPENDENTLOADFLAG:0x800"]
+rustflags = ["-C", "target-feature=+crt-static"]

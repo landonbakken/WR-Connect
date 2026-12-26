@@ -6,12 +6,19 @@
 //! - `WR_CONNECT_RELEASE=1`: refuse to build if either is missing
 //!
 //! Without them the host still builds, and says what is missing when it is needed.
+//!
+//! It also limits where Windows may load the host's DLLs from.
 
 use std::path::{Path, PathBuf};
 use std::{env, fs, process};
 
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        // 0x800 makes Windows load this program's DLLs from System32 only, so a DLL dropped next
+        // to the .exe is never loaded with full rights. The release command checks this.
+        println!("cargo::rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
+    }
     if let Err(why) = embed() {
         println!("cargo::error={why}");
         process::exit(1);

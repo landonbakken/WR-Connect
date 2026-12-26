@@ -115,6 +115,8 @@ An ordinary app cannot see or control UAC prompts, the lock screen, or the login
 3. On each connection, both sides prove they know the key without sending it: each sends an HMAC, labelled with its own side so it cannot be echoed back, made with the key over exported keying material from that TLS session. This also proves to the client that it reached the real host, so the host's self-signed certificate needs no separate check.
 4. A wrong key gives a clear message, and repeated failures are slowed down.
 
+The client opens one stream and sends its proof first. The host answers with a result and its own proof, which the client checks before it sends anything else. Until then the host allows no other stream, drops datagrams, and closes the connection after 5 seconds.
+
 There are no pairing codes, client certificates or list of paired computers. *Make new key* in the host tray, which also needs administrator approval, disconnects any client and shuts out every computer until the new key is entered on it.
 
 Anyone with the key has complete control of the PC, including administrator actions.
@@ -141,6 +143,8 @@ Start each connection with a handshake containing the app version. Use bounded l
 
 The version check and the "update now" request are the only messages allowed between mismatched versions. Accept them only after the host key check, whose format also never changes.
 
+The fixed parts are written by hand and tested against literal bytes. Everything after them may change in each release and uses `serde` with `postcard`. Each message has a length that is checked against its stream's limit before any memory is allocated.
+
 ## 6. Video
 
 **Host**
@@ -156,6 +160,8 @@ The version check and the "update now" request are the only messages allowed bet
 - Tailscale normally uses a 1280-byte MTU. Read the maximum datagram size from QUIC at runtime and never rely on IP fragmentation.
 - Packet header: frame ID, packet index, packet count, flags, capture timestamp.
 - Discard incomplete frames once newer frames arrive, then request a keyframe. Rate-limit these requests.
+- After losing a frame, keep showing the last good picture until a complete keyframe arrives.
+- QUIC drops its oldest waiting datagrams when its buffer is full. Before encoding, check that the buffer has drained, and skip that capture if not.
 - Start at 15 Mbps and adapt between 2 Mbps and the chosen quality's limit using loss and rising round-trip time. Drop quickly and recover slowly. Make sure QUIC congestion control does not build up a queue of old video.
 - Quality changes only the bitrate limit, never the resolution: Low 8 Mbps, Balanced 20 Mbps, High 40 Mbps.
 - Reserve bandwidth for sound before setting the video bitrate.
@@ -163,7 +169,8 @@ The version check and the "update now" request are the only messages allowed bet
 
 **Client**
 
-- Begin with software decoding, which also remains the fallback.
+- Begin with software decoding, which also remains the fallback. A small C file in the client calls FFmpeg.
+- On Windows the FFmpeg and SDL3 libraries sit beside the client's `.exe`. The client loads libraries only from its own folder and System32, and the host's programs only from System32.
 - Then add D3D11VA on Windows and VA-API on Ubuntu. Fall back automatically if either fails. NVIDIA on Ubuntu may lack VA-API.
 - Keep at most one decoded frame waiting. Always show the newest.
 - Scale to fit with letterboxing, and map mouse positions correctly around the black bars.

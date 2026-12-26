@@ -12,8 +12,10 @@ on:
       - ".cargo/**"
       - "Cargo.lock"
       - "Cargo.toml"
+      - "crates/client/**"
       - "crates/host/**"
       - "crates/keeper/**"
+      - "crates/protocol/**"
       - "crates/release/**"
       - "crates/update/**"
       - "proof/**"
@@ -47,6 +49,9 @@ jobs:
       - run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --component clippy --component rustfmt
       - name: The install test's own files
         run: tests/install/check.ps1
+      - name: The client's libraries
+        if: ${{ !cancelled() }}
+        run: crates/client/fetch-libraries.ps1
       # Each of these runs even if an earlier one failed.
       - name: Format
         if: ${{ !cancelled() }}
@@ -80,7 +85,7 @@ jobs:
           if ($Text -match 'Skipped' -or $Text -notmatch '1 passed') { throw 'It was skipped or failed.' }
 
   linux:
-    name: The update crate on Ubuntu
+    name: The shared crates on Ubuntu
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     defaults:
@@ -91,8 +96,8 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy
-      - run: cargo clippy --locked -p wr-connect-update --all-targets -- -D warnings
-      - run: cargo test --locked -p wr-connect-update --no-fail-fast
+      - run: cargo clippy --locked -p wr-connect-update -p wr-connect-protocol --all-targets -- -D warnings
+      - run: cargo test --locked -p wr-connect-update -p wr-connect-protocol --no-fail-fast
 
   build:
     name: Build the programs to test

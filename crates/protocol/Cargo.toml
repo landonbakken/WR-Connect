@@ -1,0 +1,17 @@
+[package]
+name = "wr-connect-protocol"
+description = "What the WR-Connect host and client say to each other: pure code, without sockets or clocks"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hmac = "0.13.0"
+postcard = { version = "1.2.0", default-features = false, features = ["alloc"] }
+serde.workspace = true
+sha2.workspace = true
+# Compares proofs in constant time.
+subtle = "2.6.1"

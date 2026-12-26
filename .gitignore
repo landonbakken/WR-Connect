@@ -8,3 +8,6 @@ proof-output/
 
 # Private signing keys belong outside the repo. This is only a safety net.
 *.key
+
+# FFmpeg and SDL3 for the client, from crates/client/fetch-libraries
+third_party/
