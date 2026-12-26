@@ -5,7 +5,7 @@ use std::sync::mpsc;
 use std::thread;
 
 use wr_connect_clipboard::*;
-use wr_connect_protocol::clipboard::{Clip, MAX_PIECE_LEN, MAX_TEXT_LEN};
+use wr_connect_protocol::clipboard::{Clip, Kind, MAX_PIECE_LEN, MAX_TEXT_LEN};
 
 /// A clipboard with UTF-16 and a mark, like that of Windows.
 #[derive(Default)]
@@ -50,7 +50,10 @@ impl Clipboard for Pretend {
         Ok((found, self.number))
     }
 
-    fn write(&mut self, text: &str, seen: u32) -> Result<u32, Busy> {
+    fn write(&mut self, content: &Content, seen: u32) -> Result<u32, Busy> {
+        let Content::Text(text) = content else {
+            panic!("no picture was copied");
+        };
         if self.busy || self.number != seen {
             return Err(Busy);
         }
@@ -84,6 +87,9 @@ impl Computer {
             said: Vec::new(),
         };
         computer.act(|exchange, _, mut tell| exchange.next(1, &mut tell));
+        // The first message only says that anything may be on this clipboard.
+        assert!(computer.sent.pop_front() == Some(Clip::Changed));
+        computer.act(|exchange, _, mut tell| exchange.next(1, &mut tell));
         computer
     }
 
@@ -97,12 +103,12 @@ impl Computer {
         } = self;
         act(exchange, clipboard, &mut |say| match say {
             Say::Send { clip, .. } => {
-                *begun += u32::from(matches!(clip, Clip::Text { .. } | Clip::TooLarge));
+                *begun += u32::from(matches!(clip, Clip::Begin { .. } | Clip::TooLarge(_)));
                 sent.push_back(clip);
             }
             Say::Taken => {}
-            Say::TooLargeHere => said.push("too large here"),
-            Say::TooLargeThere => said.push("too large there"),
+            Say::TooLargeHere(_) => said.push("too large here"),
+            Say::TooLargeThere(_) => said.push("too large there"),
             Say::Problem(why) => said.push(why),
         });
         assert!(self.sent.len() <= 1, "it did not wait for permission");
@@ -121,6 +127,11 @@ impl Computer {
         other.act(|exchange, _, mut tell| exchange.next(1, &mut tell));
         true
     }
+}
+
+fn begin(length: u32) -> Clip {
+    let kind = Kind::Text;
+    Clip::Begin { kind, length }
 }
 
 /// Until nothing happens for a while.
@@ -272,7 +283,6 @@ fn a_busy_clipboard_is_tried_again_but_not_for_ever() {
 #[test]
 fn what_the_other_side_may_do_wrong() {
     let mut a = Computer::new();
-    let begin = |length| Clip::Text { length };
     for clips in [
         vec![Clip::Piece(b"no beginning".to_vec())],
         vec![begin(3), Clip::Piece(b"too long".to_vec())],
@@ -339,7 +349,7 @@ fn a_text_goes_back_after_something_that_is_not_sent_took_its_place() {
 fn being_told_of_a_change_stops_nothing_that_arrives() {
     let mut a = Computer::new();
     for clip in [
-        Clip::Text { length: 2 },
+        begin(2),
         Clip::Changed,
         Clip::Piece(b"ok".to_vec()),
         Clip::Changed,
@@ -429,7 +439,7 @@ fn nothing_is_left_for_the_next_connection() {
         );
         clipboard
     });
-    let part = [Clip::Text { length: 2 }, Clip::Piece(b"o".to_vec())];
+    let part = [begin(2), Clip::Piece(b"o".to_vec())];
     for clip in part {
         order.send(Order::Heard(clip.clone())).unwrap();
         order.send(Order::Begin).unwrap();

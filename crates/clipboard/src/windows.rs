@@ -5,27 +5,34 @@ use std::ptr::copy_nonoverlapping;
 
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardOwner,
+    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, GetClipboardOwner,
     GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
     RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
-use windows::Win32::System::Ole::CF_UNICODETEXT;
+use windows::Win32::System::Ole::{CF_BITMAP, CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, HWND_MESSAGE, IsHungAppWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
 };
 use windows::core::{Error, PCWSTR, w};
 
-use crate::{Busy, Clipboard, Found, from_utf16};
+use crate::picture::Raw;
+use crate::{Busy, Clipboard, Content, Found, from_utf16};
 
 const TEXT: u32 = CF_UNICODETEXT.0 as u32;
+const BITMAP: u32 = CF_BITMAP.0 as u32;
+const DIB: u32 = CF_DIB.0 as u32;
+const DIBV5: u32 = CF_DIBV5.0 as u32;
+const FILES: u32 = CF_HDROP.0 as u32;
 
 /// The numbers of the formats that Windows knows by name.
 pub struct SystemClipboard {
     /// Our own mark.
     ours: u32,
+    /// What most programs for pictures use for a PNG file.
+    png: u32,
     /// Whoever adds one of these does not want other programs to look, whatever is in it. Windows
     /// documents the first. The second is an older agreement between programs.
     private: [u32; 2],
@@ -40,6 +47,7 @@ impl SystemClipboard {
         let format = |name: PCWSTR| unsafe { RegisterClipboardFormatW(name) };
         Self {
             ours: format(w!("WR-Connect")),
+            png: format(w!("PNG")),
             private: [
                 format(w!("ExcludeClipboardContentFromMonitorProcessing")),
                 format(w!("Clipboard Viewer Ignore")),
@@ -60,6 +68,22 @@ impl SystemClipboard {
                         bytes.iter().take(4).all(|byte| *byte == 0)
                     }).unwrap_or(true)
             })
+    }
+
+    fn picture(&self, open: &Open) -> Found {
+        let png = has(self.png).then(|| open.read(self.png, Raw::from_png));
+        let png = png.flatten().unwrap_or(Found::Nothing);
+        if matches!(png, Found::Picture(_)) {
+            return png;
+        }
+        // Windows makes each of these from the others. Only one that a program made itself says for
+        // sure what is transparent.
+        let format = match open.first([BITMAP, DIB, DIBV5]) {
+            None => return png,
+            Some(DIBV5) => DIBV5,
+            Some(_) => DIB,
+        };
+        open.read(format, Raw::from_dib).unwrap_or(png)
     }
 }
 
@@ -93,6 +117,18 @@ impl Open {
         // SAFETY: the window is alive, and `drop` closes the clipboard.
         unsafe { OpenClipboard(window) }.map_err(|_| Busy)?;
         Ok(Self)
+    }
+
+    /// Which of these formats comes first. Those that Windows makes itself are at the end.
+    fn first<const N: usize>(&self, formats: [u32; N]) -> Option<u32> {
+        let mut format = 0;
+        loop {
+            // SAFETY: the clipboard is open.
+            format = unsafe { EnumClipboardFormats(format) };
+            if format == 0 || formats.contains(&format) {
+                return (format != 0).then_some(format);
+            }
+        }
     }
 
     /// Calls `look` with the contents in this format. `None` if there are none after all. `T` must be
@@ -184,17 +220,20 @@ impl Clipboard for SystemClipboard {
         let open = Open::new(None)?;
         let found = if has(self.ours) {
             Found::Ours
-        } else if self.is_private(&open) || !has(TEXT) {
+        } else if self.is_private(&open) {
             Found::Nothing
         } else {
-            open.read(TEXT, from_utf16).unwrap_or(Found::Nothing)
+            let text = has(TEXT).then(|| open.read(TEXT, from_utf16));
+            match text.flatten().unwrap_or(Found::Nothing) {
+                Found::Nothing if !has(FILES) => self.picture(&open),
+                text => text,
+            }
         };
-        // Only now, because text that is made on demand changes it.
+        // Only now, because what is made on demand changes it.
         Ok((found, number()))
     }
 
-    fn write(&mut self, text: &str, seen: u32) -> Result<u32, Busy> {
-        let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    fn write(&mut self, content: &Content, seen: u32) -> Result<u32, Busy> {
         let owner = Owner::new().map_err(|_| Busy)?;
         let open = Open::new(Some(owner.0))?;
         if number() != seen {
@@ -202,9 +241,19 @@ impl Clipboard for SystemClipboard {
         }
         // SAFETY: the clipboard is open.
         unsafe { EmptyClipboard() }.map_err(|_| Busy)?;
-        // The mark first, so that the text is never there without it.
+        // The mark first, so that the rest is never there without it.
         open.write(self.ours, &[1u8])
-            .and_then(|()| open.write(TEXT, &text))
+            .and_then(|()| match content {
+                Content::Text(text) => {
+                    let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
+                    open.write(TEXT, &text)
+                }
+                // In this order, because some programs take the first one that they know. Windows
+                // makes the other kinds of bitmap from this one.
+                Content::Picture(picture) => open
+                    .write(self.png, &picture.png)
+                    .and_then(|()| open.write(DIB, &picture.dib)),
+            })
             .map_err(|_| Busy)?;
         // Before it is closed, so that whatever somebody copies right after this is noticed.
         Ok(number())

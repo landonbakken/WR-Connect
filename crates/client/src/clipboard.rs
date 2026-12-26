@@ -8,13 +8,17 @@ use std::thread;
 
 use wr_connect_clipboard::{Clipboard, Order, Say, run};
 use wr_connect_net::Clips;
-use wr_connect_protocol::clipboard::Clip;
+use wr_connect_protocol::clipboard::{Clip, Kind};
 
 use crate::window::Window;
 
 pub const TOO_LARGE_HERE: &str = "The copied text is too large to send to the host (1 MB at most).";
 pub const TOO_LARGE_THERE: &str =
     "The text copied on the host is too large to send (1 MB at most).";
+pub const PICTURE_TOO_LARGE_HERE: &str =
+    "The copied picture is too large to send to the host (20 MB or 67 megapixels at most).";
+pub const PICTURE_TOO_LARGE_THERE: &str =
+    "The picture copied on the host is too large to send (20 MB or 67 megapixels at most).";
 
 /// For the thread that hears what the host sends.
 pub struct Copies {
@@ -70,8 +74,10 @@ pub fn share<C: Clipboard>(
             Say::Send { clip, .. } => return sender.send(clip),
             Say::Taken => return sender.taken(),
             Say::Problem(why) => return eprintln!("{why}"),
-            Say::TooLargeHere => TOO_LARGE_HERE,
-            Say::TooLargeThere => TOO_LARGE_THERE,
+            Say::TooLargeHere(Kind::Text) => TOO_LARGE_HERE,
+            Say::TooLargeHere(Kind::Image) => PICTURE_TOO_LARGE_HERE,
+            Say::TooLargeThere(Kind::Text) => TOO_LARGE_THERE,
+            Say::TooLargeThere(Kind::Image) => PICTURE_TOO_LARGE_THERE,
         };
         // An error means that the window is closing.
         let _ = show.send(text);

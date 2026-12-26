@@ -34,7 +34,7 @@ const PACKET: u16 = 1232;
 /// The usual 64 KiB overflow when a keyframe arrives. Linux may allow less than this.
 const SOCKET_BUFFER: usize = 4 * 1024 * 1024;
 /// The most that a client may have on its way to the host on one stream. Its messages are all small.
-const CLIENT_WINDOW: u32 = 64 * 1024;
+const CLIENT_WINDOW: u32 = 128 * 1024;
 /// The most that the client has on its way without an answer, besides what it copied. Beyond this
 /// input waits in its queue, where a newer mouse move replaces an older one.
 pub const CLIENT_UNANSWERED: u64 = 4 * 1024;

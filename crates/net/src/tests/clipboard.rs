@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use wr_connect_protocol::clipboard::{Clip, MAX_PIECE_LEN, MAX_TEXT_LEN};
+use wr_connect_protocol::clipboard::{Clip, Kind, MAX_PIECE_LEN, MAX_TEXT_LEN};
 use wr_connect_protocol::messages::Input;
 
 use super::link::Conditions;
@@ -14,15 +14,15 @@ use crate::rate::Rate;
 /// The worst of some seconds: the latest input and cursor, the 99th percentile of the sound's delay,
 /// the 95th of the video's, and the fewest pictures in one second.
 #[derive(Debug)]
-struct Worst {
-    input: u128,
-    cursor: u128,
-    sound: u128,
-    video: u128,
-    pictures: usize,
+pub struct Worst {
+    pub input: u128,
+    pub cursor: u128,
+    pub sound: u128,
+    pub video: u128,
+    pub pictures: usize,
 }
 
-fn worst(seconds: &[Second]) -> Worst {
+pub fn worst(seconds: &[Second]) -> Worst {
     let sorted = |pick: fn(&Second) -> &Vec<u128>| {
         let mut all: Vec<_> = seconds.iter().flat_map(pick).copied().collect();
         all.sort_unstable();
@@ -42,7 +42,7 @@ fn worst(seconds: &[Second]) -> Worst {
 /// how many seconds each takes: to the client, and to the host.
 fn measure(mbps: f64, length: usize) -> (Worst, Worst, [usize; 2]) {
     let run = |also| run_with(&[(0.0, Conditions::deep(mbps))], length, 7, also);
-    let seconds = run(Also::SoundAndText);
+    let seconds = run(Also::SoundAndCopy(Kind::Text, MAX_TEXT_LEN));
     let times = [0, 1].map(|way| {
         let arrived: usize = seconds.iter().map(|s| s.copied[way]).sum();
         assert!(arrived >= MAX_TEXT_LEN, "{mbps}, {way}: only {arrived}");

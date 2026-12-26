@@ -10,18 +10,39 @@ use crate::framing::{Error, Message};
 
 /// The most text, as UTF-8.
 pub const MAX_TEXT_LEN: usize = 1024 * 1024;
+/// The most of a picture, as PNG.
+pub const MAX_IMAGE_LEN: usize = 20 * 1024 * 1024;
 /// With the largest one, a message still fits in the 4 KiB that the host's pipes allow.
 pub const MAX_PIECE_LEN: usize = 4000;
+
+/// What can be sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Kind {
+    /// UTF-8.
+    Text,
+    /// A PNG file.
+    Image,
+}
+
+impl Kind {
+    /// The most bytes of it.
+    pub fn most(self) -> usize {
+        match self {
+            Self::Text => MAX_TEXT_LEN,
+            Self::Image => MAX_IMAGE_LEN,
+        }
+    }
+}
 
 /// No `Debug`, because it holds what somebody copied.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Clip {
-    /// Text with this many bytes of UTF-8 follows.
-    Text { length: u32 },
+    /// This many bytes of it follow.
+    Begin { kind: Kind, length: u32 },
     /// The next bytes of what was begun. Those that belong to nothing are ignored.
     Piece(Vec<u8>),
     /// Something was copied that is too large to send.
-    TooLarge,
+    TooLarge(Kind),
     /// Something was copied that is not sent, so what was sent before may be gone there. It says
     /// nothing about what that was.
     Changed,
@@ -32,9 +53,9 @@ impl Message for Clip {
 
     fn check(&self) -> Result<(), Error> {
         let good = match self {
-            Self::Text { length } => (1..=MAX_TEXT_LEN).contains(&(*length as usize)),
+            Self::Begin { kind, length } => (1..=kind.most()).contains(&(*length as usize)),
             Self::Piece(bytes) => (1..=MAX_PIECE_LEN).contains(&bytes.len()),
-            Self::TooLarge | Self::Changed => true,
+            Self::TooLarge(_) | Self::Changed => true,
         };
         if good { Ok(()) } else { Err(Error::OutOfRange) }
     }

@@ -9,6 +9,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+png = "0.18.1"
 sha2.workspace = true
 wr-connect-protocol = { path = "../protocol" }
 

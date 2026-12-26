@@ -3,6 +3,7 @@
 
 mod checks;
 mod clipboard;
+mod clipboard_pictures;
 mod datagrams;
 mod floor;
 mod hostile;

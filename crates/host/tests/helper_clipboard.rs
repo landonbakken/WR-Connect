@@ -10,7 +10,7 @@ use wr_connect_host::link::messages::{HelperToMain, MainToHelper, MainToNetwork,
 use wr_connect_host::link::pair;
 use wr_connect_host::roles::helper;
 use wr_connect_host::roles::main_loop::*;
-use wr_connect_protocol::clipboard::{Clip, MAX_PIECE_LEN};
+use wr_connect_protocol::clipboard::{Clip, Kind, MAX_PIECE_LEN};
 use wr_connect_protocol::framing::encode;
 use wr_connect_protocol::sound::FULL_KBPS;
 
@@ -150,7 +150,10 @@ fn a_clipboard_that_hangs_does_not_hold_up_the_helper() {
             |orders, mut say, _| {
                 assert!(matches!(orders.recv(), Ok(Order::Begin)));
                 assert!(matches!(orders.recv(), Ok(Order::Next(7))));
-                assert!(matches!(orders.recv(), Ok(Order::Heard(Clip::TooLarge))));
+                assert!(matches!(
+                    orders.recv(),
+                    Ok(Order::Heard(Clip::TooLarge(Kind::Text)))
+                ));
                 // More than can wait. None may be lost.
                 for id in 0..100 {
                     let clip = piece(1);
@@ -166,7 +169,7 @@ fn a_clipboard_that_hangs_does_not_hold_up_the_helper() {
     for message in [
         MainToHelper::Begin { sound_kbps },
         MainToHelper::ClipNext { id: 7 },
-        MainToHelper::Clip(Clip::TooLarge),
+        MainToHelper::Clip(Clip::TooLarge(Kind::Text)),
         MainToHelper::End,
     ] {
         to_helper.send(&message).unwrap();

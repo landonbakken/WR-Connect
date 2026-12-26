@@ -18,7 +18,7 @@ use tokio::runtime::Builder;
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, Sleep, interval, sleep, sleep_until};
-use wr_connect_protocol::clipboard::{Clip, MAX_PIECE_LEN, MAX_TEXT_LEN};
+use wr_connect_protocol::clipboard::{Clip, Kind, MAX_PIECE_LEN};
 use wr_connect_protocol::messages::{Cursor, HostControl, Input, Place};
 use wr_connect_protocol::sound::{FULL_KBPS, Packet, data_len, kbps_beside};
 use wr_connect_protocol::video::{Frame, FrameInfo, HEADER_LEN, Ordered};
@@ -148,18 +148,21 @@ pub struct Second {
 pub enum Also {
     Nothing,
     Sound,
-    /// Sound, and at [`COPIED_AT`] the longest text is copied on both sides.
-    SoundAndText,
+    /// Sound, and at [`COPIED_AT`] this many bytes of it are copied on both sides.
+    SoundAndCopy(Kind, usize),
 }
 
 pub const COPIED_AT: usize = 8;
 
-/// The longest text, as the messages that carry it.
-fn text() -> impl Iterator<Item = Clip> {
+/// What is copied, as the messages that carry it.
+fn messages(also: Also) -> Option<impl Iterator<Item = Clip>> {
+    let Also::SoundAndCopy(kind, length) = also else {
+        return None;
+    };
     let piece = Clip::Piece(vec![0x5A; MAX_PIECE_LEN]);
-    let length = MAX_TEXT_LEN as u32;
-    let pieces = std::iter::repeat_n(piece, MAX_TEXT_LEN.div_ceil(MAX_PIECE_LEN));
-    std::iter::once(Clip::Text { length }).chain(pieces)
+    let pieces = std::iter::repeat_n(piece, length.div_ceil(MAX_PIECE_LEN));
+    let length = length as u32;
+    Some(std::iter::once(Clip::Begin { kind, length }).chain(pieces))
 }
 
 /// Connects under the first conditions, which change at the times given in seconds, and returns
@@ -269,7 +272,7 @@ async fn play(
     }
     // The host's agent and main.
     let noted = note.clone();
-    let mut copied = (also == Also::SoundAndText).then(text);
+    let mut copied = messages(also);
     if let Some(copied) = &mut copied {
         let (told, first) = (told.clone(), copied.next().unwrap());
         tokio::spawn(async move {
@@ -279,9 +282,16 @@ async fn play(
     }
     tokio::spawn(async move {
         let (mut kbps, mut size, mut id, mut captured) = (START_KBPS, 1080, 0, None);
+        // When to capture next, if that is not now. Everything else goes on until then.
+        let mut due = None;
         loop {
-            let event = events.events.recv().await;
-            let sent = match events.noticed(event).unwrap() {
+            let event = tokio::select! {
+                event = events.events.recv() => events.noticed(event).unwrap(),
+                () = sleep_until(due.unwrap_or(start)), if due.is_some() => {
+                    HostEvent::FrameSent { id }
+                }
+            };
+            let sent = match event {
                 HostEvent::Bitrate { kbps: new } => {
                     kbps = new;
                     video_kbps.store(new, Relaxed);
@@ -313,12 +323,13 @@ async fn play(
             if !sent {
                 continue;
             }
+            due = None;
             // The newest of 60 captures a second, but none twice.
             let ticks = |time: Duration| (time.as_secs_f64() * 60.0 + 0.001) as u32;
-            let mut tick = ticks(start.elapsed());
+            let tick = ticks(start.elapsed());
             if captured == Some(tick) {
-                tick += 1;
-                sleep_until(start + Duration::from_secs(1) * tick / 60).await;
+                due = Some(start + Duration::from_secs(1) * (tick + 1) / 60);
+                continue;
             }
             captured = Some(tick);
             let (new_size, keyframe, other) = picture(kbps, size);
@@ -354,12 +365,12 @@ async fn play(
     });
     let mut clip = connection.open_uni().await.unwrap();
     clip.set_priority(clipboard::PRIORITY).unwrap();
-    if also == Also::SoundAndText {
+    if let Some(messages) = messages(also) {
         let connection = connection.clone();
         tokio::spawn(async move {
             let uplink = Uplink::of(&connection).unwrap();
             sleep_until(start + Duration::from_secs(COPIED_AT as u64)).await;
-            for message in text() {
+            for message in messages {
                 let has_room = |bytes| uplink.has_room(&connection, CLIENT_UNANSWERED, bytes);
                 clipboard::send(&mut clip, &message, has_room)
                     .await

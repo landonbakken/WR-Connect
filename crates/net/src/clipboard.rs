@@ -41,8 +41,9 @@ pub async fn send(
 
 /// The least that may be on its way, which is one part and some input.
 const LEAST: u64 = 2_500;
-/// The most. The host takes twice as much before anybody has read it.
-const MOST: u64 = 32 * 1024;
+/// The most. The host takes twice as much before anybody has read it. With more, a picture would
+/// take less time, but input would be late for longer when the network suddenly gets slow.
+const MOST: u64 = 64 * 1024;
 /// More than this above the shortest round trip is a queue. QUIC may wait 25 ms with an answer.
 const QUEUE: Duration = Duration::from_millis(50);
 /// The shortest round trip is that of about this time, because the way can change.

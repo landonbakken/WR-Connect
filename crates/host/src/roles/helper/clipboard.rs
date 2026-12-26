@@ -18,7 +18,7 @@ pub fn run(orders: Receiver<Order>, mut say: Say, pulse: Pulse) {
             Taken => HelperToMain::ClipTaken,
             Problem(text) => HelperToMain::Problem(text.into()),
             // The client says so, where somebody sees it.
-            TooLargeHere | TooLargeThere => return,
+            TooLargeHere(_) | TooLargeThere(_) => return,
         });
     };
     let works = |works| match works {
