@@ -15,3 +15,5 @@ serde.workspace = true
 sha2.workspace = true
 # Compares proofs in constant time.
 subtle = "2.6.1"
+# For the version number that both sides compare.
+wr-connect-update.workspace = true
