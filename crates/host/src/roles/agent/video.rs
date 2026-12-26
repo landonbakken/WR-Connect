@@ -7,6 +7,7 @@ use std::io::{self, Write};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
+use wr_connect_net::PreciseTimers;
 use wr_connect_protocol::messages::MAX_STAT_US;
 use wr_connect_update::Outcome;
 
@@ -126,6 +127,8 @@ struct Session {
     attempts: Attempts,
     trouble_since: Option<Instant>,
     refused_since: Option<Instant>,
+    /// For the encoder.
+    _timers: PreciseTimers,
 }
 
 impl Session {
@@ -142,6 +145,7 @@ impl Session {
             attempts: Attempts::default(),
             trouble_since: None,
             refused_since: None,
+            _timers: PreciseTimers::start(),
         }
     }
 

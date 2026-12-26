@@ -43,6 +43,30 @@ fn drifting_clocks_are_forgiven() {
 }
 
 #[test]
+fn a_second_of_slow_encoding_does_not_stay() {
+    let start = Instant::now();
+    let stats = Stats::new(start);
+    let second = |second: u64, encode_ms: u64, told_ms: Option<u64>| {
+        if let Some(told) = told_ms {
+            stats.encoding(ms(told));
+        }
+        for frame in 0..50 {
+            let captured = second * 1000 + frame * 20;
+            let arrived = start + ms(captured + encode_ms);
+            stats.decoded(captured * 1000, arrived, arrived, arrived);
+        }
+        let delay = stats.report(start + ms(second * 1000), 0).delay;
+        delay.map(|(average, _)| average)
+    };
+    // The host tells what the frames of the second before took.
+    assert_eq!(second(0, 7, None), None);
+    assert_eq!(second(1, 7, Some(7)), Some(ms(7)));
+    assert_eq!(second(2, 30, Some(7)), Some(ms(30)));
+    assert_eq!(second(3, 7, Some(30)), Some(ms(7)));
+    assert_eq!(second(4, 7, Some(7)), Some(ms(7)));
+}
+
+#[test]
 fn impossible_times_do_no_harm() {
     let mut delay = Delay::default();
     let most = Duration::from_micros(u64::MAX);

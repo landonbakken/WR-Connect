@@ -45,9 +45,30 @@ impl Drop for Worker {
     }
 }
 
-/// Windows timers are otherwise up to 16 ms late, and QUIC spreads its packets out with them. It
-/// costs power, so hold it only during a session. The checks send too little to need it.
+/// Windows timers are otherwise up to 16 ms late. QUIC spreads its packets out with them, and
+/// hardware encoders wait with them. It costs power, so hold it only during a session. The checks
+/// send too little to need it.
 pub struct PreciseTimers;
+
+/// `PROCESS_POWER_THROTTLING_STATE`.
+#[cfg(windows)]
+#[repr(C)]
+struct PowerThrottling {
+    version: u32,
+    control: u32,
+    state: u32,
+}
+
+#[cfg(windows)]
+unsafe extern "system" {
+    fn GetCurrentProcess() -> isize;
+    fn SetProcessInformation(
+        process: isize,
+        class: i32,
+        information: *const PowerThrottling,
+        size: u32,
+    ) -> i32;
+}
 
 #[cfg(windows)]
 #[link(name = "winmm")]
@@ -59,9 +80,28 @@ unsafe extern "system" {
 impl PreciseTimers {
     pub fn start() -> Self {
         #[cfg(windows)]
-        // SAFETY: it only takes a number.
-        unsafe {
-            timeBeginPeriod(1);
+        {
+            const PROCESS_POWER_THROTTLING: i32 = 4;
+            const IGNORE_TIMER_RESOLUTION: u32 = 4;
+            // Controlled and off. Windows 11 otherwise ignores the request below while the program
+            // has no window that can be seen, which made every frame take 30 ms to encode. Without
+            // a request it changes nothing, so it stays. Older versions do not know it.
+            let never_ignore = PowerThrottling {
+                version: 1,
+                control: IGNORE_TIMER_RESOLUTION,
+                state: 0,
+            };
+            // SAFETY: the structure is what this class takes, and its size is passed with it. The
+            // other call only takes a number.
+            unsafe {
+                SetProcessInformation(
+                    GetCurrentProcess(),
+                    PROCESS_POWER_THROTTLING,
+                    &never_ignore,
+                    size_of::<PowerThrottling>() as u32,
+                );
+                timeBeginPeriod(1);
+            }
         }
         Self
     }

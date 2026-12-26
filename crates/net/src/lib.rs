@@ -34,3 +34,4 @@ pub use client::{
     Client, ClientEvent, ClientEvents, Connected, Ended, NotConnected, Video, connect,
 };
 pub use host::{Host, HostEvent, HostEvents};
+pub use worker::PreciseTimers;
