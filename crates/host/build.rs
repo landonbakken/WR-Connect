@@ -7,8 +7,8 @@
 //!
 //! Without them the host still builds, and says what is missing when it is needed.
 //!
-//! It also limits where Windows may load the host's DLLs from, and loads `shell32.dll` only when
-//! it is first used.
+//! It also limits where Windows may load the host's DLLs from, and loads those that need a desktop
+//! only when they are first used.
 
 use std::path::{Path, PathBuf};
 use std::{env, fs, process};
@@ -19,10 +19,17 @@ fn main() {
         // 0x800 makes Windows load this program's DLLs from System32 only, so a DLL dropped next
         // to the .exe is never loaded with full rights. The release command checks this.
         println!("cargo::rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
-        // shell32 brings in `user32.dll`, which connects to a desktop as it loads. The network role
-        // runs as an account that may have no access to one, and would then fail to start.
-        println!("cargo::rustc-link-arg-bins=/DELAYLOAD:shell32.dll");
+        // `user32.dll` connects to a desktop as it loads, and the others bring it in. The network
+        // role runs as an account that may have no access to one, and would then fail to start.
+        // The flag above is not for DLLs that are loaded later, so only those that Windows always
+        // takes from System32 may be here (its "KnownDLLs"). Load any other with
+        // `video::library`.
+        for dll in ["shell32.dll", "user32.dll", "ole32.dll"] {
+            println!("cargo::rustc-link-arg-bins=/DELAYLOAD:{dll}");
+        }
         println!("cargo::rustc-link-arg-bins=delayimp.lib");
+        // Not every one has to be in use.
+        println!("cargo::rustc-link-arg-bins=/IGNORE:4199");
     }
     if let Err(why) = embed() {
         println!("cargo::error={why}");

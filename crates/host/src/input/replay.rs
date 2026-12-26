@@ -53,6 +53,23 @@ impl<I: Injector> Replay<I> {
         }
     }
 
+    /// Takes over what an earlier program left pressed. The next `tick` releases it.
+    pub fn release_later(&mut self, keys: &[Key], buttons: &[Button]) {
+        let keys = keys.iter().filter_map(|key| {
+            let press = windows_key(*key, false)?;
+            Some((Source::Key(*key), Press::Key(press)))
+        });
+        let buttons = buttons
+            .iter()
+            .map(|button| (Source::Button(*button), Press::Button(*button)));
+        self.held
+            .extend(keys.chain(buttons).map(|(source, press)| Held {
+                source,
+                press,
+                owed: true,
+            }));
+    }
+
     pub fn handle(&mut self, input: Input, now: Instant) -> Outcome<()> {
         let late = self.tick(now);
         let done = match input {

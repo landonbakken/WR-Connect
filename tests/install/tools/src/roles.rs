@@ -65,8 +65,7 @@ fn start_both(lines: &mut Vec<String>) -> Outcome<Roles> {
         }
     };
     let words = AgentWords {
-        to_agent: r"\\.\pipe\wr-connect-test.1".into(),
-        to_main: r"\\.\pipe\wr-connect-test.2".into(),
+        pipe: "test".into(),
         main: std::process::id(),
     };
     let agent = Agent::start(&exe, Mode::Installed, session, &words)?;
