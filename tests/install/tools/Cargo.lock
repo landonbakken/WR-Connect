@@ -624,7 +624,7 @@ dependencies = [
 
 [[package]]
 name = "wr-connect-host"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -648,7 +648,7 @@ dependencies = [
 
 [[package]]
 name = "wr-connect-keeper"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "windows",
  "wr-connect-update",
@@ -657,7 +657,7 @@ dependencies = [
 
 [[package]]
 name = "wr-connect-protocol"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "hmac",
  "postcard",
@@ -669,7 +669,7 @@ dependencies = [
 
 [[package]]
 name = "wr-connect-update"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "minisign-verify",
  "serde",
@@ -679,7 +679,7 @@ dependencies = [
 
 [[package]]
 name = "wr-connect-winproc"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "windows",
  "wr-connect-update",
