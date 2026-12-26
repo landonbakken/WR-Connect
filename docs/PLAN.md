@@ -115,7 +115,7 @@ An ordinary app cannot see or control UAC prompts, the lock screen, or the login
 
 **Host key**
 
-1. On first run the host creates one long random key. It is stored under `ProgramData`, readable only by SYSTEM, administrators and the network role. It is never committed to GitHub, logged or included in a release.
+1. On first run the host creates one long random key. It is stored under `ProgramData`, readable only by SYSTEM and administrators. It is never committed to GitHub, logged or included in a release.
 2. The owner chooses *Show key* in the host tray, which needs administrator approval, and types or pastes the key into the client once. The client saves it in a file only that user can read.
 3. On each connection, both sides prove they know the key without sending it: each sends an HMAC, labelled with its own side so it cannot be echoed back, made with the key over exported keying material from that TLS session. This also proves to the client that it reached the real host, so the host's self-signed certificate needs no separate check.
 4. A wrong key gives a clear message, and repeated failures are slowed down.

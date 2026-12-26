@@ -2,7 +2,7 @@
 
 WR-Connect, a personal remote desktop: a Windows host and a client for Windows and Ubuntu, over Tailscale. The full plan, including the owner's setup and decisions, is in [docs/PLAN.md](docs/PLAN.md); `§` numbers below point to its sections. Finished items are deleted from this file, so the plan is where the full spec stays.
 
-**Status:** M0 is built and released. The owner let M1 start on 2026-12-25, before the restart and proof on the host, which are still to be done. Later sections wait for the owner test before them.
+**Status:** M0 is built and released. The owner let M1 start on 2026-12-25, before the restart test on the host, which is still to be done. Remote control from a Windows client over Tailscale works since 0.1.3. Later sections wait for the owner test before them.
 
 **Tags:** `[design]` needs the owner's approval on a choice first. `[alone]` can't run beside other work. `after:` needs that item merged first. `(?)` is unclear; the text holds the best guess.
 
@@ -34,8 +34,9 @@ These are standing rules, not tasks.
 
 The owner approved this design on 2026-12-24 (§3, §10): a small keeper service updates and rolls back a separate host program. The repo becomes public, and updates are signed on the owner's laptop.
 
-- Owner test, then stop: publish 0.1.0 and 0.1.1, install 0.1.0 on the host in one visit, and run the proof there. The steps are in [docs/HOST.md](docs/HOST.md).
-  Done when the host updated itself, a check succeeded before sign-in after a restart, and the proof's results are clear for both screens.
+- Owner test, then stop: restart the host with the proof running, and remove the proof afterwards. The steps are in [docs/HOST.md](docs/HOST.md).
+  Already shown on the host: it updates itself, and the UAC prompt and lock screen work with hardware encoding.
+  Done when an update check succeeded before sign-in after a restart, and the proof's result is clear for the login screen.
 
 ## M1: Video and basic input
 
@@ -55,11 +56,11 @@ The owner approved this design on 2026-12-24 (§3, §10): a small keeper service
 
 ## M2: Client window and immersive mode
 
-- Store the host key under `ProgramData`, readable only by SYSTEM, administrators and the network role, and the client's saved copy in a file only that user can read.
-- Add the host tray icon with status, show key, make new key, open logs and stop service. after: Store the host key
+- Let the client save the host key in a file only that user can read. Today the owner makes that file by hand. The host's own copy is done.
+- Add the host tray icon with status, show key, make new key, open logs and stop service.
   Showing or replacing the key needs administrator approval. A new key disconnects any client and shuts out every computer until it is entered there. Show clearly when someone is connected. Say why when Tailscale is not running.
 - Ask a second client with the key whether to take over, and disconnect the first with a clear message. Held keys are released on takeover.
-- Build the client window with `egui` inside the SDL3 window: saved host, *Connect*, a place to enter the host key once, and Settings. `[design]` after: Store the host key
+- Build the client window with `egui` inside the SDL3 window: saved host, *Connect*, a place to enter the host key once, and Settings. `[design]` after: Let the client save the host key
   Settings has only quality, volume, clipboard sync, start in immersive mode and update status. Quality changes only the bitrate limit, always at 1080p: Low 8 Mbps, Balanced 20 Mbps, High 40 Mbps. Store config as a readable file in the normal per-user folder.
 - Add immersive mode to the client, on by default when connecting and remembering the last choice. Done when Ctrl+Shift+I toggles it and it matches the table in §7.
   Ctrl+Shift+I is the only hotkey. Handle it locally, never send the I, and release Ctrl and Shift on the host.

@@ -11,3 +11,7 @@ proof-output/
 
 # FFmpeg and SDL3 for the client, from crates/client/fetch-libraries
 third_party/
+
+# Notes from one work session to the next
+RESUME.md
+.handoff/
