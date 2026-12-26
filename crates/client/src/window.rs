@@ -19,7 +19,7 @@ use wr_connect_protocol::messages::Cursor;
 use crate::cursor::{self, CursorReceiver, CursorSender, HostCursor, Image, Shown, Sizes};
 use crate::letterbox::Letterbox;
 #[cfg(windows)]
-use crate::media_keys::MediaKeys;
+use crate::media_keys::{self, MediaKeys};
 use crate::picture::Picture;
 
 /// A picture that owns its planes, without gaps between rows.
@@ -502,6 +502,7 @@ impl Window {
                 win_event: WindowEvent::FocusGained | WindowEvent::FocusLost,
                 ..
             } => self.hold_media_keys(),
+            Event::KeyDown { .. } => self.pass_on_media_key(&event),
             // The graphics driver restarted and the textures are gone.
             Event::RenderDeviceReset { .. } | Event::RenderTargetsReset { .. } => {
                 self.texture = None;
@@ -543,16 +544,8 @@ impl Window {
 
     #[cfg(windows)]
     fn hold_media_keys(&mut self) {
-        // SAFETY: the window is alive, and the name is SDL's own constant.
-        let real = !unsafe {
-            properties::SDL_GetPointerProperty(
-                video::SDL_GetWindowProperties(self.canvas.window().raw()),
-                video::SDL_PROP_WINDOW_WIN32_HWND_POINTER,
-                ptr::null_mut(),
-            )
-        }
-        .is_null();
         // The dummy window of a test must leave the real keyboard alone.
+        let real = !self.hwnd().is_null();
         if !(self.immersive && real && self.canvas.window().has_input_focus()) {
             self.media_keys = None;
         } else if self.media_keys.is_none() {
@@ -562,6 +555,33 @@ impl Window {
 
     #[cfg(not(windows))]
     fn hold_media_keys(&mut self) {}
+
+    /// SDL keeps a media key from Windows, so one that the host does not get is passed on here.
+    #[cfg(windows)]
+    fn pass_on_media_key(&self, event: &Event) {
+        if let Some(app_command) = media_keys::app_command(event, self.immersive) {
+            let window = self.hwnd();
+            if !window.is_null() {
+                media_keys::pass_on(window, app_command);
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn pass_on_media_key(&self, _: &Event) {}
+
+    /// Null for the dummy window of a test.
+    #[cfg(windows)]
+    fn hwnd(&self) -> *mut std::ffi::c_void {
+        // SAFETY: the window is alive, and the name is SDL's own constant.
+        unsafe {
+            properties::SDL_GetPointerProperty(
+                video::SDL_GetWindowProperties(self.canvas.window().raw()),
+                video::SDL_PROP_WINDOW_WIN32_HWND_POINTER,
+                ptr::null_mut(),
+            )
+        }
+    }
 
     /// Shows a line of plain ASCII over the picture until `expire_message` is called at `end` or
     /// later.
