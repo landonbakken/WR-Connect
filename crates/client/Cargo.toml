@@ -19,6 +19,7 @@ test = false
 sdl3 = "=0.24.0"
 wr-connect-net = { path = "../net" }
 wr-connect-protocol = { path = "../protocol" }
+wr-connect-sound = { path = "../sound" }
 wr-connect-update.workspace = true
 
 [target.'cfg(windows)'.dependencies]

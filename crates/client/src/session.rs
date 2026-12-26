@@ -4,6 +4,7 @@
 //! |---|---|
 //! | the caller's, which must be the main one | shows pictures, sends keyboard and mouse input |
 //! | video | waits for frames and decodes them |
+//! | sound | waits for sound, which a thread of SDL takes and plays |
 //! | events | waits for the cursor, the host's statistics and the end |
 
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -19,6 +20,7 @@ use crate::cursor::CursorSender;
 use crate::decode::{Decoder, SoftwareDecoder};
 use crate::immersive::{MESSAGE_TIME, is_toggle, message};
 use crate::input::Controls;
+use crate::sound;
 use crate::stats::{Report, Stats};
 use crate::window::{PictureSender, Window};
 
@@ -61,8 +63,8 @@ pub fn run(sdl: &Sdl, connected: Connected, mut options: Options) -> Result<End,
     let Connected {
         client,
         video,
+        sound,
         events,
-        ..
     } = connected;
     let decoder = SoftwareDecoder::new()?;
     let title = match options.view_only {
@@ -72,6 +74,7 @@ pub fn run(sdl: &Sdl, connected: Connected, mut options: Options) -> Result<End,
     let waiting = format!("{title} - waiting for the first picture");
     let (mut window, pictures) = Window::open(sdl, &waiting, 1280, 720)?;
     let cursors = window.cursor_sender();
+    let audio = sound::start(sdl);
     let stats = &Stats::new(Instant::now());
     let (tell, ended) = mpsc::channel();
     thread::scope(|scope| {
@@ -82,6 +85,9 @@ pub fn run(sdl: &Sdl, connected: Connected, mut options: Options) -> Result<End,
                 let _ = failed.send(End::Undecodable(why));
             }
         });
+        if audio.is_some() {
+            scope.spawn(move || sound::play(sound));
+        }
         scope.spawn(move || read_events(events, &cursors, stats, &tell));
         let end = show(&mut window, title, &client, &ended, stats, &mut options);
         // What follows may take a while, and nothing handles keys then.
@@ -89,7 +95,7 @@ pub fn run(sdl: &Sdl, connected: Connected, mut options: Options) -> Result<End,
         if let Some((_, report)) = options.stats {
             report(stats.report(Instant::now(), window.shown()));
         }
-        // Says goodbye, which also ends both threads.
+        // Says goodbye, which also ends the threads.
         drop(client);
         end
     })

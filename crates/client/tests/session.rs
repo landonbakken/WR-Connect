@@ -470,6 +470,7 @@ fn the_host_stops(sdl: &Sdl) {
 #[test]
 fn sessions() {
     sdl3::hint::set("SDL_VIDEO_DRIVER", "dummy");
+    sdl3::hint::set("SDL_AUDIO_DRIVER", "dummy");
     sdl3::hint::set("SDL_RENDER_DRIVER", "software");
     let sdl = sdl3::init().unwrap();
     pictures_and_input(&sdl);

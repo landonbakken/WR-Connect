@@ -1,12 +1,10 @@
 //! Play/pause, stop, next and previous on Windows. SDL's keyboard grab takes the other system
 //! keys, but not these, so in immersive mode a hook keeps them from this computer. Outside it
-//! they are passed on to this computer, because SDL keeps their key messages from Windows.
+//! nothing is done: Windows itself sends the window the command (`WM_APPCOMMAND`), which SDL
+//! leaves to Windows, and so it reaches the media player. Passing it on here too would press the
+//! key twice.
 
-use std::ffi::c_void;
-
-use sdl3::event::Event;
-use sdl3::keyboard::Scancode;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -14,9 +12,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_MEDIA_STOP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, FAPPCOMMAND_KEY, GetForegroundWindow, GetWindowThreadProcessId, HC_ACTION,
-    HHOOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, LLKHF_UP, PostMessageW,
-    SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APPCOMMAND,
+    CallNextHookEx, GetForegroundWindow, GetWindowThreadProcessId, HC_ACTION, HHOOK,
+    KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, LLKHF_UP, PostMessageW, SetWindowsHookExW,
+    UnhookWindowsHookEx, WH_KEYBOARD_LL,
 };
 
 /// Takes the keys until it is dropped. Windows ends it with the program too, and passes keys on
@@ -63,50 +61,6 @@ pub fn key_message(scancode: u32, extended: bool, up: bool) -> isize {
     let bits =
         1 | (scancode & 0xFF) << 16 | u32::from(extended) << 24 | if up { 0b11 << 30 } else { 0 };
     bits as isize
-}
-
-/// Windows' number for what a media key asks for, an `APPCOMMAND_MEDIA_*`.
-pub fn command(scancode: Scancode) -> Option<u16> {
-    match scancode {
-        Scancode::MediaNextTrack => Some(11),
-        Scancode::MediaPreviousTrack => Some(12),
-        Scancode::MediaStop => Some(13),
-        Scancode::MediaPlayPause => Some(14),
-        _ => None,
-    }
-}
-
-/// The second half of the `WM_APPCOMMAND` to pass on to this computer, if this event calls for
-/// one: a media key that went down, not a repeat, while immersive mode is off. The host is not
-/// told about the key then.
-pub fn app_command(event: &Event, immersive: bool) -> Option<isize> {
-    let Event::KeyDown {
-        scancode: Some(scancode),
-        repeat: false,
-        ..
-    } = *event
-    else {
-        return None;
-    };
-    // The command and what it came from are the high half. No held keys or buttons in the low.
-    let high = u32::from(command(scancode).filter(|_| !immersive)?) | FAPPCOMMAND_KEY;
-    Some((high << 16) as isize)
-}
-
-/// Sends our window the command, which hands it on to Windows, and Windows to the media player.
-/// It is queued, so that nothing here waits for that.
-///
-/// `window` must be the `HWND` of a window of this program.
-pub fn pass_on(window: *mut c_void, app_command: isize) {
-    // SAFETY: the message holds no pointers. Windows checks the window.
-    let _ = unsafe {
-        PostMessageW(
-            Some(HWND(window)),
-            WM_APPCOMMAND,
-            WPARAM(window as usize),
-            LPARAM(app_command),
-        )
-    };
 }
 
 /// Windows calls this for every key, on the thread that made the hook.

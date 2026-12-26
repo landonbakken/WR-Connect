@@ -36,11 +36,6 @@ These are standing rules, not tasks.
 
 Windows client first. Ubuntu follows in Stage 4, so keep code that depends on the OS in its own files.
 
-### Sound
-
-- Play the sound on the client with a 30-60 ms adaptive buffer and Opus loss concealment. Done when a video on the host plays cleanly and in time, and the delay does not grow.
-  Correct clock drift gradually. Stay within about 80 ms of the picture, but never delay the picture for sound.
-
 ### Clipboard
 
 Everything on the clipboard works both ways, host to client and client to host: text, images, and files in Stage 2.
@@ -49,11 +44,6 @@ Everything on the clipboard works both ways, host to client and client to host: 
   Use a content hash and origin marker to prevent loops. Lowest priority, so it never delays input. Skip items that password managers mark as private. Say so when something is too large.
 - Sync clipboard images both ways as PNG, up to 20 MB each. Done when a large image causes no input lag. after: Sync clipboard text
   Check the decoded dimensions before allocating memory.
-
-### Hotkeys
-
-- Make the volume up, volume down and mute keys change only the client's volume. `(?)`
-  Best guess: that is the sound the owner hears, and the host's speakers stay as they are. Today the keys may act on both computers. Check that sound still arrives when the host itself is muted.
 
 - Owner try-out, then stop: sound, text and images both ways, and the hotkeys above.
 

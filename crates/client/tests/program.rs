@@ -16,6 +16,7 @@ fn run(words: &[&str]) -> Output {
     let mut command = Command::new(program);
     command.args(words);
     command.env("SDL_VIDEO_DRIVER", "dummy");
+    command.env("SDL_AUDIO_DRIVER", "dummy");
     command.env("SDL_RENDER_DRIVER", "software");
     command.output().unwrap()
 }
