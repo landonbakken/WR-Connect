@@ -55,11 +55,6 @@ The owner approved this design on 2026-12-24 (§3, §10): a small keeper service
   The host creates one long random key on first run. Each side sends an HMAC, labelled with its own side, made with the key over exported keying material from the TLS session, so the key itself is never sent. Its format never changes, because it runs before the version check. Reject all input, video and clipboard messages until it passes. A wrong key gives a clear message, and repeated failures are slowed down. Until the tray exists, both sides read the key from a file outside the repo.
 - Bind the host to one configurable UDP port on the Tailscale interface only, found with `tailscale ip -4` or by interface address, with LAN access as an explicit setting. after: Add the QUIC connection
   If Tailscale is not running, wait, retry and report why. The client accepts an IP address or a MagicDNS name.
-- Capture the primary monitor in `crates/host` with DXGI Desktop Duplication. Done when capture recovers by itself from each interruption below. after: Add `crates/protocol`
-  Recreate capture on `DXGI_ERROR_ACCESS_LOST`, resolution changes, HDR being on and display sleep. Get the cursor shape separately from the image.
-- Convert BGRA to NV12 on the GPU (BT.709 limited range, signalled in the stream) at 1080p, without copying frames to the CPU. Scale down only if the desktop is larger, keeping its aspect ratio. after: Capture the primary monitor
-- Encode H.264 with Media Foundation hardware encoding behind an encoder trait, so a vendor encoder can replace it. Done when it sustains 1080p60. after: Convert BGRA to NV12
-  Low-latency mode, no B-frames, no lookahead. Keyframes on connect, on request and after a resolution change. Start at 15 Mbps.
 - Write basic statistics to the log: FPS, bitrate, round-trip time, loss, encode and decode time, and estimated latency. Done when growing delay would be visible. after: Show video in an SDL3 window
 - Stop sending video when the screen is unchanged, apart from a few extra frames after motion so text sharpens, and send a heartbeat so a still screen is not seen as a dead connection. after: Encode H.264
 - Decode H.264 in the client with FFmpeg software decoding (LGPL build, dynamically linked) behind a decoder trait. It stays as the permanent fallback. after: Add video packetizing
@@ -73,6 +68,7 @@ The owner approved this design on 2026-12-24 (§3, §10): a small keeper service
   The client also sends an explicit release-all on focus loss. Each heartbeat carries the full set of held keys, so one still held after a short dropout is pressed again. M2 adds the immersive toggle and takeover cases.
 - Add a simulated network with delay, jitter and loss to the automated tests. after: Add video packetizing
 - Owner test, then stop: hand over exact build, run and test instructions.
+  Include what could not be tested without the host: capture coming back after a resolution change, HDR on and off, display sleep, UAC and lock, and hardware encoding on its graphics card.
   Done when the owner can use the host from Windows and Ubuntu clients over Tailscale for 15 minutes with no crash, growing delay or stuck keys.
 
 ## M2: Client window and immersive mode
