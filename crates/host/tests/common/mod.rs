@@ -1,7 +1,7 @@
 //! Made-up desktop images and a look at the result. Only tests copy pictures to normal memory.
 
 use windows::Win32::Foundation::HMODULE;
-use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_WARP};
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use wr_connect_host::video::capture::Image;
@@ -40,11 +40,6 @@ pub fn device(kind: D3D_DRIVER_TYPE) -> ID3D11Device {
         .unwrap();
     }
     device.unwrap()
-}
-
-/// Microsoft's graphics card in software, which every Windows has.
-pub fn software_device() -> ID3D11Device {
-    device(D3D_DRIVER_TYPE_WARP)
 }
 
 /// Which patch a pixel is in: four across, two down.
@@ -91,37 +86,6 @@ pub struct Nv12 {
 }
 
 impl Nv12 {
-    pub fn read(device: &ID3D11Device, texture: &ID3D11Texture2D) -> Self {
-        let mut desc = gpu::describe(texture);
-        assert_eq!(desc.Format, DXGI_FORMAT_NV12);
-        let size = (desc.Width, desc.Height);
-        desc.Usage = D3D11_USAGE_STAGING;
-        desc.BindFlags = 0;
-        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-        let mut data = Vec::new();
-        let context = gpu::context(device).unwrap();
-        // SAFETY: the copy has the same shape. NV12 has half as many extra rows for colour, and
-        // only the picture's own width of each row is read.
-        unsafe {
-            let mut copy = None;
-            device
-                .CreateTexture2D(&desc, None, Some(&mut copy))
-                .unwrap();
-            let copy = copy.unwrap();
-            context.CopyResource(&copy, texture);
-            let mut map = D3D11_MAPPED_SUBRESOURCE::default();
-            context
-                .Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut map))
-                .unwrap();
-            for row in 0..(size.1 * 3 / 2) as usize {
-                let start = (map.pData as *const u8).add(row * map.RowPitch as usize);
-                data.extend_from_slice(std::slice::from_raw_parts(start, size.0 as usize));
-            }
-            context.Unmap(&copy, 0);
-        }
-        Self { size, data }
-    }
-
     pub fn luma(&self, x: u32, y: u32) -> u8 {
         self.data[(y * self.size.0 + x) as usize]
     }

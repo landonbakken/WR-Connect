@@ -4,10 +4,49 @@
 
 mod common;
 
-use common::{Nv12, PATCHES, desktop, patch_at, patches, software_device};
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use common::{Nv12, PATCHES, desktop, patch_at, patches};
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
+use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use wr_connect_host::video::convert::{Converter, MAX_SIZE, output_size};
+use wr_connect_host::video::gpu;
+
+/// Microsoft's graphics card in software, which every Windows has.
+fn software_device() -> ID3D11Device {
+    common::device(D3D_DRIVER_TYPE_WARP)
+}
+
+/// Copies a texture into normal memory.
+fn read(device: &ID3D11Device, texture: &ID3D11Texture2D) -> Nv12 {
+    let mut desc = gpu::describe(texture);
+    assert_eq!(desc.Format, DXGI_FORMAT_NV12);
+    let size = (desc.Width, desc.Height);
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+    let mut data = Vec::new();
+    let context = gpu::context(device).unwrap();
+    // SAFETY: the copy has the same shape. NV12 has half as many extra rows for colour, and
+    // only the picture's own width of each row is read.
+    unsafe {
+        let mut copy = None;
+        device
+            .CreateTexture2D(&desc, None, Some(&mut copy))
+            .unwrap();
+        let copy = copy.unwrap();
+        context.CopyResource(&copy, texture);
+        let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+        context
+            .Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut map))
+            .unwrap();
+        for row in 0..(size.1 * 3 / 2) as usize {
+            let start = (map.pData as *const u8).add(row * map.RowPitch as usize);
+            data.extend_from_slice(std::slice::from_raw_parts(start, size.0 as usize));
+        }
+        context.Unmap(&copy, 0);
+    }
+    Nv12 { size, data }
+}
 
 #[test]
 fn only_a_larger_desktop_is_scaled_and_it_keeps_its_shape() {
@@ -42,7 +81,7 @@ fn colours_are_bt709_limited_range() {
     // One converter takes every size, larger and smaller.
     for size in [(1920, 1080), (640, 360), (3840, 2160), (2560, 1600)] {
         let nv12 = converter.convert(&patches(&device, size)).unwrap();
-        let picture = Nv12::read(&device, &nv12);
+        let picture = read(&device, &nv12);
         assert_eq!(picture.size, output_size(size));
         picture.check_patches(1.0);
     }
@@ -78,7 +117,7 @@ fn an_hdr_desktop_gives_the_same_colours() {
     });
     image.white = white;
     let nv12 = Converter::new().convert(&image).unwrap();
-    Nv12::read(&device, &nv12).check_patches(1.0);
+    read(&device, &nv12).check_patches(1.0);
 
     // Highlights become white and do not wrap around.
     let bright = desktop(&device, size, DXGI_FORMAT_R16G16B16A16_FLOAT, |_, _| {
@@ -86,7 +125,7 @@ fn an_hdr_desktop_gives_the_same_colours() {
         [c[0], c[1], c[0], c[1], c[0], c[1], 0, 0]
     });
     let nv12 = Converter::new().convert(&bright).unwrap();
-    let picture = Nv12::read(&device, &nv12);
+    let picture = read(&device, &nv12);
     assert_eq!(
         (picture.luma(9, 9), picture.chroma(9, 9)),
         (235, [128, 128])
@@ -105,7 +144,7 @@ fn pixels_stay_sharp_and_colour_sits_on_the_left_column() {
                 [0, 0, 0, 255]
             }
         });
-        Nv12::read(&device, &Converter::new().convert(&image).unwrap())
+        read(&device, &Converter::new().convert(&image).unwrap())
     };
     let even = picture(20);
     let row: Vec<u8> = (18..23).map(|x| even.luma(x, 30)).collect();
@@ -132,6 +171,6 @@ fn a_real_card_gives_the_same_colours() {
     let mut converter = Converter::new();
     for size in [(1920, 1080), (3840, 2160)] {
         let nv12 = converter.convert(&patches(&device, size)).unwrap();
-        Nv12::read(&device, &nv12).check_patches(1.0);
+        read(&device, &nv12).check_patches(1.0);
     }
 }

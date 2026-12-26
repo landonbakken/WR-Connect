@@ -1,0 +1,629 @@
+//! H.264 encoding: the trait, and Media Foundation behind it, in hardware or in software.
+
+use super::h264::Headers;
+use super::media::{Media, sample_bytes};
+use super::{Explain, convert, gpu};
+use std::collections::VecDeque;
+use std::mem::ManuallyDrop;
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::LUID;
+use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
+use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Media::MediaFoundation::*;
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::Variant::VARIANT;
+use windows::core::{GUID, Interface, PWSTR};
+use wr_connect_update::Outcome;
+
+pub const START_BITRATE: u32 = 15_000_000;
+const FPS: u32 = 60;
+
+/// Frames that may be inside the encoder at once. One texture must stay free to draw on.
+const MAX_INSIDE: usize = convert::TEXTURES - 1;
+
+/// An encoder that takes no frame for this long has failed.
+const STUCK: Duration = Duration::from_secs(1);
+
+/// One frame of H.264 with start codes (Annex B).
+#[derive(Debug)]
+pub struct Encoded {
+    pub data: Vec<u8>,
+    /// A decoder can start here: the headers (SPS and PPS) are included.
+    pub keyframe: bool,
+    /// The capture time that was given with the picture.
+    pub captured_us: u64,
+    pub encode_time: Duration,
+}
+
+/// Turns NV12 textures into H.264 without B-frames, so each frame can be shown at once.
+///
+/// The first frame is a keyframe, and so is the first after another size or graphics card.
+/// After an error the next picture starts the encoder again, with a keyframe.
+pub trait Encoder {
+    /// Starts encoding a picture. The texture must stay as it is until the frame is received or
+    /// three more pictures have been submitted.
+    fn submit(&mut self, picture: &ID3D11Texture2D, captured_us: u64) -> Outcome<()>;
+
+    /// The next finished frame, in order. Waits up to `wait` if one is being encoded, and
+    /// returns `None` at once if not.
+    fn receive(&mut self, wait: Duration) -> Outcome<Option<Encoded>>;
+
+    /// Makes the next submitted picture a keyframe.
+    fn request_keyframe(&mut self);
+
+    /// In bits per second, from the next picture on. An encoder that cannot change while running
+    /// starts again, with a keyframe.
+    fn set_bitrate(&mut self, bitrate: u32);
+
+    /// Which encoder is in use and anything unusual about it, for the log.
+    fn describe(&self) -> String;
+}
+
+/// The graphics card's own encoder, or Microsoft's software encoder if that does not work.
+pub struct MediaFoundation {
+    bitrate: u32,
+    keyframe: bool,
+    running: Option<Running>,
+    /// Why the hardware encoder is not used.
+    only_software: Option<String>,
+    /// The graphics card that this is about. After a reset or a change it gets a new chance.
+    device: Option<ID3D11Device>,
+    never_hardware: bool,
+}
+
+impl MediaFoundation {
+    pub fn new() -> Self {
+        Self {
+            bitrate: START_BITRATE,
+            keyframe: false,
+            running: None,
+            only_software: None,
+            device: None,
+            never_hardware: false,
+        }
+    }
+
+    /// Never uses the graphics card's encoder.
+    pub fn software() -> Self {
+        Self {
+            never_hardware: true,
+            ..Self::new()
+        }
+    }
+
+    fn start(&mut self, device: &ID3D11Device, size: (u32, u32)) -> Outcome<Running> {
+        if self.device.as_ref() != Some(device) {
+            self.device = Some(device.clone());
+            self.only_software = None;
+        }
+        if self.only_software.is_none() && !self.never_hardware {
+            match Running::hardware(device, size, self.bitrate) {
+                Ok(running) => return Ok(running),
+                Err(why) => self.only_software = Some(why),
+            }
+        }
+        Running::software(device, size, self.bitrate)
+    }
+
+    /// Stops an encoder that failed. Hardware that never gave a frame is not tried again.
+    fn check<T>(&mut self, result: Outcome<T>) -> Outcome<T> {
+        if let Err(why) = &result
+            && let Some(failed) = self.running.take()
+            && failed.events.is_some()
+            && !failed.has_worked
+        {
+            self.only_software = Some(why.clone());
+        }
+        result
+    }
+
+    fn try_submit(&mut self, picture: &ID3D11Texture2D, captured_us: u64) -> Outcome<()> {
+        let desc = gpu::describe(picture);
+        // SAFETY: a live texture.
+        let device = unsafe { picture.GetDevice() }.explain("Using the graphics card")?;
+        let size = (desc.Width, desc.Height);
+        let mut running = match self.running.take() {
+            Some(running) if running.size == size && running.device == device => running,
+            _ => self.start(&device, size)?,
+        };
+        if self.keyframe && running.has_input && !running.set(&CODECAPI_AVEncVideoForceKeyFrame, 1)
+        {
+            // It cannot do that, but a new one always starts with a keyframe.
+            drop(running);
+            running = self.start(&device, size)?;
+        }
+        self.keyframe = false;
+        self.running.insert(running).submit(picture, captured_us)
+    }
+}
+
+impl Default for MediaFoundation {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Encoder for MediaFoundation {
+    fn submit(&mut self, picture: &ID3D11Texture2D, captured_us: u64) -> Outcome<()> {
+        let result = self.try_submit(picture, captured_us);
+        self.check(result)
+    }
+
+    fn receive(&mut self, wait: Duration) -> Outcome<Option<Encoded>> {
+        let Some(running) = &mut self.running else {
+            return Ok(None);
+        };
+        let result = running.receive(wait);
+        self.check(result)
+    }
+
+    fn request_keyframe(&mut self) {
+        self.keyframe = true;
+    }
+
+    fn set_bitrate(&mut self, bitrate: u32) {
+        let bitrate = bitrate.max(1);
+        if bitrate == self.bitrate {
+            return;
+        }
+        self.bitrate = bitrate;
+        // Microsoft's encoder takes the setting, but follows it only after seconds or never.
+        if let Some(running) = &self.running
+            && (running.events.is_none() || !running.set(&CODECAPI_AVEncCommonMeanBitRate, bitrate))
+        {
+            // A new one starts with the next picture.
+            self.running = None;
+        }
+    }
+
+    fn describe(&self) -> String {
+        let mut text = match &self.running {
+            Some(running) => running.name.clone(),
+            None => "no encoder is running".into(),
+        };
+        if let Some(why) = &self.only_software {
+            text += &format!("; the hardware encoder is not used: {why}");
+        }
+        if let Some(running) = &self.running
+            && !running.refused.is_empty()
+        {
+            text += &format!("; it does not support: {}", running.refused.join(", "));
+        }
+        text
+    }
+}
+
+/// One encoder, set up for one size on one graphics card.
+struct Running {
+    media: &'static Media,
+    name: String,
+    /// Settings that the encoder does not know. Encoders may leave out most of them.
+    refused: Vec<&'static str>,
+    transform: IMFTransform,
+    settings: ICodecAPI,
+    /// Only hardware encoders work through events.
+    events: Option<IMFMediaEventGenerator>,
+    device: ID3D11Device,
+    size: (u32, u32),
+    /// Pictures that the hardware has asked for.
+    wanted: u32,
+    own_samples: bool,
+    output_size: u32,
+    inside: Inside,
+    ready: VecDeque<Encoded>,
+    headers: Headers,
+    has_input: bool,
+    has_worked: bool,
+    _manager: Option<IMFDXGIDeviceManager>,
+}
+
+/// The frames that the encoder is working on, to match its output with what went in.
+#[derive(Default)]
+pub struct Inside {
+    frames: VecDeque<(i64, u64, Instant)>,
+    last_time: i64,
+}
+
+impl Inside {
+    /// In units of 100 nanoseconds, like all times here.
+    const APART: i64 = 20_000;
+
+    /// Notes a picture and returns the time to give the encoder. That must always go up, even if
+    /// the same image is sent again.
+    pub fn enter(&mut self, captured_us: u64, now: Instant) -> i64 {
+        let captured = i64::try_from(captured_us)
+            .unwrap_or(i64::MAX / 20)
+            .saturating_mul(10)
+            .min(i64::MAX / 2);
+        let time = captured.max(self.last_time + Self::APART);
+        self.last_time = time;
+        self.frames.push_back((time, captured_us, now));
+        time
+    }
+
+    /// Finds the picture of a finished frame: its capture time and when it went in. Older ones
+    /// were dropped by the encoder. Encoders may round the time a little.
+    pub fn leave(&mut self, time: i64) -> Option<(u64, Instant)> {
+        let limit = time.saturating_add(Self::APART / 2);
+        let dropped = self.frames.iter().filter(|(t, ..)| *t <= limit).count();
+        self.frames.drain(..dropped.saturating_sub(1));
+        self.frames.pop_front().map(|(_, us, at)| (us, at))
+    }
+
+    pub fn len(&self) -> usize {
+        self.frames.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+}
+
+impl Running {
+    fn hardware(device: &ID3D11Device, size: (u32, u32), bitrate: u32) -> Outcome<Self> {
+        let media = Media::get()?;
+        let mut problem = "the graphics card has no H.264 encoder that Windows can use".into();
+        for activate in media.hardware_encoders(card_of(device)?)? {
+            let name = friendly_name(&activate);
+            match Self::open_hardware(media, &activate, device, size, bitrate, &name) {
+                Ok(running) => return Ok(running),
+                Err(why) => problem = format!("{name}: {why}"),
+            }
+        }
+        Err(problem)
+    }
+
+    fn open_hardware(
+        media: &'static Media,
+        activate: &IMFActivate,
+        device: &ID3D11Device,
+        size: (u32, u32),
+        bitrate: u32,
+        name: &str,
+    ) -> Outcome<Self> {
+        let what = "Starting the encoder";
+        let manager = media.device_manager(device)?;
+        // SAFETY: COM calls on live objects, in the order the documentation asks for. The
+        // manager is kept for as long as the encoder.
+        unsafe {
+            let transform: IMFTransform = activate.ActivateObject().explain(what)?;
+            transform
+                .GetAttributes()
+                .and_then(|a| a.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1))
+                .explain(what)?;
+            transform
+                .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)
+                .explain("Giving the encoder the graphics card")?;
+            let events = transform.cast().explain(what)?;
+            Self::begin(
+                media,
+                name.into(),
+                transform,
+                Some((events, manager)),
+                device,
+                size,
+                bitrate,
+            )
+        }
+    }
+
+    fn software(device: &ID3D11Device, size: (u32, u32), bitrate: u32) -> Outcome<Self> {
+        let media = Media::get()?;
+        let transform = media.microsoft(&CLSID_MSH264EncoderMFT)?;
+        let name = "Microsoft's software encoder".into();
+        Self::begin(media, name, transform, None, device, size, bitrate)
+    }
+
+    fn begin(
+        media: &'static Media,
+        name: String,
+        transform: IMFTransform,
+        hardware: Option<(IMFMediaEventGenerator, IMFDXGIDeviceManager)>,
+        device: &ID3D11Device,
+        size: (u32, u32),
+        bitrate: u32,
+    ) -> Outcome<Self> {
+        let what = "Setting up the encoder";
+        let (events, manager) = hardware.unzip();
+        let mut new = Self {
+            media,
+            name,
+            refused: Vec::new(),
+            settings: transform.cast().explain(what)?,
+            transform,
+            events,
+            device: device.clone(),
+            size,
+            wanted: 0,
+            own_samples: false,
+            output_size: 0,
+            inside: Inside::default(),
+            ready: VecDeque::new(),
+            headers: Headers::default(),
+            has_input: false,
+            has_worked: false,
+            _manager: manager,
+        };
+        // Settings come before the formats, and the output format before the input format.
+        for (setting, id, value) in [
+            (
+                "constant bitrate",
+                CODECAPI_AVEncCommonRateControlMode,
+                eAVEncCommonRateControlMode_CBR.0 as u32,
+            ),
+            ("bitrate", CODECAPI_AVEncCommonMeanBitRate, bitrate),
+            ("no B-frames", CODECAPI_AVEncMPVDefaultBPictureCount, 0),
+        ] {
+            if !new.set(&id, value) {
+                new.refused.push(setting);
+            }
+        }
+        for (setting, id) in [
+            ("low latency", CODECAPI_AVLowLatencyMode),
+            // Compresses better. Microsoft's encoder has it off.
+            ("CABAC", CODECAPI_AVEncH264CABACEnable),
+        ] {
+            if !new.set(&id, true) {
+                new.refused.push(setting);
+            }
+        }
+        // Keyframes only when asked for. They are large, and nothing is gained by regular ones.
+        if ![u32::MAX, 1000]
+            .iter()
+            .any(|frames| new.set(&CODECAPI_AVEncMPVGOPSize, *frames))
+        {
+            new.refused.push("no regular keyframes");
+        }
+
+        let output = new.format(&MFVideoFormat_H264)?;
+        let input = new.format(&MFVideoFormat_NV12)?;
+        // SAFETY: COM calls on live objects.
+        unsafe {
+            output
+                .SetUINT32(&MF_MT_AVG_BITRATE, bitrate)
+                .explain(what)?;
+            output
+                .SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)
+                .explain(what)?;
+            new.transform
+                .SetOutputType(0, &output, 0)
+                .explain("Choosing H.264 at this size")?;
+            new.transform
+                .SetInputType(0, &input, 0)
+                .explain("Choosing the encoder's picture format")?;
+            let info = new.transform.GetOutputStreamInfo(0).explain(what)?;
+            let own =
+                MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0;
+            new.own_samples = info.dwFlags & own as u32 != 0;
+            // Larger than a frame can get.
+            new.output_size = info.cbSize.max(size.0 * size.1 * 3 / 2);
+            for message in [
+                MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+                MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+            ] {
+                new.transform.ProcessMessage(message, 0).explain(what)?;
+            }
+        }
+        new.learn_headers();
+        Ok(new)
+    }
+
+    /// Returns false if the encoder does not take the setting.
+    fn set(&self, id: &GUID, value: impl Into<VARIANT>) -> bool {
+        // SAFETY: a live object and a valid value.
+        unsafe { self.settings.SetValue(id, &value.into()) }.is_ok()
+    }
+
+    fn format(&self, subtype: &GUID) -> Outcome<IMFMediaType> {
+        let pair = |a: u32, b: u32| u64::from(a) << 32 | u64::from(b);
+        let format = self.media.video_type(subtype)?;
+        // SAFETY: plain attribute writes.
+        unsafe {
+            for (key, value) in [
+                (&MF_MT_FRAME_SIZE, pair(self.size.0, self.size.1)),
+                (&MF_MT_FRAME_RATE, pair(FPS, 1)),
+                (&MF_MT_PIXEL_ASPECT_RATIO, pair(1, 1)),
+            ] {
+                format.SetUINT64(key, value).explain("Describing video")?;
+            }
+            for (key, value) in [
+                (&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0),
+                (&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0),
+                (&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0),
+                (&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0),
+                (&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0),
+            ] {
+                format
+                    .SetUINT32(key, value as u32)
+                    .explain("Describing video")?;
+            }
+        }
+        Ok(format)
+    }
+
+    fn submit(&mut self, picture: &ID3D11Texture2D, captured_us: u64) -> Outcome<()> {
+        let what = "Giving the encoder a picture";
+        let start = Instant::now();
+        self.pump()?;
+        while self.events.is_some() && (self.wanted == 0 || self.inside.len() >= MAX_INSIDE) {
+            if start.elapsed() > STUCK {
+                return Err("The encoder stopped responding.".into());
+            }
+            nap();
+            self.pump()?;
+        }
+        let sample = self.media.sample(&self.media.texture(picture)?)?;
+        let time = self.inside.enter(captured_us, Instant::now());
+        // SAFETY: COM calls on live objects.
+        unsafe {
+            sample.SetSampleTime(time).explain(what)?;
+            sample
+                .SetSampleDuration(10_000_000 / i64::from(FPS))
+                .explain(what)?;
+            self.transform.ProcessInput(0, &sample, 0).explain(what)?;
+        }
+        self.wanted = self.wanted.saturating_sub(1);
+        self.has_input = true;
+        Ok(())
+    }
+
+    fn receive(&mut self, wait: Duration) -> Outcome<Option<Encoded>> {
+        let start = Instant::now();
+        loop {
+            self.pump()?;
+            let frame = self.ready.pop_front();
+            let give_up = self.inside.is_empty() || start.elapsed() >= wait;
+            // The software encoder works inside the calls, so waiting would change nothing.
+            if frame.is_some() || give_up || self.events.is_none() {
+                return Ok(frame);
+            }
+            nap();
+        }
+    }
+
+    /// Takes what the encoder has ready, without waiting.
+    fn pump(&mut self) -> Outcome<()> {
+        let what = "Encoding";
+        let Some(events) = self.events.clone() else {
+            while self.take()? {}
+            return Ok(());
+        };
+        loop {
+            // SAFETY: COM calls on live objects. The status carries errors from the encoder's
+            // own threads.
+            let kind = unsafe {
+                let event = match events.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
+                    Ok(event) => event,
+                    Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => return Ok(()),
+                    Err(e) => return Err(e).explain(what),
+                };
+                event.GetStatus().explain(what)?.ok().explain(what)?;
+                MF_EVENT_TYPE(event.GetType().explain(what)? as i32)
+            };
+            if kind == METransformNeedInput {
+                self.wanted += 1;
+            } else if kind == METransformHaveOutput {
+                self.take()?;
+            }
+        }
+    }
+
+    /// Moves one frame to `ready`. Returns false if the encoder needs more pictures first.
+    fn take(&mut self) -> Outcome<bool> {
+        let what = "Taking video from the encoder";
+        let sample = if self.own_samples {
+            None
+        } else {
+            Some(self.media.sample(&self.media.memory(self.output_size)?)?)
+        };
+        let mut output = [MFT_OUTPUT_DATA_BUFFER {
+            pSample: ManuallyDrop::new(sample),
+            ..Default::default()
+        }];
+        let mut status = 0;
+        // SAFETY: the sample and the event list are moved out of the structure exactly once,
+        // whatever the result.
+        let (result, sample) = unsafe {
+            let result = self.transform.ProcessOutput(0, &mut output, &mut status);
+            drop(ManuallyDrop::take(&mut output[0].pEvents));
+            (result, ManuallyDrop::take(&mut output[0].pSample))
+        };
+        match result {
+            Ok(()) => {}
+            Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(false),
+            Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                // SAFETY: COM calls on a live object.
+                unsafe {
+                    self.transform
+                        .GetOutputAvailableType(0, 0)
+                        .and_then(|format| self.transform.SetOutputType(0, &format, 0))
+                }
+                .explain("Accepting the encoder's new format")?;
+                self.learn_headers();
+                return Ok(true);
+            }
+            Err(e) => return Err(e).explain(what),
+        }
+        let sample = sample.ok_or("The encoder reported a frame but gave nothing.")?;
+        // SAFETY: a live object.
+        let time = unsafe { sample.GetSampleTime() }.explain(what)?;
+        let (data, keyframe) = self.headers.complete(sample_bytes(&sample)?)?;
+        let (captured_us, started) = self
+            .inside
+            .leave(time)
+            .ok_or("The encoder gave more frames than it was given.")?;
+        self.has_worked = true;
+        self.ready.push_back(Encoded {
+            data,
+            keyframe,
+            captured_us,
+            encode_time: started.elapsed(),
+        });
+        Ok(true)
+    }
+
+    /// Some encoders give the headers with the format. If not, they come with the first frame.
+    fn learn_headers(&mut self) {
+        let mut headers = [0u8; 1024];
+        let mut used = 0;
+        // SAFETY: the buffer's length is passed with it.
+        let read = unsafe {
+            self.transform.GetOutputCurrentType(0).and_then(|format| {
+                format.GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut headers, Some(&mut used))
+            })
+        };
+        if read.is_ok()
+            && let Some(headers) = headers.get(..used as usize)
+        {
+            self.headers.learn(headers);
+        }
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        // SAFETY: the last use of the encoder. Hardware encoders must be told to shut down.
+        unsafe {
+            let _ = self
+                .transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+            if let Ok(shutdown) = self.transform.cast::<IMFShutdown>() {
+                let _ = shutdown.Shutdown();
+            }
+        }
+    }
+}
+
+/// Short next to the time that a frame takes to encode.
+fn nap() {
+    std::thread::sleep(Duration::from_micros(200));
+}
+
+fn card_of(device: &ID3D11Device) -> Outcome<LUID> {
+    // SAFETY: COM calls on live objects.
+    unsafe {
+        device
+            .cast::<IDXGIDevice>()
+            .and_then(|d| d.GetAdapter())
+            .and_then(|a| a.GetDesc())
+    }
+    .map(|desc| desc.AdapterLuid)
+    .explain("Reading the graphics card")
+}
+
+fn friendly_name(activate: &IMFActivate) -> String {
+    let mut text = PWSTR::null();
+    let mut length = 0;
+    // SAFETY: Windows allocates the string. It is copied, then freed once.
+    unsafe {
+        if activate
+            .GetAllocatedString(&MFT_FRIENDLY_NAME_Attribute, &mut text, &mut length)
+            .is_err()
+        {
+            return "a hardware encoder without a name".into();
+        }
+        let name = text.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(text.0 as *const _));
+        name
+    }
+}

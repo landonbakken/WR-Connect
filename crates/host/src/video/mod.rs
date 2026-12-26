@@ -1,15 +1,24 @@
-//! The host's picture: capture of the main monitor, then conversion to the
-//! format that encoders take. Everything stays on the graphics card.
+//! The host's picture: capture of the main monitor, conversion to the format that encoders take,
+//! and H.264. The picture stays on the graphics card until it is encoded.
 //!
-//! Nothing uses this yet. It is a library module so that tests can reach it.
+//! ```text
+//! Capture::next -> Image -> Converter::convert -> NV12 texture -> Encoder::submit, receive
+//! ```
+//!
+//! Each part adapts by itself when the screen's size or the graphics card changes. Nothing uses
+//! this yet. It is a library module so that tests can reach it.
 
 pub mod capture;
 pub mod convert;
 pub mod cursor;
+pub mod encode;
 pub mod gpu;
+pub mod h264;
 mod hdr;
 mod library;
+pub mod media;
 pub mod recovery;
+pub mod sps;
 
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use wr_connect_update::Outcome;
