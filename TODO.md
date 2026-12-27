@@ -86,7 +86,7 @@ Other people reach the owner's host. The owner's wish (2026-12-27): install WR-C
   Try first: speed and delay next to the normal Tailscale program, UDP from Rust (its C library may lack it), size, licence, and a PC that already runs Tailscale. If it is too slow: fetch Tailscale's own installer, sign in, and accept a shared host.
   An invite is a secret: it expires, works for one computer, and is never logged.
 - Give each guest a key of their own that the owner can take back without changing the others, and show who is connected. `[design]`
-  Today the host key gives full control of the PC, admin windows included. Decide what a guest may do (watch only, no clipboard or files, only while the owner allows it).
+  The host is a PC that several people share, so guests may do everything (owner, 2026-12-27). No limits or roles. Decide what happens when a second person connects while someone is on it: today only `--take-over` can end the first one's session.
 
 ### Host comfort
 
