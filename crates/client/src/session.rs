@@ -20,7 +20,7 @@ use wr_connect_protocol::messages::InputQueue;
 
 use crate::clipboard::{self, Copies};
 use crate::cursor::CursorSender;
-use crate::decode::{Decoder, SoftwareDecoder};
+use crate::decode::{Decoder, Fallback};
 use crate::immersive::{MESSAGE_TIME, is_toggle, message};
 use crate::input::Controls;
 use crate::sound;
@@ -53,6 +53,9 @@ pub struct Options<'a> {
     pub immersive_changed: &'a mut dyn FnMut(bool),
     /// How often to report statistics, and to whom. There is a last report at the end.
     pub stats: Option<(Duration, &'a mut dyn FnMut(Report))>,
+    /// Decode on the graphics hardware if it can. Not the default, because software was 2 to 3 ms
+    /// faster for a mostly still desktop, and starts and changes resolution sooner.
+    pub hardware_decoding: bool,
     /// Whether to show statistics over the picture.
     pub overlay: bool,
 }
@@ -77,7 +80,7 @@ pub fn run(sdl: &Sdl, connected: Connected, mut options: Options) -> Result<End,
         sound,
         events,
     } = connected;
-    let decoder = SoftwareDecoder::new()?;
+    let decoder = Fallback::open(options.hardware_decoding)?;
     let title = match options.view_only {
         true => "WR-Connect (view only)",
         false => "WR-Connect",

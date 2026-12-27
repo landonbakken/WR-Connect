@@ -1,7 +1,7 @@
 //! Turns encoded video frames into pictures.
 
 use crate::picture::Picture;
-use std::ffi::c_int;
+use std::ffi::{CStr, c_char, c_int};
 use std::ptr::{NonNull, null};
 use std::slice;
 
@@ -22,28 +22,103 @@ pub trait Decoder {
     fn name(&self) -> &'static str;
 }
 
-/// Decodes with FFmpeg on the processor.
-pub struct SoftwareDecoder {
+/// The graphics hardware's interface as FFmpeg knows it, and what the statistics call it.
+#[cfg(windows)]
+const HARDWARE: Option<(&CStr, &str)> = Some((c"d3d11va", "hardware (D3D11VA)"));
+#[cfg(not(windows))]
+const HARDWARE: Option<(&CStr, &str)> = None;
+
+/// Decodes on the hardware until it fails once, and on the processor from the next keyframe on.
+pub struct Fallback<H> {
+    hardware: Option<H>,
+    failed: bool,
+    software: FfmpegDecoder,
+}
+
+impl Fallback<FfmpegDecoder> {
+    /// Opens the hardware only if it is `wanted`. Without it, the processor does everything.
+    pub fn open(wanted: bool) -> Result<Self, String> {
+        let hardware = match wanted {
+            false => None,
+            true => FfmpegDecoder::hardware()
+                .inspect_err(|why| eprintln!("{why} The processor does it instead."))
+                .ok(),
+        };
+        Self::new(hardware)
+    }
+}
+
+impl<H: Decoder> Fallback<H> {
+    pub fn new(hardware: Option<H>) -> Result<Self, String> {
+        Ok(Self {
+            hardware,
+            failed: false,
+            software: FfmpegDecoder::software()?,
+        })
+    }
+}
+
+impl<H: Decoder> Decoder for Fallback<H> {
+    fn decode(&mut self, frame: &[u8]) -> Result<Picture<'_>, String> {
+        if self.failed {
+            self.hardware = None;
+        }
+        match &mut self.hardware {
+            // Frames come whole and in order, so an error is hardly ever the video's fault. If it
+            // is, software says what is wrong at the next keyframe.
+            Some(hardware) => hardware.decode(frame).map_err(|why| {
+                self.failed = true;
+                format!("{why} From now on the processor decodes the video.")
+            }),
+            None => self.software.decode(frame),
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        match &self.hardware {
+            Some(hardware) if !self.failed => hardware.name(),
+            _ => self.software.name(),
+        }
+    }
+}
+
+/// Decodes with FFmpeg.
+pub struct FfmpegDecoder {
     raw: NonNull<RawDecoder>,
+    name: &'static str,
     /// True at the start and after an error.
     needs_keyframe: bool,
 }
 
-impl SoftwareDecoder {
-    pub fn new() -> Result<Self, String> {
-        // SAFETY: it takes nothing, and returns null or a decoder that is ours alone.
-        let raw = NonNull::new(unsafe { wr_decoder_open() })
-            .ok_or("There is not enough memory to decode video.")?;
-        Ok(Self {
+impl FfmpegDecoder {
+    /// On the processor.
+    pub fn software() -> Result<Self, String> {
+        Self::open(None, "software")
+            .ok_or_else(|| "There is not enough memory to decode video.".into())
+    }
+
+    /// On the graphics hardware. Whether it can decode this video shows only at the first frame.
+    pub fn hardware() -> Result<Self, String> {
+        HARDWARE
+            .and_then(|(interface, name)| Self::open(Some(interface), name))
+            .ok_or_else(|| "The graphics hardware cannot decode video.".into())
+    }
+
+    fn open(hardware: Option<&CStr>, name: &'static str) -> Option<Self> {
+        // SAFETY: it takes null or text that ends with a zero, which it only reads during the
+        // call, and returns null or a decoder that is ours alone.
+        let raw = unsafe { wr_decoder_open(hardware.map_or(null(), CStr::as_ptr)) };
+        NonNull::new(raw).map(|raw| Self {
             raw,
+            name,
             needs_keyframe: true,
         })
     }
 }
 
-impl Decoder for SoftwareDecoder {
+impl Decoder for FfmpegDecoder {
     fn name(&self) -> &'static str {
-        "software"
+        self.name
     }
 
     fn decode(&mut self, frame: &[u8]) -> Result<Picture<'_>, String> {
@@ -84,7 +159,7 @@ impl Decoder for SoftwareDecoder {
     }
 }
 
-impl Drop for SoftwareDecoder {
+impl Drop for FfmpegDecoder {
     fn drop(&mut self) {
         // SAFETY: the decoder is open, and nothing uses it after this.
         unsafe { wr_decoder_close(self.raw.as_ptr()) }
@@ -92,7 +167,7 @@ impl Drop for SoftwareDecoder {
 }
 
 // SAFETY: FFmpeg lets any thread use a decoder, as long as only one does at a time.
-unsafe impl Send for SoftwareDecoder {}
+unsafe impl Send for FfmpegDecoder {}
 
 /// Whether the first slice in the frame is part of a keyframe (IDR).
 fn is_keyframe(frame: &[u8]) -> bool {
@@ -115,7 +190,8 @@ fn explain(result: c_int) -> Result<(), String> {
         }
         4 => "A video frame did not give a picture straight away.",
         5 => "The video decoder could not start.",
-        _ => "The video is set to reorder frames, so pictures would come late.",
+        6 => "The video is set to reorder frames, so pictures would come late.",
+        _ => "The graphics hardware could not decode a video frame.",
     }
     .into())
 }
@@ -136,7 +212,7 @@ struct RawPicture {
 }
 
 unsafe extern "C" {
-    fn wr_decoder_open() -> *mut RawDecoder;
+    fn wr_decoder_open(hardware: *const c_char) -> *mut RawDecoder;
     fn wr_decoder_decode(
         decoder: *mut RawDecoder,
         data: *const u8,

@@ -19,10 +19,11 @@ fn wanted(list: &[&str]) -> Wanted {
 fn options_in_any_order() {
     let plain = wanted(&["my-pc"]);
     assert!(plain.key_file.is_none() && !plain.take_over && !plain.view_only && !plain.stats);
-    assert!(!plain.overlay);
+    assert!(!plain.overlay && !plain.hardware_decoding);
     let all = [
         "--stats",
         "--overlay",
+        "--hardware-decoding",
         "--key",
         "my key.txt",
         "my-pc",
@@ -31,7 +32,7 @@ fn options_in_any_order() {
     ];
     let all = wanted(&all);
     assert_eq!(all.key_file, Some(PathBuf::from("my key.txt")));
-    assert!(all.take_over && all.view_only && all.stats && all.overlay);
+    assert!(all.take_over && all.view_only && all.stats && all.overlay && all.hardware_decoding);
     assert_eq!(words(&["my-pc", "--help"]), Ok(Command::Help));
 }
 

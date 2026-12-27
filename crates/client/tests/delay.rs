@@ -9,7 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use wr_connect_client::connect::connect;
-use wr_connect_client::decode::SoftwareDecoder;
+use wr_connect_client::decode::FfmpegDecoder;
 use wr_connect_client::session::decode_frames;
 use wr_connect_client::stats::Stats;
 use wr_connect_client::window::{OwnedPicture, slot};
@@ -28,7 +28,7 @@ fn measure(name: &str, frames: &[Vec<u8>], keyframe_every: usize) {
     let (tell, handed) = mpsc::channel();
     let (pictures, mut window) = slot(move || tell.send(Instant::now()).is_ok());
     let mut times = thread::scope(|scope| {
-        let decoder = SoftwareDecoder::new().unwrap();
+        let decoder = FfmpegDecoder::software().unwrap();
         let stats = &stats;
         scope.spawn(move || decode_frames(video, decoder, pictures, stats));
         while !matches!(events.wait().unwrap(), HostEvent::Connected) {}

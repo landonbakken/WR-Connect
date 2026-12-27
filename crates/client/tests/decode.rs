@@ -13,7 +13,7 @@
 //! (`-crf 30` for the gray and one-slice frames; `keyint=6:min-keyint=6:scenecut=0` for the main
 //! part; `-bf 2` without `-tune` for the reordering frame.)
 
-use wr_connect_client::decode::{Decoder, SoftwareDecoder};
+use wr_connect_client::decode::{Decoder, Fallback, FfmpegDecoder};
 use wr_connect_client::picture::Picture;
 
 /// 320x180, keyframes at 0 and 6: red and green above blue and white, with a moving test pattern
@@ -39,8 +39,8 @@ fn clip() -> Vec<Vec<u8>> {
     frames
 }
 
-fn decoder() -> SoftwareDecoder {
-    SoftwareDecoder::new().unwrap()
+fn decoder() -> FfmpegDecoder {
+    FfmpegDecoder::software().unwrap()
 }
 
 /// The size and every visible pixel.
@@ -152,4 +152,62 @@ fn random_damage_never_breaks_the_decoder() {
             .unwrap_or_else(|e| panic!("round {round}: a good keyframe failed: {e}"));
         assert!(pixels(&picture) == good[6], "round {round}");
     }
+}
+
+/// Hardware that decodes this many frames and then fails for good.
+struct Breaks(FfmpegDecoder, usize);
+
+impl Decoder for Breaks {
+    fn decode(&mut self, frame: &[u8]) -> Result<Picture<'_>, String> {
+        self.1 = self.1.checked_sub(1).ok_or("It broke.")?;
+        self.0.decode(frame)
+    }
+
+    fn name(&self) -> &'static str {
+        "hardware"
+    }
+}
+
+#[test]
+fn software_takes_over_at_the_next_keyframe_when_hardware_fails() {
+    let clip = clip();
+    let good = good_pictures(&clip);
+    let mut decoder = Fallback::new(Some(Breaks(decoder(), 2))).unwrap();
+    for i in 0..2 {
+        assert!(pixels(&decoder.decode(&clip[i]).unwrap()) == good[i]);
+        assert_eq!(decoder.name(), "hardware");
+    }
+    for frame in &clip[2..6] {
+        assert!(decoder.decode(frame).is_err());
+        assert_eq!(decoder.name(), "software");
+    }
+    for i in 6..12 {
+        assert!(pixels(&decoder.decode(&clip[i]).unwrap()) == good[i]);
+    }
+    assert_eq!(decoder.name(), "software");
+}
+
+#[test]
+#[ignore = "needs graphics hardware that decodes H.264"]
+fn hardware_gives_the_same_pictures_as_software() {
+    let clip = clip();
+    let good = good_pictures(&clip);
+    let mut decoder = FfmpegDecoder::hardware().unwrap();
+    for (i, good) in good.iter().enumerate() {
+        let (width, height, all) = pixels(&decoder.decode(&clip[i]).unwrap());
+        assert_eq!((width, height), (good.0, good.1));
+        let furthest = all.iter().zip(&good.2).map(|(a, b)| a.abs_diff(*b)).max();
+        assert!(furthest <= Some(1), "frame {i}: {furthest:?}");
+    }
+    // Damage in the headers, a frame that is missing, and a video that needs reordering or has
+    // other colors. Only the headers, because the driver gets the rest unchecked.
+    decoder.decode(&clip[0]).unwrap();
+    assert!(decoder.decode(&clip[3]).is_err());
+    assert!(decoder.decode(&[0, 0, 0, 1, 0x65, 0xff]).is_err());
+    for frame in &clip[12..] {
+        if let Ok(picture) = decoder.decode(frame) {
+            pixels(&picture);
+        }
+    }
+    assert!(pixels(&decoder.decode(&clip[6]).unwrap()).2.len() == good[6].2.len());
 }

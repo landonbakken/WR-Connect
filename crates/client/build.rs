@@ -53,7 +53,10 @@ fn build() -> Result<(), String> {
     }
 
     let mut c = cc::Build::new();
-    c.file("src/decode/ffmpeg.c").warnings_into_errors(true);
+    // Optimised also in debug builds, because it goes through every pixel.
+    c.file("src/decode/ffmpeg.c")
+        .warnings_into_errors(true)
+        .opt_level(2);
     // As somebody else's headers, so that only our own code is checked for warnings.
     if windows {
         c.flag("/external:W0").flag("/external:I");

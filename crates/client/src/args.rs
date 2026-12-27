@@ -18,6 +18,9 @@ wr-connect-client <host> [options]
                 immersive mode
   --stats       print statistics every 5 seconds
   --overlay     show statistics over the picture
+  --hardware-decoding
+                decode the video on the graphics chip: less processor use, and faster only
+                for busy video at high quality
   --help        show this
 Ctrl+Shift+I turns immersive mode on or off. While it is on, the window fills the screen, and
 shortcuts such as Alt+Tab act on the host. The volume keys always act on this computer.
@@ -40,13 +43,14 @@ pub struct Wanted {
     pub view_only: bool,
     pub stats: bool,
     pub overlay: bool,
+    pub hardware_decoding: bool,
 }
 
 pub fn parse(words: impl IntoIterator<Item = OsString>) -> Result<Command, String> {
     let mut words = words.into_iter();
     let (mut host, mut key_file) = (None, None);
     let (mut take_over, mut view_only) = (false, false);
-    let (mut stats, mut overlay) = (false, false);
+    let (mut stats, mut overlay, mut hardware_decoding) = (false, false, false);
     while let Some(word) = words.next() {
         match word.to_str() {
             Some("--help" | "-h" | "/?") => return Ok(Command::Help),
@@ -54,6 +58,7 @@ pub fn parse(words: impl IntoIterator<Item = OsString>) -> Result<Command, Strin
             Some("--view-only") => view_only = true,
             Some("--stats") => stats = true,
             Some("--overlay") => overlay = true,
+            Some("--hardware-decoding") => hardware_decoding = true,
             Some("--key") => {
                 let file = words.next().ok_or("\"--key\" needs a file after it.")?;
                 if file.to_str().is_some_and(is_key) {
@@ -80,6 +85,7 @@ pub fn parse(words: impl IntoIterator<Item = OsString>) -> Result<Command, Strin
         view_only,
         stats,
         overlay,
+        hardware_decoding,
     }))
 }
 
