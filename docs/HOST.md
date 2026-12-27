@@ -122,7 +122,7 @@ For a first install, a repair, new keys or a newer keeper. First check that your
 
 **Logs** (administrator) are in `C:\ProgramData\WR-Connect\logs`: `keeper.log` for updates, `host.log` for connections. If missing or old, look in `C:\Program Files\WR-Connect\data\logs`. Service failures are in Event Viewer > Application, source `WR-Connect`.
 
-**The host key controls the whole PC** for anyone who can reach the host. Treat it like the administrator password. Choose **Show the host key** in the program and type the 72 digits into each client. Do not send or photograph it. **If it may have leaked,** or the host says this installation did not make it: delete `C:\ProgramData\WR-Connect\host.key` as administrator, restart, and enter the new key on each client.
+**The host key controls the whole PC** for anyone who can reach the host. Treat it like the administrator password. Choose **Show the host key** in the program. On each client, start WR-Connect, enter the host's address and the 72 digits, and choose **Connect**. The client saves the key once the host has accepted it, for that Windows user alone. Do not send or photograph it. **If it may have leaked,** or the host says this installation did not make it: delete `C:\ProgramData\WR-Connect\host.key` as administrator, restart, and enter the new key on each client with **Change host**.
 
 **Who can connect:** your computers in Tailscale. To allow the local network too, make `C:\ProgramData\WR-Connect\host.json` as administrator containing `{"lan": true}`. A `"port"` can be there too (default 47850).
 
