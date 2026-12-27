@@ -85,6 +85,7 @@ fn a_long_paste_asks_once() {
     let (_pair, remote, questions, answer) = offer("asks", 6_000_000);
     answer.send(false).unwrap();
     remote.pasting(true);
+    assert_eq!(remote.allowed(), Err(Trouble::Cancelled));
     for number in [0, 1, 0] {
         assert_eq!(read(&remote, number), Err(Trouble::Cancelled));
     }
@@ -106,6 +107,19 @@ fn a_short_paste_does_not_ask() {
     let (_pair, remote, questions, _answer) = offer("short", 4_800_000);
     assert_eq!(read(&remote, 0), Ok(1000));
     assert!(questions.try_recv().is_err());
+}
+
+/// As if the user paused it in Explorer.
+#[test]
+fn a_pause_does_not_count_as_slow() {
+    let (_pair, remote, _questions, answer) = offer("pause", 12_000_000);
+    answer.send(true).unwrap();
+    let mut file = remote.open(0).unwrap();
+    assert_eq!(file.read(&mut [0; 1000]), Ok(1000));
+    thread::sleep(Duration::from_secs(3));
+    assert_eq!(file.read(&mut vec![0; 6_000_000]), Ok(5_999_000));
+    // With the pause it would be 6 seconds.
+    assert!(remote.time() < Duration::from_secs(3));
 }
 
 #[test]

@@ -193,7 +193,7 @@ pub fn run(
         }
         let _ = sender.send(Step::NoMore);
     });
-    delete_old(clipboard);
+    delete_surplus(clipboard);
     let mut exchange: Option<(Exchange, Worker)> = None;
     let mut look_at = Instant::now();
     loop {
@@ -240,7 +240,7 @@ pub fn run(
                     let _ = wake.send(Step::Files);
                 });
                 if matches!(order, Order::Begin) {
-                    delete_old(clipboard);
+                    delete_surplus(clipboard);
                     exchange = Some((Exchange::with(clipboard, wake), Worker::default()));
                 }
             }
@@ -252,16 +252,16 @@ pub fn run(
     }
 }
 
-/// Deletes the real files of old copies, but not what is on the clipboard.
-fn delete_old(clipboard: &mut impl Clipboard) {
+/// Deletes the real files of copies that are old or too many, but not what is on the clipboard.
+fn delete_surplus(clipboard: &mut impl Clipboard) {
     let folder = clipboard.folder();
-    let old = folder.map(|folder| folder.old(SystemTime::now()));
+    let surplus = folder.map(|folder| folder.surplus(SystemTime::now()));
     // If the clipboard is busy, there is another time.
-    if let Some(old) = old.filter(|old| !old.is_empty())
+    if let Some(surplus) = surplus.filter(|surplus| !surplus.is_empty())
         && let Ok(used) = clipboard.files()
     {
         // An error leaves them for another time too.
-        let _ = thread::Builder::new().spawn(move || saved::delete(old, &used));
+        let _ = thread::Builder::new().spawn(move || saved::delete(surplus, &used));
     }
 }
 
@@ -548,6 +548,7 @@ impl Exchange {
                     let theirs = matches!(arrived, Content::Files(_));
                     if let Content::Saved(saved) = arrived {
                         saved.keep();
+                        delete_surplus(clipboard);
                     }
                     (self.seen, self.tries) = (number, 0);
                     self.changed_here(theirs);

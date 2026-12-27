@@ -11,7 +11,7 @@ use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::copy_nonoverlapping;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard, Once, PoisonError};
 use std::thread;
@@ -27,18 +27,18 @@ use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBU
 use windows::Win32::System::Com::Marshal::CoMarshalInterThreadInterfaceInStream;
 use windows::Win32::System::Com::StructuredStorage::CoGetInterfaceAndReleaseStream;
 use windows::Win32::System::Com::{
-    CoIncrementMTAUsage, DATADIR_GET, DVASPECT_CONTENT, FORMATETC, IAdviseSink, IBindCtx,
-    IDataObject, IDataObject_Impl, IEnumFORMATETC, IEnumSTATDATA, ISequentialStream_Impl, IStream,
-    IStream_Impl, LOCKTYPE, STATFLAG, STATFLAG_NONAME, STATSTG, STGC, STGMEDIUM, STGMEDIUM_0,
-    STGTY_STREAM, STREAM_SEEK, STREAM_SEEK_CUR, STREAM_SEEK_END, STREAM_SEEK_SET, TYMED_HGLOBAL,
-    TYMED_ISTREAM,
+    CoGetCallerTID, CoIncrementMTAUsage, DATADIR_GET, DVASPECT_CONTENT, FORMATETC, IAdviseSink,
+    IBindCtx, IDataObject, IDataObject_Impl, IEnumFORMATETC, IEnumSTATDATA, ISequentialStream_Impl,
+    IStream, IStream_Impl, LOCKTYPE, STATFLAG, STATFLAG_NONAME, STATSTG, STGC, STGMEDIUM,
+    STGMEDIUM_0, STGTY_STREAM, STREAM_SEEK, STREAM_SEEK_CUR, STREAM_SEEK_END, STREAM_SEEK_SET,
+    TYMED_HGLOBAL, TYMED_ISTREAM,
 };
 use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::{
     DROPEFFECT_COPY, OleInitialize, OleSetClipboard, OleUninitialize,
 };
-use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent};
+use windows::Win32::System::Threading::{CreateEventW, GetCurrentThreadId, INFINITE, SetEvent};
 use windows::Win32::UI::Shell::{
     CFSTR_FILECONTENTS, CFSTR_FILEDESCRIPTORW, CFSTR_PREFERREDDROPEFFECT, FD_ATTRIBUTES,
     FD_FILESIZE, FD_PROGRESSUI, FD_UNICODE, FD_WRITESTIME, FILEDESCRIPTORW,
@@ -64,6 +64,16 @@ const BLOCK: usize = 256 * 1024;
 unsafe extern "system" {
     // The one in `windows` does not tell yes (`S_OK`) from no (`S_FALSE`).
     fn OleIsCurrentClipboard(object: *mut c_void) -> HRESULT;
+}
+
+/// The thread of [`Ole`]. Windows lets it ask for what a program wants that does not use COM.
+static CLIPBOARD: AtomicU32 = AtomicU32::new(0);
+
+/// Whether a wait now would hold up every program that uses the clipboard.
+fn for_clipboard() -> bool {
+    // SAFETY: it takes nothing.
+    let caller = unsafe { CoGetCallerTID() };
+    caller.is_ok_and(|caller| caller == CLIPBOARD.load(Ordering::Relaxed))
 }
 
 /// The files as an object that Explorer and other programs can paste. It must be made on a thread that
@@ -212,10 +222,18 @@ impl IDataObject_Impl for Files_Impl {
     fn GetData(&self, wanted: *const FORMATETC) -> Result<STGMEDIUM> {
         let wanted = self.has(wanted)?;
         let (tymed, u) = if wanted.cfFormat == self.contents {
+            if for_clipboard() {
+                return Err(DV_E_FORMATETC.into());
+            }
             let pstm = ManuallyDrop::new(Some(self.stream(wanted.lindex)?));
             (TYMED_ISTREAM, STGMEDIUM_0 { pstm })
         } else {
             let memory = if wanted.cfFormat == self.names {
+                // Next, Explorer makes the folders, which a paste that is not wanted would leave there. It
+                // asks on a thread of its own, so its windows go on working.
+                if self.pasting.load(Ordering::Relaxed) && !for_clipboard() {
+                    self.remote.allowed().map_err(explain)?;
+                }
                 global(&self.descriptors())?
             } else if wanted.cfFormat == self.effect {
                 global(&DROPEFFECT_COPY.0.to_ne_bytes())?
@@ -538,6 +556,8 @@ impl Drop for Ole {
 }
 
 fn serve(tasks: &Receiver<(Task, u32)>, tell: &Sender<Option<u32>>, news: &OwnedHandle) {
+    // SAFETY: it takes nothing.
+    CLIPBOARD.store(unsafe { GetCurrentThreadId() }, Ordering::Relaxed);
     // SAFETY: it is this thread's first use of COM, and undone at the end.
     if unsafe { OleInitialize(None) }.is_err() {
         // The channels close, which whoever asks takes for a clipboard that is busy.

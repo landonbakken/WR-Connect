@@ -7,6 +7,8 @@ mod common;
 use std::ffi::c_void;
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -34,6 +36,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, HRESULT, HSTRING, Interface, PCWSTR};
 use wr_connect_clipboard::files::Remote;
+use wr_connect_clipboard::question::Question;
 use wr_connect_clipboard::{Clipboard, Content, Found, SystemClipboard, data_object};
 
 /// Gives the object to a thread like that of a window, as COM gives it to another program.
@@ -276,4 +279,56 @@ fn explorer_leaves_no_half_file() {
         assert_eq!(to.read_dir().unwrap().count(), 0);
         fs::remove_file(from.join("huge")).unwrap();
     });
+}
+
+/// Takes a while to answer, as a person does.
+struct Pretend {
+    asked: Arc<AtomicUsize>,
+    answer: bool,
+}
+
+impl Question for Pretend {
+    fn ask(&self, _: &str, _: Box<dyn Fn() -> bool>) -> bool {
+        self.asked.fetch_add(1, Ordering::Relaxed);
+        thread::sleep(Duration::from_secs(1));
+        self.answer
+    }
+}
+
+#[test]
+#[ignore = "shows Explorer's progress window for a moment"]
+fn explorer_makes_nothing_before_the_answer() {
+    let (from, to) = (folder("explorer-asks-from"), folder("explorer-asks-to"));
+    fs::create_dir_all(from.join("folder/inside")).unwrap();
+    for name in ["folder/one", "folder/inside/two"] {
+        let file = fs::File::create(from.join(name)).unwrap();
+        file.set_len(3_000_000).unwrap();
+    }
+    let pair = Pair::new();
+    let remote = pair.offer(&[from.join("folder")]);
+    for answer in [false, true] {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let question = Pretend {
+            asked: asked.clone(),
+            answer,
+        };
+        let to = to.clone();
+        with_object(remote.clone().with_question(question), move |object| {
+            let is_async: IDataObjectAsyncCapability = object.cast().unwrap();
+            let (mut began, mut last, mut longest) = (false, Instant::now(), Duration::ZERO);
+            // SAFETY: the object is valid.
+            let titles = drop_on(&object, &to, || unsafe {
+                longest = longest.max(last.elapsed());
+                last = Instant::now();
+                let busy = is_async.InOperation().unwrap().as_bool();
+                began |= busy;
+                began && !busy
+            });
+            println!("{titles:?}, the window stood still for {longest:?}");
+            assert!(longest < Duration::from_millis(700));
+            assert_eq!(asked.load(Ordering::Relaxed), 1);
+            assert_eq!(to.join("folder/inside/two").exists(), answer);
+            assert_eq!(to.read_dir().unwrap().count(), usize::from(answer));
+        });
+    }
 }

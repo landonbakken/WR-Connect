@@ -12,7 +12,7 @@ use wr_connect_clipboard::{Clipboard, Content, Found, SystemClipboard};
 #[test]
 #[ignore = "replaces what is on the clipboard of whoever runs it"]
 fn real_files_go_on_the_real_clipboard() {
-    let mut saved = Folder::new(&folder("real-saved")).start().unwrap();
+    let mut saved = Folder::new(&folder("real-saved")).start([0, 0]).unwrap();
     for name in ["one.txt", "zwei é 😀.txt"] {
         saved.add_file(name).unwrap();
     }

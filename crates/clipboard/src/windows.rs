@@ -354,9 +354,9 @@ impl Clipboard for SystemClipboard {
         let open = Open::new(None)?;
         match has(FILES).then(|| open.files()) {
             Some(Found::Files(paths)) => Ok(paths),
+            None => Ok(Vec::new()),
             // There are some, but nobody can say which.
-            Some(Found::TooLarge(_)) => Err(Busy),
-            _ => Ok(Vec::new()),
+            Some(_) => Err(Busy),
         }
     }
 }

@@ -29,6 +29,9 @@ const STALLED_AFTER: Duration = Duration::from_secs(30);
 const KEEP: Duration = Duration::from_secs(30);
 /// A paste that takes longer than this is only done if the user says so.
 const ASK_FROM: Duration = Duration::from_secs(5);
+/// The other computer sends nothing while the program that pastes takes this long between two reads,
+/// perhaps because the user paused it. That says nothing about the speed.
+const PAUSE: Duration = Duration::from_secs(1);
 /// Most programs do not say when a paste ends. It has, once nothing was read for this long.
 const PASTE_ENDS: Duration = Duration::from_secs(10);
 /// How much is read from the disk at a time.
@@ -185,6 +188,9 @@ struct Taking {
     asked: Instant,
     /// When the first bytes came, when the last ones, and how many there were after the first.
     came: Option<(Instant, Instant, u64)>,
+    /// When somebody last read here, and how long nothing came since the last bytes because nobody did.
+    left: Instant,
+    paused: Duration,
 }
 
 impl Shared {
@@ -216,7 +222,8 @@ impl State {
             return;
         };
         match &mut taking.came {
-            Some((_, last, count)) => {
+            Some((first, last, count)) => {
+                *first += std::mem::take(&mut taking.paused);
                 *last = now;
                 *count += bytes as u64;
             }
@@ -594,6 +601,7 @@ impl Remote {
     }
 
     /// The same files, but the first [`RemoteFile::read`] of a paste that takes long waits for the user.
+    /// Or already the first [`Self::allowed`].
     pub fn with_question(self, question: impl Question + 'static) -> Self {
         let asked = Mutex::new(Asked {
             answer: None,
@@ -617,7 +625,14 @@ impl Remote {
     }
 
     /// Waits until the user has allowed this paste, if it takes long.
-    fn allowed(&self, paste: &Arc<Paste>) -> Result<(), Trouble> {
+    pub fn allowed(&self) -> Result<(), Trouble> {
+        self.wait_for_answer(|_| {})
+    }
+
+    fn wait_for_answer(&self, on_yes: impl FnOnce(&mut Asked)) -> Result<(), Trouble> {
+        let Some(paste) = &self.paste else {
+            return Ok(());
+        };
         let mut state = self.shared.lock();
         loop {
             if state.over {
@@ -630,7 +645,7 @@ impl Remote {
             match asked.answer {
                 Some(Answer::Awaited) => {}
                 Some(Answer::Yes) => {
-                    asked.reading += 1;
+                    on_yes(&mut asked);
                     return Ok(());
                 }
                 Some(Answer::No) => {
@@ -748,10 +763,8 @@ impl RemoteFile {
         if self.finished || room.is_empty() || (left == 0 && self.size > 0) {
             return Ok(0);
         }
-        if !self.allowed
-            && let Some(paste) = &self.remote.paste
-        {
-            self.remote.allowed(paste)?;
+        if !self.allowed {
+            self.remote.wait_for_answer(|asked| asked.reading += 1)?;
             self.allowed = true;
         }
         let id = match self.id {
@@ -793,6 +806,8 @@ impl RemoteFile {
             end: None,
             asked: Instant::now(),
             came: None,
+            left: Instant::now(),
+            paused: Duration::ZERO,
         });
         state.messages.push_back(Transfer::Ask {
             id,
@@ -809,6 +824,14 @@ impl RemoteFile {
         let shared = &self.remote.shared;
         let mut give_up = Instant::now() + STALLED_AFTER;
         let mut state = shared.lock();
+        if let Some(taking) = state.taking(id)
+            && let Some((_, last, _)) = taking.came
+        {
+            let pause = taking.left.max(last).elapsed();
+            if pause > PAUSE {
+                taking.paused += pause;
+            }
+        }
         loop {
             if self.remote.stopped.load(Ordering::Relaxed) {
                 return Err(Trouble::Cancelled);
@@ -826,6 +849,7 @@ impl RemoteFile {
                 state.messages.push_back(Transfer::More { id, bytes });
                 (shared.wake)();
             } else if room.is_empty() && (!is_last || taking.end.is_some()) {
+                taking.left = Instant::now();
                 return Ok(());
             }
             let now = Instant::now();

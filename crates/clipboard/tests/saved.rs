@@ -93,7 +93,7 @@ fn a_copy_that_takes_too_long_can_still_be_pasted() {
 fn only_old_copies_are_deleted() {
     let local = folder("old");
     let all = Folder::new(&local);
-    let mut saved = all.start().unwrap();
+    let mut saved = all.start([0]).unwrap();
     saved.add_file("new").unwrap();
     saved.keep();
     let new = copies(&local);
@@ -101,7 +101,7 @@ fn only_old_copies_are_deleted() {
     let now_ms = now.duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
 
     let ours = local.join("WR-Connect").join("Copied");
-    let old = |days: u64| ours.join((now_ms - days * DAY_MS).to_string());
+    let old = |days: u64| ours.join(format!("{}-1", now_ms - days * DAY_MS));
     let (gone, used, recent) = (old(8), old(9), old(6));
     let (named, outside) = (ours.join("notes"), local.join("outside"));
     for folder in [&gone, &used, &recent, &named, &outside] {
@@ -114,7 +114,7 @@ fn only_old_copies_are_deleted() {
     let linked = old(11);
     link(&linked, &outside);
 
-    delete(all.old(now), &[used.join("file")]);
+    delete(all.surplus(now), &[used.join("file")]);
     assert!(!gone.exists());
     for kept in [&used, &recent, &named, &outside, &linked, &new[0]] {
         assert!(kept.read_dir().unwrap().count() == 1);
@@ -125,7 +125,25 @@ fn only_old_copies_are_deleted() {
     let elsewhere = folder("old-elsewhere");
     link(&elsewhere.join("WR-Connect"), &local.join("WR-Connect"));
     let all = Folder::new(&elsewhere);
-    assert!(all.old(now).is_empty() && all.start().is_err());
+    assert!(all.surplus(now).is_empty() && all.start([0]).is_err());
+}
+
+#[test]
+fn the_oldest_copies_make_room() {
+    let local = folder("room");
+    let all = Folder::new(&local);
+    // 400 MB each, as far as their names say.
+    let sizes = [400 << 20];
+    let copies = [(); 4].map(|()| {
+        let mut saved = all.start(sizes).unwrap();
+        saved.add_file("file").unwrap();
+        saved.keep();
+        saved.paths().remove(0)
+    });
+    // The oldest one is on the clipboard.
+    delete(all.surplus(SystemTime::now()), &copies[..1]);
+    let left = copies.map(|file| file.exists());
+    assert_eq!(left, [true, false, true, true]);
 }
 
 /// A junction needs no special rights on Windows.
@@ -144,7 +162,7 @@ fn link(from: &Path, to: &Path) {
 #[test]
 fn only_the_user_can_read_the_folder() {
     let local = folder("private");
-    let mut saved = Folder::new(&local).start().unwrap();
+    let mut saved = Folder::new(&local).start([0]).unwrap();
     saved.add_file("file").unwrap();
     let file = saved.paths().remove(0);
     let list = std::process::Command::new("icacls").arg(&file).output();
