@@ -51,7 +51,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, Error, HRESULT, HSTRING, Interface, PCWSTR, Ref, Result, implement};
 use wr_connect_protocol::files::{Entry, Why};
 
-use super::{OURS, number, owner_hangs};
+use super::{OURS, number, owner_hangs, question};
 use crate::Busy;
 use crate::files::{Remote, RemoteFile, Trouble};
 
@@ -289,6 +289,7 @@ impl IDataObjectAsyncCapability_Impl for Files_Impl {
 
     fn StartOperation(&self, _: Ref<IBindCtx>) -> Result<()> {
         self.pasting.store(true, Ordering::Relaxed);
+        self.remote.pasting(true);
         Ok(())
     }
 
@@ -298,6 +299,7 @@ impl IDataObjectAsyncCapability_Impl for Files_Impl {
 
     fn EndOperation(&self, _: HRESULT, _: Ref<IBindCtx>, _: u32) -> Result<()> {
         self.pasting.store(false, Ordering::Relaxed);
+        self.remote.pasting(false);
         Ok(())
     }
 }
@@ -316,7 +318,7 @@ impl Stream {
     }
 }
 
-/// Explorer shows Windows' own text for these.
+/// Explorer shows Windows' own text for these, but should take the last one for a paste that the user ended.
 fn explain(trouble: Trouble) -> HRESULT {
     let error: WIN32_ERROR = match trouble {
         Trouble::There(Why::NotOffered) => ERROR_FILE_NOT_FOUND,
@@ -503,7 +505,8 @@ impl Ole {
     }
 
     pub fn put(&mut self, remote: &Remote, seen: u32) -> std::result::Result<u32, Busy> {
-        let moving = data_object(remote.clone()).and_then(|object| {
+        let moving = data_object(remote.clone().with_question(question::Window));
+        let moving = moving.and_then(|object| {
             // SAFETY: the object is valid, and the other thread takes it out of the stream.
             unsafe { CoMarshalInterThreadInterfaceInStream(&IDataObject::IID, &object) }
         });

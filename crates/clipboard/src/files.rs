@@ -9,6 +9,7 @@
 use std::collections::VecDeque;
 use std::fs::{File, Metadata, symlink_metadata};
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -18,6 +19,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use wr_connect_protocol::clipboard::MAX_PIECE_LEN;
 use wr_connect_protocol::files::{Entry, MAX_ENTRIES, MAX_TRANSFERS, Offer, Transfer, WINDOW, Why};
 
+use crate::question::{self, Question};
 use crate::speed::Speed;
 
 /// How long a paste goes on without a single byte. A lost connection ends it sooner.
@@ -25,6 +27,10 @@ const STALLED_AFTER: Duration = Duration::from_secs(30);
 /// After something else was copied, a paste that is running may still ask for its next file this long
 /// after the last one.
 const KEEP: Duration = Duration::from_secs(30);
+/// A paste that takes longer than this is only done if the user says so.
+const ASK_FROM: Duration = Duration::from_secs(5);
+/// Most programs do not say when a paste ends. It has, once nothing was read for this long.
+const PASTE_ENDS: Duration = Duration::from_secs(10);
 /// How much is read from the disk at a time.
 const BLOCK: usize = 64 * 1024;
 /// Answers that wait to be sent. Only a program that breaks the rules can cause more.
@@ -112,7 +118,7 @@ pub enum Trouble {
     Wrong,
     /// Too many files are read at once here.
     Busy,
-    /// They are not wanted here any more.
+    /// They are not wanted here any more, perhaps because the user said so.
     Cancelled,
 }
 
@@ -272,6 +278,7 @@ impl Files {
             shared: self.0.clone(),
             offer: Arc::new(offer),
             stopped: Arc::default(),
+            paste: None,
         }
     }
 
@@ -526,6 +533,45 @@ pub struct Remote {
     offer: Arc<Offer>,
     /// By [`Self::stop`].
     stopped: Arc<AtomicBool>,
+    /// `None` if nobody is asked.
+    paste: Option<Arc<Paste>>,
+}
+
+/// Whether the user wants the paste that is running, or the last one.
+struct Paste {
+    question: Box<dyn Question>,
+    /// Only used while [`Shared::state`] is locked, so that nobody misses the answer.
+    asked: Mutex<Asked>,
+}
+
+struct Asked {
+    /// `None` before the first file of a paste is read.
+    answer: Option<Answer>,
+    /// The program has said that a paste began, and will say when it ends.
+    running: bool,
+    /// The files that are being read, and when that last changed.
+    reading: usize,
+    used: Instant,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Answer {
+    Awaited,
+    Yes,
+    No,
+}
+
+impl Paste {
+    fn lock(&self) -> MutexGuard<'_, Asked> {
+        self.asked.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Asked {
+    /// The next file that is read belongs to another paste. A question that is open is for both.
+    fn forget(&mut self) {
+        self.answer.take_if(|answer| *answer != Answer::Awaited);
+    }
 }
 
 impl Remote {
@@ -545,6 +591,95 @@ impl Remote {
             stopped: Arc::default(),
             ..self.clone()
         }
+    }
+
+    /// The same files, but the first [`RemoteFile::read`] of a paste that takes long waits for the user.
+    pub fn with_question(self, question: impl Question + 'static) -> Self {
+        let asked = Mutex::new(Asked {
+            answer: None,
+            running: false,
+            reading: 0,
+            used: Instant::now(),
+        });
+        let question = Box::new(question);
+        let paste = Some(Arc::new(Paste { question, asked }));
+        Self { paste, ..self }
+    }
+
+    /// The program that pastes says that it begins or ends. Not all of them do.
+    pub fn pasting(&self, running: bool) {
+        let _state = self.shared.lock();
+        if let Some(paste) = &self.paste {
+            let mut asked = paste.lock();
+            asked.running = running;
+            asked.forget();
+        }
+    }
+
+    /// Waits until the user has allowed this paste, if it takes long.
+    fn allowed(&self, paste: &Arc<Paste>) -> Result<(), Trouble> {
+        let mut state = self.shared.lock();
+        loop {
+            if state.over {
+                return Err(Trouble::Lost);
+            }
+            let mut asked = paste.lock();
+            if !asked.running && asked.reading == 0 && asked.used.elapsed() > PASTE_ENDS {
+                asked.forget();
+            }
+            match asked.answer {
+                Some(Answer::Awaited) => {}
+                Some(Answer::Yes) => {
+                    asked.reading += 1;
+                    return Ok(());
+                }
+                Some(Answer::No) => {
+                    asked.used = Instant::now();
+                    return Err(Trouble::Cancelled);
+                }
+                None => {
+                    let time = state.speed.time(self.entries());
+                    let is_long = time > ASK_FROM;
+                    asked.answer = Some(if is_long {
+                        Answer::Awaited
+                    } else {
+                        Answer::Yes
+                    });
+                    if is_long && !self.ask(paste, time) {
+                        asked.answer = None;
+                        return Err(Trouble::Busy);
+                    }
+                    continue;
+                }
+            }
+            drop(asked);
+            let waited = self.shared.news.wait(state);
+            state = waited.unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// Asks on a thread of its own, because more than one program may wait. `false` if there is none.
+    fn ask(&self, paste: &Arc<Paste>, time: Duration) -> bool {
+        let files = self.entries().iter().filter(|entry| !entry.folder);
+        let bytes = files.clone().map(|entry| entry.size).sum();
+        let text = question::text(files.count(), bytes, time);
+        let (shared, paste) = (self.shared.clone(), paste.clone());
+        let thread = thread::Builder::new().spawn(move || {
+            let connection = shared.clone();
+            let is_over = Box::new(move || connection.lock().over);
+            let answer = catch_unwind(AssertUnwindSafe(|| paste.question.ask(&text, is_over)));
+            let state = shared.lock();
+            let mut asked = paste.lock();
+            asked.answer = Some(match answer {
+                Ok(true) => Answer::Yes,
+                _ => Answer::No,
+            });
+            asked.used = Instant::now();
+            drop(asked);
+            drop(state);
+            shared.news.notify_all();
+        });
+        thread.is_ok()
     }
 
     /// Whoever reads them, now or later, gets [`Trouble::Cancelled`].
@@ -567,6 +702,7 @@ impl Remote {
             at: 0,
             id: None,
             finished: false,
+            allowed: false,
         })
     }
 }
@@ -581,6 +717,8 @@ pub struct RemoteFile {
     id: Option<u32>,
     /// The other side said that the file is complete and did not change.
     finished: bool,
+    /// It belongs to a paste that was allowed.
+    allowed: bool,
 }
 
 impl RemoteFile {
@@ -609,6 +747,12 @@ impl RemoteFile {
         // An empty file has to be asked for once as well.
         if self.finished || room.is_empty() || (left == 0 && self.size > 0) {
             return Ok(0);
+        }
+        if !self.allowed
+            && let Some(paste) = &self.remote.paste
+        {
+            self.remote.allowed(paste)?;
+            self.allowed = true;
         }
         let id = match self.id {
             Some(id) => id,
@@ -721,5 +865,13 @@ impl RemoteFile {
 impl Drop for RemoteFile {
     fn drop(&mut self) {
         self.stop();
+        if self.allowed
+            && let Some(paste) = &self.remote.paste
+        {
+            let _state = self.remote.shared.lock();
+            let mut asked = paste.lock();
+            asked.reading = asked.reading.saturating_sub(1);
+            asked.used = Instant::now();
+        }
     }
 }

@@ -4,6 +4,7 @@
 
 mod files;
 mod folders;
+mod question;
 
 use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};

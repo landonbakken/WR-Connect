@@ -35,10 +35,12 @@
 //! is over, so then they are taken off its clipboard.
 //!
 //! What takes less than a second is sent at once, and real files go on the clipboard instead, which every
-//! program can paste. They are [`saved`] by a thread of their own and stay after the connection.
+//! program can paste. They are [`saved`] by a thread of their own and stay after the connection. Before a
+//! paste that takes more than five seconds there is a [`question`].
 
 pub mod files;
 pub mod picture;
+pub mod question;
 pub mod saved;
 mod speed;
 #[cfg(windows)]
