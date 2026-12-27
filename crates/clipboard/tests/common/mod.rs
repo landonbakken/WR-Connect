@@ -4,13 +4,17 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use wr_connect_clipboard::files::Remote;
+use wr_connect_clipboard::saved::Folder;
 use wr_connect_clipboard::{Busy, Clipboard, Content, Found, Order, Say, run};
+use wr_connect_protocol::clipboard::Clip;
+use wr_connect_protocol::files::Transfer;
 
 const LIMIT: Duration = Duration::from_secs(20);
 
@@ -18,6 +22,10 @@ const LIMIT: Duration = Duration::from_secs(20);
 struct State {
     copied: Vec<PathBuf>,
     pasted: Option<Remote>,
+    /// Real files.
+    saved: Vec<PathBuf>,
+    /// Where those go. Without it there are none.
+    local: Option<PathBuf>,
     number: u32,
 }
 
@@ -29,7 +37,17 @@ impl Pretend {
     pub fn copy(&self, paths: &[PathBuf]) {
         let mut state = self.0.lock().unwrap();
         state.copied = paths.to_vec();
+        (state.pasted, state.saved) = (None, Vec::new());
         state.number += 1;
+    }
+
+    pub fn saved(&self) -> Vec<PathBuf> {
+        self.0.lock().unwrap().saved.clone()
+    }
+
+    /// Whether there are virtual ones.
+    pub fn has_files(&self) -> bool {
+        self.0.lock().unwrap().pasted.is_some()
     }
 }
 
@@ -53,6 +71,9 @@ impl Clipboard for Pretend {
         if let Content::Files(remote) = content {
             state.pasted = Some(remote.clone());
         }
+        if let Content::Saved(saved) = content {
+            state.saved = saved.paths();
+        }
         Ok(state.number)
     }
 
@@ -62,6 +83,11 @@ impl Clipboard for Pretend {
         state.pasted = None;
         Some(state.number)
     }
+
+    fn folder(&mut self) -> Option<Folder> {
+        let state = self.0.lock().unwrap();
+        state.local.as_deref().map(Folder::new)
+    }
 }
 
 /// Where files are copied, and the other computer.
@@ -69,13 +95,26 @@ pub struct Pair {
     pub here: Pretend,
     pub there: Pretend,
     orders: [Sender<Order>; 2],
+    /// How many more pieces of files get through.
+    pieces: Arc<AtomicUsize>,
 }
 
 impl Pair {
     pub fn new() -> Self {
+        Self::start(None)
+    }
+
+    /// Small copies arrive as real files below this one.
+    pub fn with_folder(local: &Path) -> Self {
+        Self::start(Some(local.into()))
+    }
+
+    fn start(local: Option<PathBuf>) -> Self {
         let (to_here, here_hears) = channel();
         let (to_there, there_hears) = channel();
         let (here, there) = (Pretend::default(), Pretend::default());
+        there.0.lock().unwrap().local = local;
+        let pieces = Arc::new(AtomicUsize::new(usize::MAX));
         for (mut clipboard, own, other, orders) in [
             (here.clone(), &to_here, &to_there, here_hears),
             (there.clone(), &to_there, &to_here, there_hears),
@@ -84,10 +123,19 @@ impl Pair {
                 own.send(order).unwrap();
             }
             let (own, other) = (own.clone(), other.clone());
+            let pieces = pieces.clone();
             thread::spawn(move || {
                 let tell = |said| {
                     if let Say::Send { clip, .. } = said {
-                        let _ = other.send(Order::Heard(clip));
+                        let is_piece = matches!(
+                            clip,
+                            Clip::File(Transfer::Data { .. } | Transfer::Done { .. })
+                        );
+                        let less = |left: usize| left.checked_sub(1);
+                        let order = Ordering::Relaxed;
+                        if !is_piece || pieces.try_update(order, order, less).is_ok() {
+                            let _ = other.send(Order::Heard(clip));
+                        }
                         let _ = own.send(Order::Next(0));
                     }
                 };
@@ -101,7 +149,13 @@ impl Pair {
             here,
             there,
             orders,
+            pieces,
         }
+    }
+
+    /// All pieces of files after so many are lost, and that they were all.
+    pub fn hold_files_after(&self, pieces: usize) {
+        self.pieces.store(pieces, Ordering::Relaxed);
     }
 
     /// Copies these and waits until they can be pasted on the other side.

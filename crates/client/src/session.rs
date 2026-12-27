@@ -216,7 +216,10 @@ fn read_events(
             ClientEvent::Stats { encode_us } => {
                 stats.encoding(Duration::from_micros(encode_us.into()));
             }
-            ClientEvent::Target { kbps } => stats.target(kbps),
+            ClientEvent::Target { kbps } => {
+                stats.target(kbps);
+                copies.carries(kbps);
+            }
             ClientEvent::Clip(clip) => copies.heard(clip),
             ClientEvent::ClipSent => copies.sent(),
             ClientEvent::Heartbeat { .. } => {}

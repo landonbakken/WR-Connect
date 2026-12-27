@@ -10,12 +10,15 @@ use std::collections::VecDeque;
 use std::fs::{File, Metadata, symlink_metadata};
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use wr_connect_protocol::clipboard::MAX_PIECE_LEN;
 use wr_connect_protocol::files::{Entry, MAX_ENTRIES, MAX_TRANSFERS, Offer, Transfer, WINDOW, Why};
+
+use crate::speed::Speed;
 
 /// How long a paste goes on without a single byte. A lost connection ends it sooner.
 const STALLED_AFTER: Duration = Duration::from_secs(30);
@@ -109,6 +112,8 @@ pub enum Trouble {
     Wrong,
     /// Too many files are read at once here.
     Busy,
+    /// They are not wanted here any more.
+    Cancelled,
 }
 
 /// All transfers of one connection. It ends them when it is dropped.
@@ -135,6 +140,8 @@ struct State {
     sending: VecDeque<Sending>,
     taking: Vec<Taking>,
     last_id: u32,
+    /// Of what comes from there.
+    speed: Speed,
     /// Everything to send but the contents of files.
     messages: VecDeque<Transfer>,
 }
@@ -169,6 +176,9 @@ struct Taking {
     read: u32,
     bytes: VecDeque<u8>,
     end: Option<Result<(), Trouble>>,
+    asked: Instant,
+    /// When the first bytes came, when the last ones, and how many there were after the first.
+    came: Option<(Instant, Instant, u64)>,
 }
 
 impl Shared {
@@ -190,6 +200,25 @@ impl State {
 
     fn taking(&mut self, id: u32) -> Option<&mut Taking> {
         self.taking.iter_mut().find(|taking| taking.id == id)
+    }
+
+    /// The other computer has answered.
+    fn answered(&mut self, id: u32, bytes: usize) {
+        let now = Instant::now();
+        let mut taking = self.taking.iter_mut();
+        let Some(taking) = taking.find(|taking| taking.id == id) else {
+            return;
+        };
+        match &mut taking.came {
+            Some((_, last, count)) => {
+                *last = now;
+                *count += bytes as u64;
+            }
+            None => {
+                taking.came = Some((now, now, 0));
+                self.speed.answered(now - taking.asked);
+            }
+        }
     }
 
     /// Forgets what was copied here before, except for a paste that is running.
@@ -242,7 +271,13 @@ impl Files {
         Remote {
             shared: self.0.clone(),
             offer: Arc::new(offer),
+            stopped: Arc::default(),
         }
+    }
+
+    /// The other computer sends this much now, of everything together.
+    pub fn carries(&self, kbps: u32) {
+        self.0.lock().speed.carries(kbps);
     }
 
     /// The next message to send, if there is one.
@@ -295,6 +330,7 @@ impl Files {
             }
             Transfer::Stop { id } => state.sending.retain(|sending| sending.id != id),
             Transfer::Data { id, bytes } => {
+                state.answered(id, bytes.len());
                 if let Some(taking) = state.taking(id)
                     && taking.end.is_none()
                 {
@@ -310,6 +346,7 @@ impl Files {
                 }
             }
             Transfer::Done { id } => {
+                state.answered(id, 0);
                 if let Some(taking) = state.taking(id) {
                     let end = match taking.missing {
                         0 => Ok(()),
@@ -487,12 +524,36 @@ fn send(shared: &Shared, serial: u64, source: &Source, from: u64) -> Result<(), 
 pub struct Remote {
     shared: Arc<Shared>,
     offer: Arc<Offer>,
+    /// By [`Self::stop`].
+    stopped: Arc<AtomicBool>,
 }
 
 impl Remote {
     /// Their names are checked: none leads out of the folder where they are pasted.
     pub fn entries(&self) -> &[Entry] {
         &self.offer.entries
+    }
+
+    /// About how long it takes to get all of them.
+    pub fn time(&self) -> Duration {
+        self.shared.lock().speed.time(self.entries())
+    }
+
+    /// The same files, which can be stopped without the others.
+    pub(crate) fn separate(&self) -> Self {
+        Self {
+            stopped: Arc::default(),
+            ..self.clone()
+        }
+    }
+
+    /// Whoever reads them, now or later, gets [`Trouble::Cancelled`].
+    pub(crate) fn stop(&self) {
+        // With the lock, so that nobody misses it who is about to wait.
+        let state = self.shared.lock();
+        self.stopped.store(true, Ordering::Relaxed);
+        drop(state);
+        self.shared.news.notify_all();
     }
 
     /// Nothing is asked of the other computer before the first [`RemoteFile::read`]. `None` for a
@@ -586,6 +647,8 @@ impl RemoteFile {
             read: 0,
             bytes: VecDeque::new(),
             end: None,
+            asked: Instant::now(),
+            came: None,
         });
         state.messages.push_back(Transfer::Ask {
             id,
@@ -603,6 +666,9 @@ impl RemoteFile {
         let mut give_up = Instant::now() + STALLED_AFTER;
         let mut state = shared.lock();
         loop {
+            if self.remote.stopped.load(Ordering::Relaxed) {
+                return Err(Trouble::Cancelled);
+            }
             let taking = state.taking(id).ok_or(Trouble::Lost)?;
             if let Some(Err(trouble)) = taking.end {
                 return Err(trouble);
@@ -638,7 +704,11 @@ impl RemoteFile {
         };
         let shared = &self.remote.shared;
         let mut state = shared.lock();
-        let ended = state.taking(id).is_none_or(|taking| taking.end.is_some());
+        let taking = state.taking(id);
+        let ended = taking.as_ref().is_none_or(|taking| taking.end.is_some());
+        if let Some((first, last, bytes)) = taking.and_then(|taking| taking.came) {
+            state.speed.arrived(bytes, last - first);
+        }
         state.taking.retain(|taking| taking.id != id);
         if !ended && !state.over {
             state.messages.push_back(Transfer::Stop { id });

@@ -3,9 +3,11 @@
 //! set up COM.
 
 mod files;
+mod folders;
 
 use std::ffi::OsString;
-use std::os::windows::ffi::OsStringExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::PathBuf;
 use std::ptr::copy_nonoverlapping;
 
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
@@ -17,8 +19,10 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
-use windows::Win32::System::Ole::{CF_BITMAP, CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT};
-use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+use windows::Win32::System::Ole::{
+    CF_BITMAP, CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT, DROPEFFECT_COPY,
+};
+use windows::Win32::UI::Shell::{CFSTR_PREFERREDDROPEFFECT, DROPFILES, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, HWND_MESSAGE, IsHungAppWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
 };
@@ -28,9 +32,11 @@ use wr_connect_protocol::files::MAX_ENTRIES;
 
 use self::files::Ole;
 use crate::picture::Raw;
+use crate::saved::Folder;
 use crate::{Busy, Clipboard, Content, Found, from_utf16};
 
 pub use self::files::data_object;
+pub(crate) use self::folders::new_private_folder;
 
 const TEXT: u32 = CF_UNICODETEXT.0 as u32;
 const BITMAP: u32 = CF_BITMAP.0 as u32;
@@ -47,6 +53,8 @@ pub struct SystemClipboard {
     ours: u32,
     /// What most programs for pictures use for a PNG file.
     png: u32,
+    /// Whether files are to be copied or moved.
+    effect: u32,
     /// Whoever adds one of these does not want other programs to look, whatever is in it. Windows
     /// documents the first. The second is an older agreement between programs.
     private: [u32; 2],
@@ -64,6 +72,7 @@ impl SystemClipboard {
         Self {
             ours: format(OURS),
             png: format(w!("PNG")),
+            effect: format(CFSTR_PREFERREDDROPEFFECT),
             private: [
                 format(w!("ExcludeClipboardContentFromMonitorProcessing")),
                 format(w!("Clipboard Viewer Ignore")),
@@ -255,6 +264,21 @@ impl Drop for Owner {
     }
 }
 
+/// Files as [`Open::files`] finds them.
+fn list(paths: &[PathBuf]) -> Vec<u8> {
+    let start = size_of::<DROPFILES>();
+    // The end of the list is an empty path. The fields between are for the mouse, and the last one says
+    // that the paths are UTF-16.
+    let head = [start as u32, 0, 0, 0, 1];
+    let mut bytes: Vec<u8> = head.iter().flat_map(|part| part.to_ne_bytes()).collect();
+    debug_assert_eq!(bytes.len(), start);
+    let units = paths
+        .iter()
+        .flat_map(|path| path.as_os_str().encode_wide().chain([0]));
+    bytes.extend(units.chain([0]).flat_map(u16::to_ne_bytes));
+    bytes
+}
+
 impl Clipboard for SystemClipboard {
     fn number(&mut self) -> u32 {
         number()
@@ -305,6 +329,11 @@ impl Clipboard for SystemClipboard {
                 Content::Picture(picture) => open
                     .write(self.png, &picture.png)
                     .and_then(|()| open.write(DIB, &picture.dib)),
+                Content::Saved(saved) => {
+                    let effect = [DROPEFFECT_COPY.0];
+                    open.write(FILES, &list(&saved.paths()))
+                        .and_then(|()| open.write(self.effect, &effect))
+                }
                 Content::Files(_) => Ok(()),
             })
             .map_err(|_| Busy)?;
@@ -314,5 +343,19 @@ impl Clipboard for SystemClipboard {
 
     fn clear(&mut self, seen: u32) -> Option<u32> {
         self.ole.as_mut()?.clear(seen)
+    }
+
+    fn folder(&mut self) -> Option<Folder> {
+        folders::local().map(|local| Folder::new(&local))
+    }
+
+    fn files(&mut self) -> Result<Vec<PathBuf>, Busy> {
+        let open = Open::new(None)?;
+        match has(FILES).then(|| open.files()) {
+            Some(Found::Files(paths)) => Ok(paths),
+            // There are some, but nobody can say which.
+            Some(Found::TooLarge(_)) => Err(Busy),
+            _ => Ok(Vec::new()),
+        }
     }
 }

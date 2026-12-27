@@ -33,16 +33,21 @@
 //! Only their names and sizes are sent when they are copied, and [`files`] sends the rest when they are
 //! pasted. The other side cannot paste them any more once something else is copied here or the connection
 //! is over, so then they are taken off its clipboard.
+//!
+//! What takes less than a second is sent at once, and real files go on the clipboard instead, which every
+//! program can paste. They are [`saved`] by a thread of their own and stay after the connection.
 
 pub mod files;
 pub mod picture;
+pub mod saved;
+mod speed;
 #[cfg(windows)]
 mod windows;
 
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use sha2::{Digest, Sha256};
 use wr_connect_protocol::clipboard::{Clip, Kind, MAX_PIECE_LEN, MAX_TEXT_LEN};
@@ -51,6 +56,7 @@ use wr_connect_protocol::framing::{decode, encode};
 
 use self::files::{Files, Listing, Remote};
 use self::picture::{Bad, Picture, Raw};
+use self::saved::{Folder, Saved};
 
 #[cfg(windows)]
 pub use self::windows::{SystemClipboard, data_object};
@@ -60,6 +66,13 @@ pub use self::windows::{SystemClipboard, data_object};
 pub const LOOK_EVERY: Duration = Duration::from_millis(100);
 /// How often to try while other programs use the clipboard, which takes two seconds.
 pub const TRIES: u32 = 20;
+/// Copied files that take less than this are sent at once.
+const SHORT: Duration = Duration::from_secs(1);
+/// If they are still not all here after this, they are sent when they are pasted.
+const TOO_LONG: Duration = Duration::from_secs(3);
+/// The most to send at once, however fast it is. Nobody may ever paste it.
+const MOST_AT_ONCE: u64 = 100 * 1024 * 1024;
+const MOST_ENTRIES_AT_ONCE: usize = 1000;
 /// At the very end, how long programs that paste files here have to hear that it failed.
 const LAST_WAIT: Duration = Duration::from_millis(500);
 
@@ -82,6 +95,8 @@ pub enum Content {
     Text(String),
     Picture(Picture),
     Files(Remote),
+    /// The same as real files.
+    Saved(Saved),
 }
 
 pub type Hash = [u8; 32];
@@ -103,6 +118,14 @@ pub trait Clipboard {
     fn clear(&mut self, _seen: u32) -> Option<u32> {
         None
     }
+    /// Where real files are saved. `None` if they never are.
+    fn folder(&mut self) -> Option<Folder> {
+        None
+    }
+    /// The real files that are there now, also with our mark.
+    fn files(&mut self) -> Result<Vec<PathBuf>, Busy> {
+        Ok(Vec::new())
+    }
 }
 
 /// What the thread is told.
@@ -113,6 +136,8 @@ pub enum Order {
     Next(u32),
     /// From the other computer. It is answered with [`Say::Taken`].
     Heard(Clip),
+    /// The connection carries this much to here now, of everything together.
+    Carries { kbps: u32 },
     /// The other computer is gone.
     End,
 }
@@ -166,6 +191,7 @@ pub fn run(
         }
         let _ = sender.send(Step::NoMore);
     });
+    delete_old(clipboard);
     let mut exchange: Option<(Exchange, Worker)> = None;
     let mut look_at = Instant::now();
     loop {
@@ -212,13 +238,28 @@ pub fn run(
                     let _ = wake.send(Step::Files);
                 });
                 if matches!(order, Order::Begin) {
+                    delete_old(clipboard);
                     exchange = Some((Exchange::with(clipboard, wake), Worker::default()));
                 }
             }
             (Order::Next(id), Some((exchange, _))) => exchange.next(id, &mut tell),
             (Order::Heard(clip), Some((exchange, _))) => exchange.heard(clip, &mut tell),
-            (Order::Next(_) | Order::Heard(_), None) => {}
+            (Order::Carries { kbps }, Some((exchange, _))) => exchange.files.carries(kbps),
+            (Order::Next(_) | Order::Heard(_) | Order::Carries { .. }, None) => {}
         }
+    }
+}
+
+/// Deletes the real files of old copies, but not what is on the clipboard.
+fn delete_old(clipboard: &mut impl Clipboard) {
+    let folder = clipboard.folder();
+    let old = folder.map(|folder| folder.old(SystemTime::now()));
+    // If the clipboard is busy, there is another time.
+    if let Some(old) = old.filter(|old| !old.is_empty())
+        && let Ok(used) = clipboard.files()
+    {
+        // An error leaves them for another time too.
+        let _ = thread::Builder::new().spawn(move || saved::delete(old, &used));
     }
 }
 
@@ -327,6 +368,8 @@ pub struct Exchange {
     /// Ready, but not on the clipboard yet.
     arrived: Option<Content>,
     files: Files,
+    folder: Option<Folder>,
+    fetching: Option<Fetching>,
     /// The last message was about files, so the next piece of something else goes first.
     file_went: bool,
     /// Files of the other side are on the clipboard here.
@@ -352,10 +395,65 @@ enum Outgoing {
     TooLarge(Kind),
 }
 
+/// Copied files that are being saved here before they go on the clipboard. Dropping it stops that, and
+/// then nothing of them is left.
+struct Fetching {
+    remote: Remote,
+    /// The same, for the thread.
+    separate: Remote,
+    saved: Receiver<Option<Saved>>,
+    until: Instant,
+}
+
+impl Fetching {
+    /// `None` if that would take too long.
+    fn start(remote: &Remote, folder: Folder) -> Option<Self> {
+        let entries = remote.entries();
+        if entries.len() > MOST_ENTRIES_AT_ONCE
+            || entries.iter().map(|entry| entry.size).sum::<u64>() > MOST_AT_ONCE
+            || remote.time() >= SHORT
+        {
+            return None;
+        }
+        let (tell, saved) = mpsc::channel();
+        let separate = remote.separate();
+        let for_thread = separate.clone();
+        thread::Builder::new()
+            .spawn(move || {
+                // If nobody wants them any more, this drops them.
+                let _ = tell.send(saved::fetch(&folder, &for_thread));
+            })
+            .ok()?;
+        Some(Self {
+            remote: remote.clone(),
+            separate,
+            saved,
+            until: Instant::now() + TOO_LONG,
+        })
+    }
+}
+
+impl Drop for Fetching {
+    fn drop(&mut self) {
+        self.separate.stop();
+    }
+}
+
 struct Arriving {
     kind: Kind,
     length: usize,
     bytes: Vec<u8>,
+}
+
+/// Of real files, by where they are.
+fn hash_paths(paths: &[PathBuf]) -> Hash {
+    let mut hash = Sha256::new();
+    for path in paths {
+        hash.update(path.as_os_str().as_encoded_bytes());
+        // Not in any path, and the start of no text.
+        hash.update([0]);
+    }
+    hash.finalize().into()
 }
 
 fn hash(text: &str) -> Hash {
@@ -392,15 +490,17 @@ impl Exchange {
             last_job: 0,
             arrived: None,
             files: Files::new(wake),
+            folder: clipboard.folder(),
+            fetching: None,
             file_went: false,
             theirs: false,
             outdated: false,
         }
     }
 
-    /// The connection is over. Files that are being pasted fail at once.
+    /// The connection is over. Files that are being pasted fail at once, but real ones stay.
     pub fn end(mut self, clipboard: &mut impl Clipboard, limit: Duration) {
-        self.arrived = None;
+        (self.arrived, self.fetching) = (None, None);
         self.files.close();
         if self.theirs {
             clipboard.clear(self.seen);
@@ -437,12 +537,16 @@ impl Exchange {
             self.seen = number;
             self.changed_here(false);
         }
+        self.fetched();
         if self.reading.is_none()
-            && let Some(arrived) = &self.arrived
+            && let Some(arrived) = &mut self.arrived
         {
             match clipboard.write(arrived, self.seen) {
                 Ok(number) => {
                     let theirs = matches!(arrived, Content::Files(_));
+                    if let Content::Saved(saved) = arrived {
+                        saved.keep();
+                    }
                     (self.seen, self.tries) = (number, 0);
                     self.changed_here(theirs);
                 }
@@ -484,14 +588,20 @@ impl Exchange {
                 self.copied_bytes(Kind::Text, text.into_bytes(), hash, tell);
             }
             Found::Picture(raw) => self.reading = Some(self.waiting(Work::Read(raw))),
+            // Another program has put back what came from there.
+            Found::Files(paths) if self.came_from_there(&hash_paths(&paths)) => {}
             Found::Files(paths) => self.reading = Some(self.waiting(Work::List(paths))),
             Found::TooLarge(kind) => self.copied_too_much(kind, tell),
             Found::Nothing => self.copied_nothing(tell),
         }
     }
 
+    fn came_from_there(&self, hash: &Hash) -> bool {
+        self.received.contains(hash) || self.replaced.contains(hash)
+    }
+
     fn copied_bytes(&mut self, kind: Kind, bytes: Vec<u8>, hash: Hash, tell: &mut impl FnMut(Say)) {
-        if self.received.contains(&hash) || self.replaced.contains(&hash) {
+        if self.came_from_there(&hash) {
             return;
         }
         // Many programs change the clipboard several times for one copy. That must not start
@@ -547,6 +657,7 @@ impl Exchange {
     /// What was copied here is newer.
     fn drop_theirs(&mut self) {
         (self.arriving, self.opening, self.arrived) = (None, None, None);
+        self.fetching = None;
         self.replaced.clear();
     }
 
@@ -657,7 +768,7 @@ impl Exchange {
         }
         match clip {
             Clip::Begin { kind, length } => {
-                (self.gone, self.opening) = (false, None);
+                (self.gone, self.opening, self.fetching) = (false, None, None);
                 if !self.received.is_empty() {
                     self.replaced = std::mem::take(&mut self.received);
                 }
@@ -697,6 +808,7 @@ impl Exchange {
         self.replaced.clear();
         self.gone = true;
         self.outdated = true;
+        self.fetching = None;
         self.arrived
             .take_if(|arrived| matches!(arrived, Content::Files(_)));
     }
@@ -718,7 +830,11 @@ impl Exchange {
             Kind::Files => match decode::<Offer>(&arriving.bytes) {
                 Ok(offer) => {
                     let remote = self.files.remote(offer);
-                    self.arrived(Content::Files(remote), Vec::new());
+                    let folder = self.folder.clone();
+                    self.fetching = folder.and_then(|folder| Fetching::start(&remote, folder));
+                    if self.fetching.is_none() {
+                        self.arrived(Content::Files(remote), Vec::new());
+                    }
                 }
                 Err(_) => {
                     self.replaced.clear();
@@ -726,6 +842,26 @@ impl Exchange {
                     self.tell_of_change(tell);
                 }
             },
+        }
+    }
+
+    /// Looks whether copied files are all here, or will not be soon.
+    fn fetched(&mut self) {
+        let Some(fetching) = &self.fetching else {
+            return;
+        };
+        let saved = match fetching.saved.try_recv() {
+            Err(TryRecvError::Empty) if Instant::now() < fetching.until => return,
+            saved => saved.ok().flatten(),
+        };
+        let remote = fetching.remote.clone();
+        self.fetching = None;
+        match saved {
+            Some(saved) => {
+                let hash = hash_paths(&saved.paths());
+                self.arrived(Content::Saved(saved), vec![hash]);
+            }
+            None => self.arrived(Content::Files(remote), Vec::new()),
         }
     }
 

@@ -45,6 +45,13 @@ impl Copies {
             let _ = orders.send(Order::Next(0));
         }
     }
+
+    /// The host sends this much now, of everything together.
+    pub fn carries(&self, kbps: u32) {
+        if let Some(orders) = &self.orders {
+            let _ = orders.send(Order::Carries { kbps });
+        }
+    }
 }
 
 /// Shares the clipboard until the connection is over. The other result is what to show the user. It
