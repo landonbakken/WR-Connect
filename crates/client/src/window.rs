@@ -341,6 +341,8 @@ pub struct Window {
     media_keys: Option<MediaKeys>,
     /// A message over the picture, and when it goes away.
     message: Option<(&'static str, Instant)>,
+    /// Lines of statistics over the top left of the picture. Empty for none.
+    overlay: Vec<String>,
 }
 
 impl Window {
@@ -401,6 +403,7 @@ impl Window {
             #[cfg(windows)]
             media_keys: None,
             message: None,
+            overlay: Vec::new(),
         };
         Ok((window, pictures_in))
     }
@@ -591,6 +594,14 @@ impl Window {
         self.message.map(|(_, end)| end)
     }
 
+    /// Shows these lines of plain ASCII over the picture until the next ones.
+    pub fn show_overlay(&mut self, lines: Vec<String>) -> Result<(), String> {
+        self.overlay = lines;
+        self.draw()?;
+        self.canvas.present();
+        Ok(())
+    }
+
     /// Where the picture is now, for mapping mouse positions. `None` before the first picture.
     pub fn letterbox(&self) -> Option<Letterbox> {
         Letterbox::new(
@@ -633,8 +644,38 @@ impl Window {
 
     fn draw(&mut self) -> Result<(), String> {
         self.draw_picture()?;
-        self.draw_message()
-            .map_err(|e| format!("Could not draw the message: {e}"))
+        self.draw_overlay()
+            .and_then(|()| self.draw_message())
+            .map_err(|e| format!("Could not draw the text: {e}"))
+    }
+
+    /// White on a dark box, at the top left. Sized by the display's scaling, not the picture's.
+    fn draw_overlay(&mut self) -> Result<(), sdl3::Error> {
+        let longest = self.overlay.iter().map(String::len).max();
+        let Some(longest) = longest else {
+            return Ok(());
+        };
+        let (width, height) = self.canvas.output_size()?;
+        // SAFETY: the window is alive. It gives 0 if it does not know.
+        let display = unsafe { video::SDL_GetWindowDisplayScale(self.canvas.window().raw()) };
+        // Whole numbers keep the letters sharp. Lines are 10 apart, with a margin of 4.
+        let box_width = longest as f32 * 8.0 + 8.0;
+        let box_height = self.overlay.len() as f32 * 10.0 + 6.0;
+        let scale = (display * 1.5).round().max(2.0);
+        let scale = scale
+            .min(width as f32 / box_width)
+            .min(height as f32 / box_height);
+        self.canvas.set_scale(scale, scale)?;
+        self.canvas.set_blend_mode(BlendMode::Blend);
+        self.canvas.set_draw_color(Color::RGBA(0, 0, 0, 160));
+        self.canvas
+            .fill_rect(FRect::new(0.0, 0.0, box_width, box_height))?;
+        self.canvas.set_draw_color(Color::WHITE);
+        for (row, line) in self.overlay.iter().enumerate() {
+            let top = 4.0 + row as f32 * 10.0;
+            self.canvas.draw_debug_text(line.as_str(), (4.0, top))?;
+        }
+        self.canvas.set_scale(1.0, 1.0)
     }
 
     /// White on a dark box, at the top in the middle.

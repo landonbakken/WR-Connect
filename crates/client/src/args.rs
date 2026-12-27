@@ -16,7 +16,8 @@ wr-connect-client <host> [options]
   --take-over   disconnect another computer that is connected
   --view-only   send no keyboard or mouse input, share no copied text, and never use
                 immersive mode
-  --stats       show statistics every 5 seconds
+  --stats       print statistics every 5 seconds
+  --overlay     show statistics over the picture
   --help        show this
 Ctrl+Shift+I turns immersive mode on or off. While it is on, the window fills the screen, and
 shortcuts such as Alt+Tab act on the host. The volume keys always act on this computer.
@@ -38,18 +39,21 @@ pub struct Wanted {
     pub take_over: bool,
     pub view_only: bool,
     pub stats: bool,
+    pub overlay: bool,
 }
 
 pub fn parse(words: impl IntoIterator<Item = OsString>) -> Result<Command, String> {
     let mut words = words.into_iter();
     let (mut host, mut key_file) = (None, None);
-    let (mut take_over, mut view_only, mut stats) = (false, false, false);
+    let (mut take_over, mut view_only) = (false, false);
+    let (mut stats, mut overlay) = (false, false);
     while let Some(word) = words.next() {
         match word.to_str() {
             Some("--help" | "-h" | "/?") => return Ok(Command::Help),
             Some("--take-over") => take_over = true,
             Some("--view-only") => view_only = true,
             Some("--stats") => stats = true,
+            Some("--overlay") => overlay = true,
             Some("--key") => {
                 let file = words.next().ok_or("\"--key\" needs a file after it.")?;
                 if file.to_str().is_some_and(is_key) {
@@ -75,6 +79,7 @@ pub fn parse(words: impl IntoIterator<Item = OsString>) -> Result<Command, Strin
         take_over,
         view_only,
         stats,
+        overlay,
     }))
 }
 

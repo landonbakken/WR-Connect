@@ -137,9 +137,11 @@ pub enum ClientEvent {
     Heartbeat {
         last_frame: Option<u32>,
     },
-    /// How long the host takes to encode a frame.
+    /// How long the host takes to encode a frame, and what it sent and lost since the last one.
     Stats {
-        encode_us: u32,
+        encode_us: Option<u32>,
+        sent: u32,
+        lost: u32,
     },
     /// How much video the host aims for now.
     Target {
@@ -213,6 +215,11 @@ impl Client {
 
     pub fn clips(&self) -> Clips {
         Clips(self.shared.clone())
+    }
+
+    /// The host's address.
+    pub fn address(&self) -> SocketAddr {
+        self.connection.remote_address()
     }
 
     pub fn round_trip(&self) -> Duration {
@@ -502,7 +509,15 @@ impl Session {
         loop {
             let event = match read(receive).await? {
                 HostControl::Heartbeat { last_frame } => ClientEvent::Heartbeat { last_frame },
-                HostControl::Stats { encode_us } => ClientEvent::Stats { encode_us },
+                HostControl::Stats {
+                    encode_us,
+                    sent,
+                    lost,
+                } => ClientEvent::Stats {
+                    encode_us,
+                    sent,
+                    lost,
+                },
                 HostControl::Target { kbps } => ClientEvent::Target { kbps },
                 HostControl::TakenOver => return Err(Ended::TakenOver),
             };

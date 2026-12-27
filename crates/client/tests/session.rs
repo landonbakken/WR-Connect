@@ -163,6 +163,7 @@ fn session(sdl: &Sdl, view_only: bool, script: impl FnOnce(Player) + Send + 'sta
         immersive: false,
         immersive_changed: &mut |_| {},
         stats: Some((Duration::from_millis(20), &mut report)),
+        overlay: false,
     };
     let end = run(sdl, connected, options).unwrap();
     script.join().unwrap();

@@ -120,12 +120,16 @@ fn control() {
     for kbps in [MIN_VIDEO_KBPS - 1, MAX_BITRATE_KBPS + 1] {
         out_of_range(HostControl::Target { kbps });
     }
-    round_trip(HostControl::Stats {
-        encode_us: MAX_STAT_US,
-    });
-    out_of_range(HostControl::Stats {
-        encode_us: MAX_STAT_US + 1,
-    });
+    let stats = |encode_us, sent, lost| HostControl::Stats {
+        encode_us,
+        sent,
+        lost,
+    };
+    round_trip(stats(None, 0, 0));
+    round_trip(stats(Some(MAX_STAT_US), MAX_STAT_PACKETS, MAX_STAT_PACKETS));
+    out_of_range(stats(Some(MAX_STAT_US + 1), 0, 0));
+    out_of_range(stats(None, MAX_STAT_PACKETS + 1, 0));
+    out_of_range(stats(None, 0, MAX_STAT_PACKETS + 1));
 }
 
 #[test]

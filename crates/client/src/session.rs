@@ -7,6 +7,7 @@
 //! | sound | waits for sound, which a thread of SDL takes and plays |
 //! | events | waits for the cursor, the host's statistics, what is copied and the end |
 //! | clipboard | shares what is copied, and ends soon after the connection |
+//! | Tailscale | for statistics only, asks now and then whether the connection is relayed |
 
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
@@ -24,6 +25,7 @@ use crate::immersive::{MESSAGE_TIME, is_toggle, message};
 use crate::input::Controls;
 use crate::sound;
 use crate::stats::{Report, Stats};
+use crate::tailscale::{self, Route};
 use crate::window::{PictureSender, Window};
 
 /// How long the decoder may be busy without once catching up.
@@ -38,6 +40,9 @@ const CLIPBOARD_ENDS: Duration = Duration::from_secs(1);
 const MOST_EVENTS: u32 = 1000;
 /// This many keyframes that fail in a row say that the next one will not work either.
 const KEYFRAMES_TRIED: u32 = 3;
+/// How often the statistics over the picture change.
+const OVERLAY_EVERY: Duration = Duration::from_secs(1);
+const RELAYED: &str = "Tailscale is relaying, so it is slower";
 
 pub struct Options<'a> {
     /// Send no input at all, leave the clipboard alone, and never use immersive mode.
@@ -48,6 +53,8 @@ pub struct Options<'a> {
     pub immersive_changed: &'a mut dyn FnMut(bool),
     /// How often to report statistics, and to whom. There is a last report at the end.
     pub stats: Option<(Duration, &'a mut dyn FnMut(Report))>,
+    /// Whether to show statistics over the picture.
+    pub overlay: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -94,7 +101,9 @@ pub fn run(sdl: &Sdl, connected: Connected, mut options: Options) -> Result<End,
             scope.spawn(move || sound::play(sound));
         }
         scope.spawn(move || read_events(events, &cursors, &copies, stats, &tell));
-        let news = (&ended, &messages);
+        let wanted = options.stats.is_some() || options.overlay;
+        let routes = wanted.then(|| tailscale::watch(client.address().ip()));
+        let news = (&ended, &messages, routes);
         let end = show(&mut window, title, &client, news, stats, &mut options);
         // What follows may take a while, and nothing handles keys then.
         window.let_go();
@@ -155,6 +164,7 @@ pub fn decode_frames(
                 let decoded = Instant::now();
                 pictures.send(&picture);
                 stats.size(picture.width, picture.height);
+                stats.decoder(decoder.name());
                 stats.decoded(frame.info.captured_us, arrived, decoded, Instant::now());
             }
             Err(why) => {
@@ -213,8 +223,15 @@ fn read_events(
     while let Some(event) = events.wait() {
         match event {
             ClientEvent::Cursor(cursor) => cursors.send(&cursor),
-            ClientEvent::Stats { encode_us } => {
-                stats.encoding(Duration::from_micros(encode_us.into()));
+            ClientEvent::Stats {
+                encode_us,
+                sent,
+                lost,
+            } => {
+                if let Some(us) = encode_us {
+                    stats.encoding(Duration::from_micros(us.into()));
+                }
+                stats.packets(sent, lost);
             }
             ClientEvent::Target { kbps } => {
                 stats.target(kbps);
@@ -234,11 +251,18 @@ fn read_events(
     }
 }
 
+/// What the other threads tell the one that shows the window.
+type News<'a> = (
+    &'a Receiver<End>,
+    &'a Receiver<&'static str>,
+    Option<Receiver<Option<Route>>>,
+);
+
 fn show(
     window: &mut Window,
     title: &str,
     client: &Client,
-    (ended, messages): (&Receiver<End>, &Receiver<&'static str>),
+    (ended, messages, routes): News,
     stats: &Stats,
     options: &mut Options,
 ) -> Result<End, String> {
@@ -263,6 +287,9 @@ fn show(
     }
     let mut waiting = true;
     let mut reported = now;
+    let mut overlaid = now;
+    // Said once each time the connection becomes relayed, when no other message is up.
+    let (mut relayed, mut notice) = (false, false);
     let end = 'session: loop {
         match ended.try_recv() {
             // Nobody is left to send a release to, or nothing was ever pressed.
@@ -282,6 +309,20 @@ fn show(
         {
             reported = now;
             report(stats.report(now, window.shown()));
+        }
+        if options.overlay && now - overlaid >= OVERLAY_EVERY {
+            overlaid = now;
+            window.show_overlay(stats.overlay_report(now, window.shown()).parts())?;
+        }
+        if let Some(route) = routes.as_ref().and_then(|routes| routes.try_recv().ok()) {
+            stats.route(route);
+            let now_relayed = route == Some(Route::Relayed);
+            notice = now_relayed && (notice || !relayed);
+            relayed = now_relayed;
+        }
+        if notice && window.message_end().is_none() {
+            notice = false;
+            window.show_message(RELAYED, now + 2 * MESSAGE_TIME)?;
         }
 
         if let Ok(text) = messages.try_recv() {

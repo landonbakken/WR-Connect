@@ -1385,6 +1385,7 @@ version = "0.1.6"
 dependencies = [
  "cc",
  "sdl3",
+ "serde_json",
  "windows",
  "wr-connect-clipboard",
  "wr-connect-net",
