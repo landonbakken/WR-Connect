@@ -25,6 +25,8 @@ pub const MIN_BITRATE_KBPS: u32 = 2_000;
 pub const MAX_BITRATE_KBPS: u32 = 40_000;
 /// The longest a time in the statistics can be, in microseconds.
 pub const MAX_STAT_US: u32 = 10_000_000;
+/// The most packets that one statistics message counts.
+pub const MAX_STAT_PACKETS: u32 = 1_000_000;
 /// The widest and tallest cursor shape, in pixels.
 pub const MAX_CURSOR: u16 = 256;
 /// The largest video picture, which the cursor's place is measured on.
@@ -182,10 +184,14 @@ pub enum HostControl {
         /// The newest video frame sent, if any has been.
         last_frame: Option<u32>,
     },
-    /// What only the host knows about the video.
+    /// What only the host knows. Sent about once a second.
     Stats {
-        /// How long a frame takes to encode, in microseconds.
-        encode_us: u32,
+        /// How long a frame takes to encode, in microseconds. `None` before the first one.
+        encode_us: Option<u32>,
+        /// How many packets the host sent since the message before.
+        sent: u32,
+        /// How many packets it found to be lost in that time. They may be older ones.
+        lost: u32,
     },
     /// How much video the host aims for now, in kilobits each second. It is less than the limit
     /// while the connection cannot carry that.
@@ -200,7 +206,15 @@ impl Message for HostControl {
     fn check(&self) -> Result<(), Error> {
         match self {
             Self::Heartbeat { .. } | Self::TakenOver => Ok(()),
-            Self::Stats { encode_us } => in_range(*encode_us <= MAX_STAT_US),
+            Self::Stats {
+                encode_us,
+                sent,
+                lost,
+            } => in_range(
+                encode_us.is_none_or(|us| us <= MAX_STAT_US)
+                    && *sent <= MAX_STAT_PACKETS
+                    && *lost <= MAX_STAT_PACKETS,
+            ),
             Self::Target { kbps } => check_target(*kbps),
         }
     }

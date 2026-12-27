@@ -68,6 +68,7 @@ fn run(wanted: Wanted) -> Result<End, String> {
         immersive: file.as_deref().is_none_or(load_immersive),
         immersive_changed: &mut remember,
         stats: wanted.stats.then_some((STATS_EVERY, &mut print)),
+        overlay: wanted.overlay,
     };
     session::run(&sdl, connected, options)
 }

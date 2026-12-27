@@ -17,6 +17,9 @@ pub trait Decoder {
     /// same frame. After an error, ask the host for a keyframe: everything before the next one
     /// gives an error too.
     fn decode(&mut self, frame: &[u8]) -> Result<Picture<'_>, String>;
+
+    /// What the statistics call it.
+    fn name(&self) -> &'static str;
 }
 
 /// Decodes with FFmpeg on the processor.
@@ -39,6 +42,10 @@ impl SoftwareDecoder {
 }
 
 impl Decoder for SoftwareDecoder {
+    fn name(&self) -> &'static str {
+        "software"
+    }
+
     fn decode(&mut self, frame: &[u8]) -> Result<Picture<'_>, String> {
         if self.needs_keyframe && !is_keyframe(frame) {
             return Err("The video cannot continue until the next keyframe.".into());

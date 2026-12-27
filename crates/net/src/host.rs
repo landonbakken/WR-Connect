@@ -20,7 +20,9 @@ use wr_connect_protocol::handshake::{
     Asked, HostCheck, HostKey, Mismatch, Proved, RESULT_TRY_LATER, Ready, Request, SlowDown,
     Status, Versions, check_client,
 };
-use wr_connect_protocol::messages::{ClientControl, Cursor, HostControl, Input, Opening, Welcome};
+use wr_connect_protocol::messages::{
+    ClientControl, Cursor, HostControl, Input, MAX_STAT_PACKETS, Opening, Welcome,
+};
 use wr_connect_protocol::sound::Packet;
 use wr_connect_protocol::video::{Frame, FrameInfo, KeyframeLimit};
 use wr_connect_update::state::Failure;
@@ -38,6 +40,8 @@ pub const MAX_WAITING: usize = 16;
 pub const MAX_WAITING_EACH: usize = 4;
 /// It starts QUIC again soon after the network was gone, and shows that a still screen is alive.
 const HEARTBEAT: Duration = Duration::from_millis(100);
+/// How often the client hears what was lost.
+const STATS_EVERY: Duration = Duration::from_secs(1);
 const ALIVE: Duration = Duration::from_secs(1);
 const LOOK_AT_RATE: Duration = Duration::from_millis(50);
 /// How soon to look again whether there is room for a frame.
@@ -732,6 +736,26 @@ impl Session<'_> {
     ) -> Broken {
         let mut heartbeat = interval(HEARTBEAT);
         heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut stats = interval(STATS_EVERY);
+        stats.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        // Only what this client was told of, not what was known before it.
+        let mut encoding = None;
+        let mut before = self.connection.stats().path;
+        // What happened since the message before, however long ago that was.
+        let mut report = |encode_us| {
+            let path = self.connection.stats().path;
+            let since = |now: u64, then: u64| {
+                let count = u32::try_from(now.saturating_sub(then)).unwrap_or(u32::MAX);
+                count.min(MAX_STAT_PACKETS)
+            };
+            let message = HostControl::Stats {
+                encode_us,
+                sent: since(path.sent_packets, before.sent_packets),
+                lost: since(path.lost_packets, before.lost_packets),
+            };
+            before = path;
+            message
+        };
         loop {
             let message = tokio::select! {
                 Ok(()) = target.changed() => HostControl::Target {
@@ -740,9 +764,11 @@ impl Session<'_> {
                 _ = heartbeat.tick() => HostControl::Heartbeat {
                     last_frame: self.sent.load(Relaxed).checked_sub(1),
                 },
-                _ = encode_us.changed() => HostControl::Stats {
-                    encode_us: *encode_us.borrow_and_update(),
-                },
+                Ok(()) = encode_us.changed() => {
+                    encoding = Some(*encode_us.borrow_and_update());
+                    report(encoding)
+                }
+                _ = stats.tick() => report(encoding),
             };
             write(send, &message).await?;
         }

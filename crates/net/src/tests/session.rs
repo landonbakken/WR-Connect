@@ -58,7 +58,7 @@ fn every_kind_of_message() {
     while cursors.len() < 2 || stats.is_none() || heartbeats < 3 || target != Some(3_000) {
         match connected.events.wait().unwrap() {
             ClientEvent::Cursor(cursor) => cursors.push(cursor),
-            ClientEvent::Stats { encode_us } => stats = Some(encode_us),
+            ClientEvent::Stats { encode_us, .. } => stats = encode_us.or(stats),
             ClientEvent::Heartbeat { last_frame } => {
                 assert_eq!(last_frame, None);
                 heartbeats += 1;
