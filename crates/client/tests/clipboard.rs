@@ -78,6 +78,7 @@ impl Clipboard for Pretend {
         Ok(match content {
             Content::Text(text) => self.put(text, true),
             Content::Picture(picture) => self.put_picture(&picture.png, true),
+            Content::Files(_) => panic!("no files were copied"),
         })
     }
 }
@@ -95,7 +96,7 @@ fn host(mut clipboard: Pretend) -> (std::net::SocketAddr, Receiver<()>) {
             Say::Taken => sender.clip_taken(),
             _ => {}
         };
-        run(&for_thread, &mut clipboard, tell, |_| {});
+        run(for_thread, &mut clipboard, tell, |_| {});
     });
     let (connected, is_connected) = mpsc::channel();
     thread::spawn(move || {

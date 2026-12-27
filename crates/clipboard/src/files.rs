@@ -1,0 +1,604 @@
+//! Copied files and folders. Copying sends only names and sizes. What is in the files goes when they
+//! are pasted, straight from the disk of one computer to whoever pastes on the other, with never more
+//! than [`WINDOW`] bytes of each file in memory on either side.
+//!
+//! The side where they were copied reads each file on a thread of its own. The side that pastes gets
+//! [`Remote`], from which it can open and read each file like an ordinary one. Both work next to the
+//! thread of the clipboard, which only passes the messages on, so a slow disk holds up nothing else.
+
+use std::collections::VecDeque;
+use std::fs::{File, Metadata, symlink_metadata};
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
+use std::path::PathBuf;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use wr_connect_protocol::clipboard::MAX_PIECE_LEN;
+use wr_connect_protocol::files::{Entry, MAX_ENTRIES, MAX_TRANSFERS, Offer, Transfer, WINDOW, Why};
+
+/// How long a paste goes on without a single byte. A lost connection ends it sooner.
+const STALLED_AFTER: Duration = Duration::from_secs(30);
+/// After something else was copied, a paste that is running may still ask for its next file this long
+/// after the last one.
+const KEEP: Duration = Duration::from_secs(30);
+/// How much is read from the disk at a time.
+const BLOCK: usize = 64 * 1024;
+/// Answers that wait to be sent. Only a program that breaks the rules can cause more.
+const MOST_ANSWERS: usize = 1000;
+
+/// What was copied here, which only this computer knows where to find.
+pub struct Listing {
+    pub entries: Vec<Entry>,
+    sources: Vec<Source>,
+}
+
+#[derive(Clone)]
+struct Source {
+    path: PathBuf,
+    folder: bool,
+    size: u64,
+    modified: Option<SystemTime>,
+}
+
+/// Some of it cannot be read, or there is too much of it.
+pub struct NotListed;
+
+impl Listing {
+    /// Looks at everything in these folders too. Links are left out, because they can lead anywhere.
+    /// It may take a while.
+    pub fn read(paths: Vec<PathBuf>) -> Result<Self, NotListed> {
+        let mut listing = Self {
+            entries: Vec::new(),
+            sources: Vec::new(),
+        };
+        if !paths.iter().all(|path| path.is_absolute()) {
+            return Err(NotListed);
+        }
+        let mut left: Vec<_> = paths.into_iter().map(|p| (p, String::new())).collect();
+        left.reverse();
+        while let Some((path, folder)) = left.pop() {
+            let about = symlink_metadata(&path).map_err(|_| NotListed)?;
+            if !about.is_dir() && !about.is_file() {
+                continue;
+            }
+            let name = path.file_name().and_then(|name| name.to_str());
+            let name = folder + name.ok_or(NotListed)?;
+            if about.is_dir() {
+                for inside in path.read_dir().map_err(|_| NotListed)? {
+                    let inside = inside.map_err(|_| NotListed)?;
+                    left.push((inside.path(), format!("{name}/")));
+                    if listing.entries.len() + left.len() > MAX_ENTRIES {
+                        return Err(NotListed);
+                    }
+                }
+            }
+            let modified = about.modified().ok();
+            let since_1970 = modified.and_then(|time| time.duration_since(UNIX_EPOCH).ok());
+            let size = if about.is_dir() { 0 } else { about.len() };
+            listing.entries.push(Entry {
+                path: name,
+                folder: about.is_dir(),
+                size,
+                modified_ms: since_1970.map(|time| time.as_millis() as u64),
+            });
+            listing.sources.push(Source {
+                path,
+                folder: about.is_dir(),
+                size,
+                modified,
+            });
+        }
+        match listing.entries.is_empty() {
+            true => Err(NotListed),
+            false => Ok(listing),
+        }
+    }
+}
+
+/// Why a file cannot be pasted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trouble {
+    /// The other computer says why.
+    There(Why),
+    /// The connection is over.
+    Lost,
+    /// Nothing came for a long time.
+    Stalled,
+    /// The other computer sent something other than it had promised.
+    Wrong,
+    /// Too many files are read at once here.
+    Busy,
+}
+
+/// All transfers of one connection. It ends them when it is dropped.
+pub(crate) struct Files(Arc<Shared>);
+
+struct Shared {
+    state: Mutex<State>,
+    /// Something changed that a thread may wait for.
+    news: Condvar,
+    /// Called when there is something to send.
+    wake: Box<dyn Fn() + Send + Sync>,
+}
+
+#[derive(Default)]
+struct State {
+    over: bool,
+    /// What was copied here. The last one is still on the clipboard if `is_current`.
+    offers: Vec<Given>,
+    is_current: bool,
+    last_offer: u64,
+    /// How many threads read files.
+    readers: usize,
+    sending: VecDeque<Sending>,
+    taking: Vec<Taking>,
+    last_id: u32,
+    /// Everything to send but the contents of files.
+    messages: VecDeque<Transfer>,
+}
+
+struct Given {
+    id: u64,
+    sources: Arc<Vec<Source>>,
+    used: Option<Instant>,
+}
+
+/// A file that goes to the other computer.
+struct Sending {
+    id: u32,
+    offer: u64,
+    /// How much may still be sent, with what is in `bytes`.
+    allowed: usize,
+    bytes: VecDeque<u8>,
+    end: Option<Result<(), Why>>,
+}
+
+/// A file that comes from there.
+struct Taking {
+    id: u32,
+    /// How much is still to come.
+    missing: u64,
+    /// How much may still come before we allow more.
+    allowed: usize,
+    /// How much was read since then.
+    read: u32,
+    bytes: VecDeque<u8>,
+    end: Option<Result<(), Trouble>>,
+}
+
+impl Shared {
+    /// Never held while anything waits. A panic elsewhere cannot leave it half changed.
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl State {
+    fn sending(&mut self, id: u32) -> Option<&mut Sending> {
+        self.sending.iter_mut().find(|sending| sending.id == id)
+    }
+
+    fn taking(&mut self, id: u32) -> Option<&mut Taking> {
+        self.taking.iter_mut().find(|taking| taking.id == id)
+    }
+
+    /// Forgets what was copied here before, except for a paste that is running.
+    fn forget_old(&mut self) {
+        let current = self.is_current.then_some(self.last_offer);
+        let sending = &self.sending;
+        self.offers.retain(|offer| {
+            Some(offer.id) == current
+                || offer.used.is_some_and(|used| used.elapsed() < KEEP)
+                || sending.iter().any(|sending| sending.offer == offer.id)
+        });
+    }
+}
+
+impl Files {
+    pub fn new(wake: Box<dyn Fn() + Send + Sync>) -> Self {
+        Self(Arc::new(Shared {
+            state: Mutex::default(),
+            news: Condvar::new(),
+            wake,
+        }))
+    }
+
+    /// The other computer may ask for these from now on.
+    pub fn offer(&self, listing: Listing) -> Offer {
+        // From the time, so that a new helper never gives the number of an old one again.
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        let now = now.map_or(0, |now| now.as_nanos() as u64);
+        let mut state = self.0.lock();
+        let id = now.max(state.last_offer + 1);
+        (state.last_offer, state.is_current) = (id, true);
+        state.offers.push(Given {
+            id,
+            sources: Arc::new(listing.sources),
+            used: None,
+        });
+        state.forget_old();
+        let entries = listing.entries;
+        Offer { id, entries }
+    }
+
+    /// What was offered last is not on the clipboard any more.
+    pub fn withdraw(&self) {
+        let mut state = self.0.lock();
+        state.is_current = false;
+        state.forget_old();
+    }
+
+    pub fn remote(&self, offer: Offer) -> Remote {
+        Remote {
+            shared: self.0.clone(),
+            offer: Arc::new(offer),
+        }
+    }
+
+    /// The next message to send, if there is one.
+    pub fn next(&self) -> Option<Transfer> {
+        let mut state = self.0.lock();
+        if let Some(message) = state.messages.pop_front() {
+            return Some(message);
+        }
+        let ready = |sending: &Sending| !sending.bytes.is_empty() || sending.end.is_some();
+        let index = state.sending.iter().position(ready)?;
+        // At the end again, so that each gets its turn.
+        let mut sending = state.sending.remove(index)?;
+        let id = sending.id;
+        if let Some(Err(why)) = sending.end {
+            return Some(Transfer::Failed { id, why });
+        }
+        if sending.bytes.is_empty() {
+            let mut offers = state.offers.iter_mut();
+            if let Some(given) = offers.find(|given| given.id == sending.offer) {
+                given.used = Some(Instant::now());
+            }
+            return Some(Transfer::Done { id });
+        }
+        let mut bytes = vec![0; sending.bytes.len().min(MAX_PIECE_LEN)];
+        take(&mut sending.bytes, &mut bytes);
+        sending.allowed -= bytes.len();
+        state.sending.push_back(sending);
+        Some(Transfer::Data { id, bytes })
+    }
+
+    pub fn heard(&self, message: Transfer) {
+        let mut state = self.0.lock();
+        match message {
+            Transfer::Ask {
+                id,
+                offer,
+                file,
+                from,
+            } => {
+                if let Err(why) = self.ask(&mut state, id, offer, file, from)
+                    && state.messages.len() < MOST_ANSWERS
+                {
+                    state.messages.push_back(Transfer::Failed { id, why });
+                }
+            }
+            Transfer::More { id, bytes } => {
+                if let Some(sending) = state.sending(id) {
+                    sending.allowed = (sending.allowed + bytes as usize).min(WINDOW as usize);
+                }
+            }
+            Transfer::Stop { id } => state.sending.retain(|sending| sending.id != id),
+            Transfer::Data { id, bytes } => {
+                if let Some(taking) = state.taking(id)
+                    && taking.end.is_none()
+                {
+                    let count = bytes.len();
+                    if count as u64 > taking.missing || count > taking.allowed {
+                        taking.end = Some(Err(Trouble::Wrong));
+                        state.messages.push_back(Transfer::Stop { id });
+                    } else {
+                        taking.missing -= count as u64;
+                        taking.allowed -= count;
+                        taking.bytes.extend(bytes);
+                    }
+                }
+            }
+            Transfer::Done { id } => {
+                if let Some(taking) = state.taking(id) {
+                    let end = match taking.missing {
+                        0 => Ok(()),
+                        _ => Err(Trouble::Wrong),
+                    };
+                    taking.end.get_or_insert(end);
+                }
+            }
+            Transfer::Failed { id, why } => {
+                if let Some(taking) = state.taking(id) {
+                    taking.end.get_or_insert(Err(Trouble::There(why)));
+                }
+            }
+        }
+        drop(state);
+        self.0.news.notify_all();
+    }
+
+    /// Starts to read a file for the other computer.
+    fn ask(&self, state: &mut State, id: u32, offer: u64, file: u32, from: u64) -> Result<(), Why> {
+        state.forget_old();
+        // One that was stopped can still hang in the disk, so the threads count too.
+        if state.sending.len() >= MAX_TRANSFERS
+            || state.readers >= 2 * MAX_TRANSFERS
+            || state.sending(id).is_some()
+        {
+            return Err(Why::Busy);
+        }
+        let given = state.offers.iter_mut().find(|given| given.id == offer);
+        let given = given.ok_or(Why::NotOffered)?;
+        let source = given.sources.get(file as usize).ok_or(Why::NotOffered)?;
+        if source.folder || from > source.size {
+            return Err(Why::NotOffered);
+        }
+        let source = source.clone();
+        given.used = Some(Instant::now());
+        let shared = self.0.clone();
+        thread::Builder::new()
+            .spawn(move || {
+                let end = send(&shared, id, &source, from);
+                let mut state = shared.lock();
+                state.readers -= 1;
+                if let Some(sending) = state.sending(id) {
+                    sending.end = Some(end);
+                }
+                drop(state);
+                (shared.wake)();
+            })
+            .map_err(|_| Why::Busy)?;
+        state.readers += 1;
+        state.sending.push_back(Sending {
+            id,
+            offer,
+            allowed: WINDOW as usize,
+            bytes: VecDeque::new(),
+            end: None,
+        });
+        Ok(())
+    }
+}
+
+impl Drop for Files {
+    fn drop(&mut self) {
+        let mut state = self.0.lock();
+        state.over = true;
+        state.offers.clear();
+        state.sending.clear();
+        state.messages.clear();
+        for taking in &mut state.taking {
+            taking.end.get_or_insert(Err(Trouble::Lost));
+        }
+        drop(state);
+        self.0.news.notify_all();
+    }
+}
+
+/// Fills `room` from the front of `bytes`, as far as there are any, and returns how many that were.
+fn take(bytes: &mut VecDeque<u8>, room: &mut [u8]) -> usize {
+    let count = room.len().min(bytes.len());
+    let (first, second) = bytes.as_slices();
+    let split = count.min(first.len());
+    room[..split].copy_from_slice(&first[..split]);
+    room[split..count].copy_from_slice(&second[..count - split]);
+    bytes.drain(..count);
+    count
+}
+
+/// Reads one file as fast as the other side takes it, until all is ready or it was stopped.
+fn send(shared: &Shared, id: u32, source: &Source, from: u64) -> Result<(), Why> {
+    let cannot = |error: std::io::Error| match error.kind() {
+        ErrorKind::NotFound | ErrorKind::NotADirectory => Why::Changed,
+        _ => Why::Unreadable,
+    };
+    let same = |about: Metadata| {
+        let same = about.is_file()
+            && about.len() == source.size
+            && about.modified().ok() == source.modified;
+        if same { Ok(()) } else { Err(Why::Changed) }
+    };
+    same(symlink_metadata(&source.path).map_err(cannot)?)?;
+    let mut file = File::open(&source.path).map_err(cannot)?;
+    file.seek(SeekFrom::Start(from)).map_err(cannot)?;
+    let mut left = source.size - from;
+    let mut block = vec![0; BLOCK];
+    while left > 0 {
+        let room = {
+            let mut state = shared.lock();
+            loop {
+                let Some(sending) = state.sending(id) else {
+                    return Ok(());
+                };
+                let room = sending.allowed - sending.bytes.len();
+                if room > 0 {
+                    break room;
+                }
+                let waited = shared.news.wait(state);
+                state = waited.unwrap_or_else(PoisonError::into_inner);
+            }
+        };
+        let most = room.min(BLOCK).min(left.min(BLOCK as u64) as usize);
+        let count = file.read(&mut block[..most]).map_err(cannot)?;
+        if count == 0 {
+            return Err(Why::Changed);
+        }
+        left -= count as u64;
+        if let Some(sending) = shared.lock().sending(id) {
+            sending.bytes.extend(&block[..count]);
+        }
+        (shared.wake)();
+    }
+    same(file.metadata().map_err(cannot)?)
+}
+
+/// Files on the other computer, which can be read here while the connection lasts and nothing else is
+/// copied there.
+#[derive(Clone)]
+pub struct Remote {
+    shared: Arc<Shared>,
+    offer: Arc<Offer>,
+}
+
+impl Remote {
+    /// Their names are checked: none leads out of the folder where they are pasted.
+    pub fn entries(&self) -> &[Entry] {
+        &self.offer.entries
+    }
+
+    /// Nothing is asked of the other computer before the first [`RemoteFile::read`]. `None` for a
+    /// folder, and for a number that does not exist.
+    pub fn open(&self, number: usize) -> Option<RemoteFile> {
+        let entry = self.offer.entries.get(number)?;
+        (!entry.folder).then(|| RemoteFile {
+            remote: self.clone(),
+            number: number as u32,
+            size: entry.size,
+            at: 0,
+            id: None,
+            finished: false,
+        })
+    }
+}
+
+/// One of them, open for reading.
+pub struct RemoteFile {
+    remote: Remote,
+    number: u32,
+    size: u64,
+    at: u64,
+    /// The transfer, once there is one.
+    id: Option<u32>,
+    /// The other side said that the file is complete and did not change.
+    finished: bool,
+}
+
+impl RemoteFile {
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    pub fn position(&self) -> u64 {
+        self.at
+    }
+
+    /// The next [`Self::read`] begins here, also after an error.
+    pub fn seek(&mut self, to: u64) {
+        if to != self.at {
+            self.stop();
+            self.at = to;
+        }
+    }
+
+    /// Waits until all of `room` is full or the file ends, and returns how many bytes that are. The
+    /// last ones come only when the other computer has said that the file did not change, so whoever
+    /// got all of them has the whole file.
+    pub fn read(&mut self, room: &mut [u8]) -> Result<usize, Trouble> {
+        let left = self.size.saturating_sub(self.at);
+        let most = room.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+        // An empty file has to be asked for once as well.
+        if self.finished || room.is_empty() || (left == 0 && self.size > 0) {
+            return Ok(0);
+        }
+        let id = match self.id {
+            Some(id) => id,
+            None => *self.id.insert(self.ask(left)?),
+        };
+        let is_last = most as u64 == left;
+        self.wait(id, &mut room[..most], is_last)?;
+        self.at += most as u64;
+        if is_last {
+            // Makes room for the next one, also if whoever reads keeps this one.
+            self.stop();
+            self.finished = true;
+        }
+        Ok(most)
+    }
+
+    fn ask(&self, missing: u64) -> Result<u32, Trouble> {
+        let shared = &self.remote.shared;
+        let mut state = shared.lock();
+        if state.over {
+            return Err(Trouble::Lost);
+        }
+        if state.taking.len() >= MAX_TRANSFERS {
+            return Err(Trouble::Busy);
+        }
+        let id = state.last_id.wrapping_add(1);
+        state.last_id = id;
+        state.taking.push(Taking {
+            id,
+            missing,
+            allowed: WINDOW as usize,
+            read: 0,
+            bytes: VecDeque::new(),
+            end: None,
+        });
+        state.messages.push_back(Transfer::Ask {
+            id,
+            offer: self.remote.offer.id,
+            file: self.number,
+            from: self.at,
+        });
+        drop(state);
+        (shared.wake)();
+        Ok(id)
+    }
+
+    fn wait(&self, id: u32, mut room: &mut [u8], is_last: bool) -> Result<(), Trouble> {
+        let shared = &self.remote.shared;
+        let mut give_up = Instant::now() + STALLED_AFTER;
+        let mut state = shared.lock();
+        loop {
+            let taking = state.taking(id).ok_or(Trouble::Lost)?;
+            if let Some(Err(trouble)) = taking.end {
+                return Err(trouble);
+            }
+            let count = take(&mut taking.bytes, room);
+            room = &mut room[count..];
+            taking.read += count as u32;
+            if taking.read >= WINDOW / 4 && taking.missing > 0 {
+                let bytes = std::mem::take(&mut taking.read);
+                taking.allowed += bytes as usize;
+                state.messages.push_back(Transfer::More { id, bytes });
+                (shared.wake)();
+            } else if room.is_empty() && (!is_last || taking.end.is_some()) {
+                return Ok(());
+            }
+            let now = Instant::now();
+            if count > 0 {
+                give_up = now + STALLED_AFTER;
+                continue;
+            }
+            if now >= give_up {
+                return Err(Trouble::Stalled);
+            }
+            let waited = shared.news.wait_timeout(state, give_up - now);
+            state = waited.unwrap_or_else(PoisonError::into_inner).0;
+        }
+    }
+
+    fn stop(&mut self) {
+        self.finished = false;
+        let Some(id) = self.id.take() else {
+            return;
+        };
+        let shared = &self.remote.shared;
+        let mut state = shared.lock();
+        let ended = state.taking(id).is_none_or(|taking| taking.end.is_some());
+        state.taking.retain(|taking| taking.id != id);
+        if !ended && !state.over {
+            state.messages.push_back(Transfer::Stop { id });
+            drop(state);
+            (shared.wake)();
+        }
+    }
+}
+
+impl Drop for RemoteFile {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}

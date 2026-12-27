@@ -27,22 +27,33 @@
 //!
 //! What has text is text, also if there is a picture of it: programs for documents and tables add
 //! one to whatever is copied there.
+//!
+//! # Files
+//!
+//! Only their names and sizes are sent when they are copied, and [`files`] sends the rest when they are
+//! pasted. The other side cannot paste them any more once something else is copied here or the connection
+//! is over, so then they are taken off its clipboard.
 
+pub mod files;
 pub mod picture;
 #[cfg(windows)]
 mod windows;
 
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 use wr_connect_protocol::clipboard::{Clip, Kind, MAX_PIECE_LEN, MAX_TEXT_LEN};
+use wr_connect_protocol::files::Offer;
+use wr_connect_protocol::framing::{decode, encode};
 
+use self::files::{Files, Listing, Remote};
 use self::picture::{Bad, Picture, Raw};
 
 #[cfg(windows)]
-pub use self::windows::SystemClipboard;
+pub use self::windows::{SystemClipboard, data_object};
 
 /// How often to look whether something was copied. It is also the shortest time between two changes
 /// of the clipboard that the other computer can cause.
@@ -55,6 +66,8 @@ pub enum Found {
     /// Never empty, and not longer than [`MAX_TEXT_LEN`].
     Text(String),
     Picture(Raw),
+    /// Files and folders.
+    Files(Vec<PathBuf>),
     TooLarge(Kind),
     /// It has our mark.
     Ours,
@@ -66,6 +79,7 @@ pub enum Found {
 pub enum Content {
     Text(String),
     Picture(Picture),
+    Files(Remote),
 }
 
 pub type Hash = [u8; 32];
@@ -82,6 +96,11 @@ pub trait Clipboard {
     /// Puts this there with our mark, and returns the new number. If the number is not `seen`
     /// any more, somebody copied something in the meantime, and nothing is changed.
     fn write(&mut self, content: &Content, seen: u32) -> Result<u32, Busy>;
+    /// Takes away the [`Content::Files`] that [`Self::write`] put there, and returns the new number.
+    /// `None` if that was not possible, or if somebody copied something after `seen`.
+    fn clear(&mut self, _seen: u32) -> Option<u32> {
+        None
+    }
 }
 
 /// What the thread is told.
@@ -102,7 +121,8 @@ pub enum Say {
     Send { id: u32, clip: Clip },
     /// There is room for the next [`Order::Heard`].
     Taken,
-    /// Something was copied here that is too large for the other computer.
+    /// Something was copied here that is too large for the other computer, or files that cannot be
+    /// sent.
     TooLargeHere(Kind),
     /// The same on the other computer.
     TooLargeThere(Kind),
@@ -114,22 +134,43 @@ const NOT_READ: &str =
     "Another program kept the clipboard busy, so what was copied here was not sent.";
 const NOT_WRITTEN: &str = "Another program kept the clipboard busy, so what was copied on the other computer was left out.";
 const NOT_OPENED: &str = "A picture that was copied on the other computer could not be read.";
+const NOT_ALLOWED: &str =
+    "The files that were copied on the other computer have names that are not allowed here.";
+
+/// What the thread waits for.
+enum Step {
+    Told(Order),
+    /// There is something to send about files.
+    Files,
+    NoMore,
+}
 
 /// Works until there are no more orders. `works` hears again and again that all is well, and `false`
 /// before a wait that can take any time.
 pub fn run(
-    orders: &Receiver<Order>,
+    orders: Receiver<Order>,
     clipboard: &mut impl Clipboard,
     mut tell: impl FnMut(Say),
     mut works: impl FnMut(bool),
 ) {
+    // A thread can only wait for one channel, and files need it too.
+    let (sender, steps) = mpsc::channel();
+    let wake = sender.clone();
+    thread::spawn(move || {
+        for order in orders {
+            if sender.send(Step::Told(order)).is_err() {
+                return;
+            }
+        }
+        let _ = sender.send(Step::NoMore);
+    });
     let mut exchange: Option<(Exchange, Worker)> = None;
     let mut look_at = Instant::now();
     loop {
-        let order = match &mut exchange {
+        let step = match &mut exchange {
             None => {
                 works(false);
-                orders.recv().map_err(|_| RecvTimeoutError::Disconnected)
+                steps.recv().map_err(|_| RecvTimeoutError::Disconnected)
             }
             Some((exchange, worker)) => {
                 works(true);
@@ -139,19 +180,37 @@ pub fn run(
                     exchange.look(clipboard, &mut tell);
                 }
                 worker.go_on(exchange, &mut tell);
-                orders.recv_timeout(look_at.saturating_duration_since(now))
+                steps.recv_timeout(look_at.saturating_duration_since(now))
             }
         };
-        match (order, &mut exchange) {
-            (Ok(Order::Begin), _) => {
-                exchange = Some((Exchange::new(clipboard), Worker::default()));
+        let order = match step {
+            Ok(Step::Told(order)) => order,
+            Ok(Step::Files) => {
+                if let Some((exchange, _)) = &mut exchange {
+                    exchange.send(&mut tell);
+                }
+                continue;
             }
-            (Ok(Order::End), _) => exchange = None,
-            (Ok(Order::Next(id)), Some((exchange, _))) => exchange.next(id, &mut tell),
-            (Ok(Order::Heard(clip)), Some((exchange, _))) => exchange.heard(clip, &mut tell),
-            (Ok(Order::Next(_) | Order::Heard(_)), None) => {}
-            (Err(RecvTimeoutError::Timeout), _) => {}
-            (Err(RecvTimeoutError::Disconnected), _) => return,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Ok(Step::NoMore) | Err(RecvTimeoutError::Disconnected) => Order::End,
+        };
+        match (order, &mut exchange) {
+            (order @ (Order::Begin | Order::End), _) => {
+                if let Some((exchange, _)) = exchange.take() {
+                    exchange.end(clipboard);
+                }
+                let wake = wake.clone();
+                let wake = Box::new(move || {
+                    // An error means that this thread has ended.
+                    let _ = wake.send(Step::Files);
+                });
+                if matches!(order, Order::Begin) {
+                    exchange = Some((Exchange::with(clipboard, wake), Worker::default()));
+                }
+            }
+            (Order::Next(id), Some((exchange, _))) => exchange.next(id, &mut tell),
+            (Order::Heard(clip), Some((exchange, _))) => exchange.heard(clip, &mut tell),
+            (Order::Next(_) | Order::Heard(_), None) => {}
         }
     }
 }
@@ -186,7 +245,7 @@ impl Worker {
     }
 }
 
-/// Something about a picture that takes time.
+/// Something about a picture or files that takes time.
 pub struct Job {
     id: u32,
     work: Work,
@@ -194,6 +253,7 @@ pub struct Job {
 
 enum Work {
     Read(Raw),
+    List(Vec<PathBuf>),
     Open(Vec<u8>),
 }
 
@@ -206,6 +266,8 @@ pub struct Done {
 enum Made {
     /// The PNG to send.
     Read(Vec<u8>, Hash),
+    /// `None` if they cannot be sent.
+    Listed(Option<Listing>),
     Opened(Picture),
 }
 
@@ -213,6 +275,7 @@ impl Job {
     pub fn run(self) -> Done {
         let made = match self.work {
             Work::Read(raw) => raw.read().map(|(png, hash)| Made::Read(png, hash)),
+            Work::List(paths) => Ok(Made::Listed(Listing::read(paths).ok())),
             Work::Open(png) => Picture::open(png).map(Made::Opened),
         };
         Done { id: self.id, made }
@@ -249,19 +312,24 @@ pub struct Exchange {
     /// The number of the next message, once it may be sent.
     permit: Option<u32>,
     arriving: Option<Arriving>,
-    /// A picture that was copied here. Until it is known which one it is, nothing is written.
-    reading: Option<Waiting<Raw>>,
+    /// A picture or files that were copied here. Until it is known what that is, nothing is written.
+    reading: Option<Waiting>,
     /// All of a picture is here, but it is not opened yet.
-    opening: Option<Waiting<Vec<u8>>>,
+    opening: Option<Waiting>,
     last_job: u32,
     /// Ready, but not on the clipboard yet.
     arrived: Option<Content>,
+    files: Files,
+    /// Files of the other side are on the clipboard here.
+    theirs: bool,
+    /// They cannot be pasted any more.
+    outdated: bool,
 }
 
 /// For the job with this number, which has begun if there is nothing in it.
-struct Waiting<T> {
+struct Waiting {
     id: u32,
-    input: Option<T>,
+    work: Option<Work>,
 }
 
 enum Outgoing {
@@ -291,6 +359,11 @@ fn hash(text: &str) -> Hash {
 
 impl Exchange {
     pub fn new(clipboard: &mut impl Clipboard) -> Self {
+        Self::with(clipboard, Box::new(|| {}))
+    }
+
+    /// `wake` is called on any thread when [`Self::send`] may have something new about files.
+    fn with(clipboard: &mut impl Clipboard, wake: Box<dyn Fn() + Send + Sync>) -> Self {
         Self {
             seen: clipboard.number(),
             tries: 0,
@@ -309,6 +382,17 @@ impl Exchange {
             opening: None,
             last_job: 0,
             arrived: None,
+            files: Files::new(wake),
+            theirs: false,
+            outdated: false,
+        }
+    }
+
+    /// The connection is over. Files that are being pasted fail at once.
+    pub fn end(self, clipboard: &mut impl Clipboard) {
+        drop(self.files);
+        if self.theirs {
+            clipboard.clear(self.seen);
         }
     }
 
@@ -319,21 +403,37 @@ impl Exchange {
             match clipboard.read() {
                 Ok((found, number)) => {
                     (self.seen, self.tries) = (number, 0);
+                    // A program that reads a format for the first time can change the number too.
+                    if !matches!(found, Found::Ours) {
+                        self.changed_here(false);
+                    }
                     self.copied(found, tell);
                 }
                 Err(Busy) if self.may_try_again() => return,
                 Err(Busy) => {
                     (self.seen, self.reading) = (number, None);
+                    self.changed_here(false);
                     tell(Say::Problem(NOT_READ));
                     self.tell_of_change(tell);
                 }
             }
         }
+        if self.theirs
+            && self.outdated
+            && let Some(number) = clipboard.clear(self.seen)
+        {
+            self.seen = number;
+            self.changed_here(false);
+        }
         if self.reading.is_none()
             && let Some(arrived) = &self.arrived
         {
             match clipboard.write(arrived, self.seen) {
-                Ok(number) => (self.seen, self.tries) = (number, 0),
+                Ok(number) => {
+                    let theirs = matches!(arrived, Content::Files(_));
+                    (self.seen, self.tries) = (number, 0);
+                    self.changed_here(theirs);
+                }
                 Err(Busy) if self.may_try_again() => return,
                 Err(Busy) => {
                     tell(Say::Problem(NOT_WRITTEN));
@@ -344,6 +444,12 @@ impl Exchange {
             self.arrived = None;
             self.replaced.clear();
         }
+    }
+
+    /// There is something else on the clipboard now, perhaps files of the other side.
+    fn changed_here(&mut self, theirs: bool) {
+        self.files.withdraw();
+        (self.theirs, self.outdated) = (theirs, false);
     }
 
     fn may_try_again(&mut self) -> bool {
@@ -365,7 +471,8 @@ impl Exchange {
                 let hash = hash(&text);
                 self.copied_bytes(Kind::Text, text.into_bytes(), hash, tell);
             }
-            Found::Picture(raw) => self.reading = Some(self.waiting(raw)),
+            Found::Picture(raw) => self.reading = Some(self.waiting(Work::Read(raw))),
+            Found::Files(paths) => self.reading = Some(self.waiting(Work::List(paths))),
             Found::TooLarge(kind) => self.copied_too_much(kind, tell),
             Found::Nothing => self.copied_nothing(tell),
         }
@@ -397,6 +504,19 @@ impl Exchange {
         self.send(tell);
     }
 
+    fn copied_files(&mut self, listing: Option<Listing>, tell: &mut impl FnMut(Say)) {
+        let offer = listing.map(|listing| encode(&self.files.offer(listing)));
+        // This is where unusual names are refused, and too many of them.
+        let Some(Ok(offer)) = offer else {
+            self.files.withdraw();
+            return self.copied_too_much(Kind::Files, tell);
+        };
+        // Without its length, which goes ahead anyway.
+        let bytes = offer[4..].to_vec();
+        let hash = Sha256::digest(&bytes).into();
+        self.copied_bytes(Kind::Files, bytes, hash, tell);
+    }
+
     fn copied_too_much(&mut self, kind: Kind, tell: &mut impl FnMut(Say)) {
         self.outgoing = Some(Outgoing::TooLarge(kind));
         self.received.clear();
@@ -418,25 +538,21 @@ impl Exchange {
         self.replaced.clear();
     }
 
-    fn waiting<T>(&mut self, input: T) -> Waiting<T> {
+    fn waiting(&mut self, work: Work) -> Waiting {
         self.last_job = self.last_job.wrapping_add(1);
         Waiting {
             id: self.last_job,
-            input: Some(input),
+            work: Some(work),
         }
     }
 
     /// What to do next, elsewhere and one after the other. [`Self::done`] wants to know how it went.
     pub fn job(&mut self) -> Option<Job> {
-        if let Some(Waiting { id, input }) = &mut self.reading
-            && let Some(raw) = input.take()
-        {
-            let work = Work::Read(raw);
-            return Some(Job { id: *id, work });
-        }
-        let Waiting { id, input } = self.opening.as_mut()?;
-        let work = Work::Open(input.take()?);
-        Some(Job { id: *id, work })
+        let mut waiting = [&mut self.reading, &mut self.opening].into_iter().flatten();
+        waiting.find_map(|Waiting { id, work }| {
+            let work = work.take()?;
+            Some(Job { id: *id, work })
+        })
     }
 
     pub fn done(&mut self, Done { id, made }: Done, tell: &mut impl FnMut(Say)) {
@@ -444,6 +560,7 @@ impl Exchange {
         if self.reading.take_if(|reading| reading.id == id).is_some() {
             match made {
                 Ok(Made::Read(png, hash)) => self.copied_bytes(Kind::Image, png, hash, tell),
+                Ok(Made::Listed(listing)) => self.copied_files(listing, tell),
                 Err(Bad::TooLarge) => self.copied_too_much(Kind::Image, tell),
                 Ok(Made::Opened(_)) | Err(Bad::Unreadable) => self.copied_nothing(tell),
             }
@@ -472,7 +589,11 @@ impl Exchange {
         let (clip, is_last) = match &mut self.outgoing {
             // Only after anything else, which the other side remembers once it is all there.
             None if std::mem::take(&mut self.changed) => (Clip::Changed, true),
-            None => return,
+            // What was copied last goes before a long paste of something older.
+            None => match self.files.next() {
+                Some(transfer) => (Clip::File(transfer), true),
+                None => return,
+            },
             Some(Outgoing::TooLarge(kind)) => (Clip::TooLarge(*kind), true),
             Some(Outgoing::Bytes {
                 kind,
@@ -510,7 +631,7 @@ impl Exchange {
 
     /// Takes a message of the other computer.
     pub fn heard(&mut self, clip: Clip, tell: &mut impl FnMut(Say)) {
-        if !matches!(clip, Clip::Piece(_)) {
+        if !matches!(clip, Clip::Piece(_) | Clip::File(_)) {
             (self.interrupted, self.sent) = (true, None);
         }
         match clip {
@@ -533,7 +654,11 @@ impl Exchange {
                 };
                 self.outgoing.take_if(is_picture);
             }
-            Clip::Piece(piece) => self.piece(&piece),
+            Clip::Piece(piece) => self.piece(&piece, tell),
+            Clip::File(transfer) => {
+                self.files.heard(transfer);
+                self.send(tell);
+            }
             Clip::TooLarge(kind) => {
                 self.arriving = None;
                 self.forget();
@@ -550,9 +675,12 @@ impl Exchange {
         self.received.clear();
         self.replaced.clear();
         self.gone = true;
+        self.outdated = true;
+        self.arrived
+            .take_if(|arrived| matches!(arrived, Content::Files(_)));
     }
 
-    fn piece(&mut self, piece: &[u8]) {
+    fn piece(&mut self, piece: &[u8], tell: &mut impl FnMut(Say)) {
         // Without a beginning, it belongs to something that was given up.
         let Some(mut arriving) = self.arriving.take() else {
             return;
@@ -565,7 +693,18 @@ impl Exchange {
         match arriving.kind {
             _ if arriving.bytes.len() > arriving.length => self.replaced.clear(),
             Kind::Text => self.text(arriving.bytes),
-            Kind::Image => self.opening = Some(self.waiting(arriving.bytes)),
+            Kind::Image => self.opening = Some(self.waiting(Work::Open(arriving.bytes))),
+            Kind::Files => match decode::<Offer>(&arriving.bytes) {
+                Ok(offer) => {
+                    let remote = self.files.remote(offer);
+                    self.arrived(Content::Files(remote), Vec::new());
+                }
+                Err(_) => {
+                    self.replaced.clear();
+                    tell(Say::Problem(NOT_ALLOWED));
+                    self.tell_of_change(tell);
+                }
+            },
         }
     }
 

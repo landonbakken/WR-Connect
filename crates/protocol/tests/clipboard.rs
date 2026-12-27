@@ -53,7 +53,7 @@ fn malformed_ones_are_refused() {
     let huge = [1, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F, 7];
     assert!(decode::<Clip>(&huge).err() == Some(Error::Malformed));
     assert!(decode::<Clip>(&[4]).err() == Some(Error::Malformed));
-    assert!(decode::<Clip>(&[2, 2]).err() == Some(Error::Malformed));
+    assert!(decode::<Clip>(&[2, 3]).err() == Some(Error::Malformed));
     assert!(decode::<Clip>(&[2, 1, 2]).err() == Some(Error::LeftOver));
     assert!(decode::<Clip>(&vec![1; Clip::LIMIT + 1]).err() == Some(Error::TooLong));
 }

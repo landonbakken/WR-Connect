@@ -6,6 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::files::{MAX_OFFER_LEN, Transfer};
 use crate::framing::{Error, Message};
 
 /// The most text, as UTF-8.
@@ -22,6 +23,8 @@ pub enum Kind {
     Text,
     /// A PNG file.
     Image,
+    /// An [`Offer`](crate::files::Offer) as postcard, without what is in the files.
+    Files,
 }
 
 impl Kind {
@@ -30,6 +33,7 @@ impl Kind {
         match self {
             Self::Text => MAX_TEXT_LEN,
             Self::Image => MAX_IMAGE_LEN,
+            Self::Files => MAX_OFFER_LEN,
         }
     }
 }
@@ -41,11 +45,13 @@ pub enum Clip {
     Begin { kind: Kind, length: u32 },
     /// The next bytes of what was begun. Those that belong to nothing are ignored.
     Piece(Vec<u8>),
-    /// Something was copied that is too large to send.
+    /// Something was copied that is too large to send, or files that cannot be sent.
     TooLarge(Kind),
     /// Something was copied that is not sent, so what was sent before may be gone there. It says
     /// nothing about what that was.
     Changed,
+    /// About what is in copied files. It may come between the pieces of anything else.
+    File(Transfer),
 }
 
 impl Message for Clip {
@@ -56,6 +62,7 @@ impl Message for Clip {
             Self::Begin { kind, length } => (1..=kind.most()).contains(&(*length as usize)),
             Self::Piece(bytes) => (1..=MAX_PIECE_LEN).contains(&bytes.len()),
             Self::TooLarge(_) | Self::Changed => true,
+            Self::File(transfer) => return transfer.check(),
         };
         if good { Ok(()) } else { Err(Error::OutOfRange) }
     }

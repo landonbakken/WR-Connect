@@ -15,3 +15,5 @@ wr-connect-protocol = { path = "../protocol" }
 
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true
+# What `implement` makes for COM objects refers to it by name.
+windows-core = "0.101.0"

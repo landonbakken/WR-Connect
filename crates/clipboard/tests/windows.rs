@@ -68,6 +68,7 @@ fn found(clipboard: &mut SystemClipboard) -> String {
         Ok((Found::TooLarge(_), _)) => "(too large)".into(),
         Ok((Found::Picture(Raw::Png(_)), _)) => "(a PNG)".into(),
         Ok((Found::Picture(Raw::Dib(dib)), _)) => format!("(a bitmap with {} bytes)", dib.len()),
+        Ok((Found::Files(paths), _)) => format!("{paths:?}"),
         Ok((Found::Ours, _)) => "(ours)".into(),
         Ok((Found::Nothing, _)) => "(nothing)".into(),
         Err(Busy) => "(busy)".into(),

@@ -19,6 +19,8 @@ pub const PICTURE_TOO_LARGE_HERE: &str =
     "The copied picture is too large to send to the host (20 MB or 67 megapixels at most).";
 pub const PICTURE_TOO_LARGE_THERE: &str =
     "The picture copied on the host is too large to send (20 MB or 67 megapixels at most).";
+pub const FILES_NOT_SENT_HERE: &str = "The copied files cannot be sent to the host (at most 10,000, all readable and with usual names).";
+pub const FILES_NOT_SENT_THERE: &str = "The files copied on the host cannot be sent (at most 10,000, all readable and with usual names).";
 
 /// For the thread that hears what the host sends.
 pub struct Copies {
@@ -76,6 +78,8 @@ pub fn share<C: Clipboard>(
             Say::Problem(why) => return eprintln!("{why}"),
             Say::TooLargeHere(Kind::Text) => TOO_LARGE_HERE,
             Say::TooLargeHere(Kind::Image) => PICTURE_TOO_LARGE_HERE,
+            Say::TooLargeHere(Kind::Files) => FILES_NOT_SENT_HERE,
+            Say::TooLargeThere(Kind::Files) => FILES_NOT_SENT_THERE,
             Say::TooLargeThere(Kind::Text) => TOO_LARGE_THERE,
             Say::TooLargeThere(Kind::Image) => PICTURE_TOO_LARGE_THERE,
         };
@@ -86,7 +90,7 @@ pub fn share<C: Clipboard>(
     for order in [Order::Begin, Order::Next(0)] {
         let _ = orders.send(order);
     }
-    thread::spawn(move || run(&for_thread, &mut clipboard(), tell, |_| {}));
+    thread::spawn(move || run(for_thread, &mut clipboard(), tell, |_| {}));
     let orders = Some(orders);
     (Copies { clips, orders }, shown)
 }

@@ -1,6 +1,11 @@
 //! The Windows clipboard. Any call here can wait for a program that hangs, because a program may
-//! promise text and make it only when somebody asks. So use it on a thread of its own.
+//! promise text and make it only when somebody asks. So use it on a thread of its own, which has not
+//! set up COM.
 
+mod files;
+
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStringExt;
 use std::ptr::copy_nonoverlapping;
 
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
@@ -13,19 +18,28 @@ use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 use windows::Win32::System::Ole::{CF_BITMAP, CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT};
+use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, HWND_MESSAGE, IsHungAppWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
 };
 use windows::core::{Error, PCWSTR, w};
+use wr_connect_protocol::clipboard::Kind;
+use wr_connect_protocol::files::MAX_ENTRIES;
 
+use self::files::Ole;
 use crate::picture::Raw;
 use crate::{Busy, Clipboard, Content, Found, from_utf16};
+
+pub use self::files::data_object;
 
 const TEXT: u32 = CF_UNICODETEXT.0 as u32;
 const BITMAP: u32 = CF_BITMAP.0 as u32;
 const DIB: u32 = CF_DIB.0 as u32;
 const DIBV5: u32 = CF_DIBV5.0 as u32;
 const FILES: u32 = CF_HDROP.0 as u32;
+
+/// The name of our own mark.
+const OURS: PCWSTR = w!("WR-Connect");
 
 /// The numbers of the formats that Windows knows by name.
 pub struct SystemClipboard {
@@ -39,6 +53,8 @@ pub struct SystemClipboard {
     /// The same if there is a zero in it. Strictly, the first is only about the history on this PC,
     /// but password managers use it as a sign for a secret.
     allowed: [u32; 2],
+    /// Puts files there, once there have been any.
+    ole: Option<Ole>,
 }
 
 impl SystemClipboard {
@@ -46,7 +62,7 @@ impl SystemClipboard {
         // SAFETY: the names are constants that end in zero.
         let format = |name: PCWSTR| unsafe { RegisterClipboardFormatW(name) };
         Self {
-            ours: format(w!("WR-Connect")),
+            ours: format(OURS),
             png: format(w!("PNG")),
             private: [
                 format(w!("ExcludeClipboardContentFromMonitorProcessing")),
@@ -56,6 +72,7 @@ impl SystemClipboard {
                 format(w!("CanIncludeInClipboardHistory")),
                 format(w!("CanUploadToCloudClipboard")),
             ],
+            ole: None,
         }
     }
 
@@ -103,15 +120,18 @@ fn number() -> u32 {
     unsafe { GetClipboardSequenceNumber() }
 }
 
+/// A program that hangs would make us wait with the clipboard open, so that nobody could copy anything.
+fn owner_hangs() -> bool {
+    // SAFETY: a window that is gone is no problem for either call.
+    unsafe { GetClipboardOwner().is_ok_and(|owner| IsHungAppWindow(owner).as_bool()) }
+}
+
 /// While it exists, no other program can use the clipboard.
 struct Open;
 
 impl Open {
     fn new(window: Option<HWND>) -> Result<Self, Busy> {
-        // A program that hangs would make us wait with the clipboard open, so that nobody could copy
-        // anything.
-        // SAFETY: a window that is gone is no problem for either call.
-        if unsafe { GetClipboardOwner().is_ok_and(|owner| IsHungAppWindow(owner).as_bool()) } {
+        if owner_hangs() {
             return Err(Busy);
         }
         // SAFETY: the window is alive, and `drop` closes the clipboard.
@@ -147,6 +167,30 @@ impl Open {
             // It says "no error" as an error when nobody else has it locked.
             let _ = GlobalUnlock(memory);
             Some(result)
+        }
+    }
+
+    /// Files that a program has copied, by their paths.
+    fn files(&self) -> Found {
+        // SAFETY: the clipboard is open and keeps the memory. Windows never writes past the end of the
+        // room that it is given.
+        unsafe {
+            let Ok(memory) = GetClipboardData(FILES) else {
+                return Found::Nothing;
+            };
+            let files = HDROP(memory.0);
+            let count = DragQueryFileW(files, u32::MAX, None);
+            match count as usize {
+                0 => return Found::Nothing,
+                1..=MAX_ENTRIES => {}
+                _ => return Found::TooLarge(Kind::Files),
+            }
+            let path = |index| {
+                let mut path = vec![0; DragQueryFileW(files, index, None) as usize + 1];
+                let length = DragQueryFileW(files, index, Some(&mut path));
+                OsString::from_wide(&path[..length as usize]).into()
+            };
+            Found::Files((0..count).map(path).collect())
         }
     }
 
@@ -225,7 +269,8 @@ impl Clipboard for SystemClipboard {
         } else {
             let text = has(TEXT).then(|| open.read(TEXT, from_utf16));
             match text.flatten().unwrap_or(Found::Nothing) {
-                Found::Nothing if !has(FILES) => self.picture(&open),
+                Found::Nothing if has(FILES) => open.files(),
+                Found::Nothing => self.picture(&open),
                 text => text,
             }
         };
@@ -234,6 +279,13 @@ impl Clipboard for SystemClipboard {
     }
 
     fn write(&mut self, content: &Content, seen: u32) -> Result<u32, Busy> {
+        if let Content::Files(remote) = content {
+            let ole = match &mut self.ole {
+                Some(ole) => ole,
+                None => self.ole.insert(Ole::start().map_err(|_| Busy)?),
+            };
+            return ole.put(remote, seen);
+        }
         let owner = Owner::new().map_err(|_| Busy)?;
         let open = Open::new(Some(owner.0))?;
         if number() != seen {
@@ -253,9 +305,14 @@ impl Clipboard for SystemClipboard {
                 Content::Picture(picture) => open
                     .write(self.png, &picture.png)
                     .and_then(|()| open.write(DIB, &picture.dib)),
+                Content::Files(_) => Ok(()),
             })
             .map_err(|_| Busy)?;
         // Before it is closed, so that whatever somebody copies right after this is noticed.
         Ok(number())
+    }
+
+    fn clear(&mut self, seen: u32) -> Option<u32> {
+        self.ole.as_mut()?.clear(seen)
     }
 }

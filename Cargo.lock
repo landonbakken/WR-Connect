@@ -1400,6 +1400,7 @@ dependencies = [
  "png",
  "sha2",
  "windows",
+ "windows-core",
  "wr-connect-protocol",
 ]
 

@@ -120,6 +120,7 @@ impl Clipboard for Pretend {
         self.copy(&match content {
             Content::Text(text) => Text(text.clone()),
             Content::Picture(picture) => Png(picture.png.clone()),
+            Content::Files(_) => panic!("no files were copied"),
         });
         self.marked = true;
         self.written += 1;
