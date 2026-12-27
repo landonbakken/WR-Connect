@@ -70,7 +70,7 @@ Measure before and after each change.
 
 ### Client window and menus
 
-- Build the client window with `egui` in the SDL3 window: saved host, *Connect*, one-time host key entry and Settings. `[design]`
+- Build the client window with `egui` in the SDL3 window: saved host, *Connect*, one-time host key entry and Settings. Design approved on 2026-12-27.
   Keep the key in a file only that user can read (made by hand today). Settings: only quality (Low 8, Balanced 20, High 40 Mbps), volume, clipboard sync, start in immersive mode, update status (§9).
 - Add a small session menu when immersive mode is off: Ctrl+Alt+Del, lock host, desktop or game mouse, statistics, mute, disconnect. `[design]` after: Build the client window
 - Make Ctrl+Alt+Del (`SendSAS`) and host lock work from the menu; the installer sets the policy that allows it and tells the owner. after: Add a small session menu
@@ -86,7 +86,7 @@ Other people reach the owner's host. The owner's wish (2026-12-27): install WR-C
   Try first: speed and delay next to the normal Tailscale program, UDP from Rust (its C library may lack it), size, licence, and a PC that already runs Tailscale. If it is too slow: fetch Tailscale's own installer, sign in, and accept a shared host.
   An invite is a secret: it expires, works for one computer, and is never logged.
 - Decide what happens when a second person connects while someone is on the host, and show who is connected. `[design]`
-  The host is a PC that several people share. All use the one host key and may do everything: no guest keys, limits or roles (owner, 2026-12-27). Removing one person means a new key for all. Today only `--take-over` can end the first one's session.
+  The host is a PC that several people share. All use the one host key and may do everything: no guest keys, limits or roles (owner, 2026-12-27). Removing one person means a new key for all. The client window will offer *Take over* or *Cancel* to anyone with the key (approved).
 
 ### Host comfort
 
