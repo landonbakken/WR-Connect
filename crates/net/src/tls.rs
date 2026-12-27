@@ -56,12 +56,13 @@ pub fn provider() -> Arc<CryptoProvider> {
     })
 }
 
+/// `send_fairness` stays on. Without it a stream that has begun is finished before all others, whatever
+/// its priority, and the pointer waits for a whole picture.
 fn transport() -> TransportConfig {
     let mut transport = TransportConfig::default();
     transport
         // An outage does not mean that the network has become slow.
         .persistent_congestion_threshold(100)
-        .send_fairness(false)
         .initial_mtu(PACKET)
         .mtu_discovery_config(None)
         .max_idle_timeout(IdleTimeout::try_from(SILENT_FOR).ok())

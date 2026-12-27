@@ -61,12 +61,20 @@ fn a_megabyte_hardly_shows() {
     for (mbps, length) in [(20.0, 14), (4.0, 40), (1.0, 90)] {
         let (without, with, _) = measure(mbps, length);
         assert!(with.input < 120, "{mbps}");
-        assert!(with.cursor < without.cursor + 150, "{mbps}");
+        assert!(with.cursor < without.cursor + 50, "{mbps}");
         assert!(with.sound < without.sound + 50, "{mbps}");
         assert!(with.video < without.video + 50, "{mbps}");
         // One of them can be the second in which the pictures get smaller.
         assert!(with.pictures >= without.pictures / 2, "{mbps}");
     }
+}
+
+/// The first picture is so large that at 1 Mbps it takes most of a second.
+#[test]
+fn the_pointer_overtakes_a_large_picture() {
+    let seconds = run_with(&[(0.0, Conditions::deep(1.0))], 3, 7, Also::Sound);
+    let late = seconds[1].cursor;
+    assert!(late < 200, "{late}");
 }
 
 #[test]
