@@ -82,11 +82,11 @@ Measure before and after each change.
 Other people reach the owner's host. The owner's wish (2026-12-27): install WR-Connect, sign in to Tailscale, enter a key from the owner, connect, and nothing else. Fewer steps are better.
 
 - Connect a guest with one invite from the owner. `[design]` after: Package the Windows client, Build the client window
-  The owner approved one invite and no account on 2026-12-27; the detailed design still needs a yes. Tailscale built into the client (`tsnet`, a Go library), so there is nothing else to install and no account. The invite holds the host's address, a key for this guest only, and a Tailscale key that works once and joins the guest's client as a tagged device that may reach only the host's port. Done when a PC without Tailscale goes from download to connected with only the invite.
+  The owner approved one invite and no account on 2026-12-27; the detailed design still needs a yes. Tailscale built into the client (`tsnet`, a Go library), so there is nothing else to install and no account. The invite holds the host's address, the shared host key, and a Tailscale key that works once and joins the guest's client as a tagged device that may reach only the host's port. Done when a PC without Tailscale goes from download to connected with only the invite.
   Try first: speed and delay next to the normal Tailscale program, UDP from Rust (its C library may lack it), size, licence, and a PC that already runs Tailscale. If it is too slow: fetch Tailscale's own installer, sign in, and accept a shared host.
   An invite is a secret: it expires, works for one computer, and is never logged.
-- Give each guest a key of their own that the owner can take back without changing the others, and show who is connected. `[design]`
-  The host is a PC that several people share, so guests may do everything (owner, 2026-12-27). No limits or roles. Decide what happens when a second person connects while someone is on it: today only `--take-over` can end the first one's session.
+- Decide what happens when a second person connects while someone is on the host, and show who is connected. `[design]`
+  The host is a PC that several people share. All use the one host key and may do everything: no guest keys, limits or roles (owner, 2026-12-27). Removing one person means a new key for all. Today only `--take-over` can end the first one's session.
 
 ### Host comfort
 
