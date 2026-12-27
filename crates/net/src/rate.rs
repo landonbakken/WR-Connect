@@ -132,6 +132,10 @@ pub struct Rate {
     /// What arrived in the window before, in bits a second, and which part of it was lost.
     arrived: f64,
     lost: f64,
+    /// What the video was allowed when that window began.
+    allowed: f64,
+    /// The same at the start of this window.
+    allowed_now: f64,
     ignore_losses_until: Option<Instant>,
     ticked: Instant,
     /// Bytes of video that were sent but, at this rate, cannot have left yet.
@@ -208,6 +212,8 @@ impl Rate {
             arrived_at: now,
             arrived: 0.0,
             lost: 0.0,
+            allowed: f64::from(START_KBPS) * 1000.0,
+            allowed_now: f64::from(START_KBPS) * 1000.0,
             ignore_losses_until: None,
             ticked: now,
             owed: 0.0,
@@ -419,7 +425,8 @@ impl Rate {
             return;
         }
         let rise = match self.full_at {
-            _ if self.arrived - self.sound < self.video() * USED => {
+            // Not the rate of now, which has gone up since, or a quick rise would stop itself.
+            _ if self.arrived - self.sound < self.allowed.min(self.video()) * USED => {
                 if self.target_kbps() >= START_KBPS {
                     return;
                 }
@@ -443,6 +450,8 @@ impl Rate {
             ..
         } = std::mem::replace(&mut self.window, Window::new(now));
         self.arrived = speed(arrived, time);
+        self.allowed = self.allowed_now;
+        self.allowed_now = self.video();
         let before =
             std::mem::replace(&mut self.lost, lost as f64 / (arrived + lost).max(1) as f64);
         // A few packets say nothing, and neither does a moment between stalls.
