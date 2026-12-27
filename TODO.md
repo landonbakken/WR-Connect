@@ -101,8 +101,11 @@ Until the restart test passes, WR-Connect must not be the owner's only way in.
   Design: `crates/update/src/contract.rs`. Until then these need an installer run.
 - Give the owner a short summary of the host's security design and finish gaps: validate every message between roles; any dead role, service included, returns within 10 s. `[design]`
 - Finish following login, lock and UAC screens, sign-in, sign-out and user switching. after: Give the owner a short summary
-- Extend the host installer to check Tailscale: *Run unattended* is on, and say how to disable key expiry.
-- Write the owner's host setup guide. Done when it covers every host risk in §13 and keeping another way in. after: Extend the host installer
+- Extend the host installer and the client to set up Tailscale, so that other people need no guide. `[design]`
+  Asked for by the owner on 2026-12-27. Done when a new PC goes from download to connected with only our windows and Tailscale's sign-in page.
+  Best guess: if it is missing, ask, then fetch Tailscale's own installer from their site and check its signature. Open the browser for sign-in and wait. On the host turn on *Run unattended* and explain key expiry. The client lists the account's computers that run a host, instead of asking for an address. Never handle the Tailscale password or store an auth key. First check their terms for fetching or bundling the installer.
+  Later, if wanted: build Tailscale into the client (`tsnet`), which needs no install but may be slower.
+- Write the owner's host setup guide. Done when it covers every host risk in §13 and keeping another way in. after: Extend the host installer and the client
 
 ### Heavy tests
 
