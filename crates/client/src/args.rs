@@ -10,7 +10,8 @@ use std::path::PathBuf;
 pub const DEFAULT_PORT: u16 = 47850;
 
 pub const HELP: &str = "\
-wr-connect-client <host> [options]
+wr-connect-client [<host> [options]]
+Without a host, it opens a window to connect from.
 <host> is the host's IP address or name, with :port if it is not 47850.
   --key <file>  the file with the host key, if it is not in the usual place
   --take-over   disconnect another computer that is connected
@@ -30,6 +31,8 @@ Exit codes: 0 window closed, 1 could not start or connect, 2 unknown words,
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
     Help,
+    /// No words: connect from the window.
+    Window,
     Connect(Wanted),
 }
 
@@ -47,7 +50,10 @@ pub struct Wanted {
 }
 
 pub fn parse(words: impl IntoIterator<Item = OsString>) -> Result<Command, String> {
-    let mut words = words.into_iter();
+    let mut words = words.into_iter().peekable();
+    if words.peek().is_none() {
+        return Ok(Command::Window);
+    }
     let (mut host, mut key_file) = (None, None);
     let (mut take_over, mut view_only) = (false, false);
     let (mut stats, mut overlay, mut hardware_decoding) = (false, false, false);
@@ -66,7 +72,12 @@ pub fn parse(words: impl IntoIterator<Item = OsString>) -> Result<Command, Strin
                 }
                 key_file = Some(file.into());
             }
-            Some(word) if !word.starts_with('-') && host.is_none() => host = Some(address(word)?),
+            Some(word) if !word.starts_with('-') && host.is_none() => {
+                host = Some(address(word).map_err(|why| match why {
+                    BadAddress::IsKey => NOT_THE_KEY,
+                    BadAddress::Wrong => NOT_AN_ADDRESS,
+                })?)
+            }
             _ => {
                 return Err(
                     "There is a word that is not an option, or more than one host. Put quotes \
@@ -99,11 +110,22 @@ fn is_key(word: &str) -> bool {
     digits >= 32 && word.chars().all(others)
 }
 
+/// Why something is not an address. It does not say what was typed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BadAddress {
+    /// It is the host key, or was meant to be.
+    IsKey,
+    Wrong,
+}
+
+pub const NOT_AN_ADDRESS: &str =
+    "The host must be an IP address or a name, with :port after it if needed.";
+
 /// The name or IP address, and the port.
-fn address(word: &str) -> Result<(String, u16), String> {
+pub fn address(word: &str) -> Result<(String, u16), BadAddress> {
     // Looking it up would send it to other computers.
     if is_key(word) {
-        return Err(NOT_THE_KEY.into());
+        return Err(BadAddress::IsKey);
     }
     // An IPv6 address without a port has colons too.
     let bare = word.strip_prefix('[').and_then(|w| w.strip_suffix(']'));
@@ -122,6 +144,6 @@ fn address(word: &str) -> Result<(String, u16), String> {
     let good = |c: char| c.is_alphanumeric() || matches!(c, '-' | '.' | '_');
     match port {
         Some(port) if !name.is_empty() && name.chars().all(good) => Ok((name.into(), port)),
-        _ => Err("The host must be an IP address or a name, with :port after it if needed.".into()),
+        _ => Err(BadAddress::Wrong),
     }
 }

@@ -65,7 +65,7 @@ use self::picture::{Bad, Picture, Raw};
 use self::saved::{Folder, Saved};
 
 #[cfg(windows)]
-pub use self::windows::{SystemClipboard, data_object};
+pub use self::windows::{SystemClipboard, data_object, new_private_file};
 
 /// How often to look whether something was copied. It is also the shortest time between two changes
 /// of the clipboard that the other computer can cause.

@@ -1,9 +1,7 @@
-//! Reads the host key, finds the host and connects to it.
-//!
-//! The key file is only ever read, so nothing that goes wrong here can harm it.
+//! Reads and saves the host key, finds the host and connects to it.
 
-use std::fs::File;
-use std::io::{ErrorKind, Read};
+use std::fs::{self, File};
+use std::io::{self, ErrorKind, Read, Write};
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 
@@ -69,22 +67,52 @@ pub fn read_key(path: &Path) -> Result<HostKey, String> {
         .map_err(|why| format!("The host key in {file} cannot be used. {why}"))
 }
 
-/// The addresses of a name or IP address. IPv4 comes first, because the host listens on that.
-pub fn find(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
+/// Replaces the key file as a whole. Only this user can read it, also while it is written. Call it
+/// only once the host has accepted the key, so that a wrong one never replaces a good one.
+pub fn save_key(path: &Path, key: &HostKey) -> Result<(), String> {
+    let new = path.with_extension("new-key");
+    let write = || {
+        path.parent().map_or(Ok(()), fs::create_dir_all)?;
+        // Left over if the computer stopped at the wrong moment.
+        match fs::remove_file(&new) {
+            Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        let mut file = new_private_file(&new)?;
+        file.write_all(key.to_text().as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&new, path)
+    };
+    write().map_err(|e: io::Error| {
+        let _ = fs::remove_file(&new);
+        format!("Could not save the host key in {}: {e}.", path.display())
+    })
+}
+
+#[cfg(windows)]
+use wr_connect_clipboard::new_private_file;
+
+#[cfg(not(windows))]
+fn new_private_file(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut options = File::options();
+    options.write(true).create_new(true).mode(0o600).open(path)
+}
+
+pub const NOT_FOUND: &str = "No computer with that name was found. Check the name, and that \
+                             Tailscale is connected on this computer.";
+
+/// The addresses of a name or IP address, or nothing if there are none. IPv4 comes first, because
+/// the host listens on that.
+pub fn find(host: &str, port: u16) -> Vec<SocketAddr> {
     let mut found: Vec<SocketAddr> = (host, port)
         .to_socket_addrs()
         .map(Iterator::collect)
         .unwrap_or_default();
     found.sort_by_key(SocketAddr::is_ipv6);
     found.dedup();
-    if found.is_empty() {
-        return Err(
-            "No computer with that name was found. Check the name, and that Tailscale is \
-             connected on this computer. The host's IP address works too."
-                .into(),
-        );
-    }
-    Ok(found)
+    found
 }
 
 /// Tries each address until a host answers.
@@ -92,7 +120,7 @@ pub fn connect(
     addresses: &[SocketAddr],
     key: &HostKey,
     take_over: bool,
-) -> Result<Connected, String> {
+) -> Result<Connected, NotConnected> {
     let request = match take_over {
         true => Request::TakeOver,
         false => Request::Check,
@@ -104,20 +132,20 @@ pub fn connect(
             Err(why @ (NotConnected::Unreachable(_) | NotConnected::Failed(_))) => {
                 first.get_or_insert(why);
             }
-            Err(why) => return Err(explain(&why)),
+            Err(why) => return Err(why),
         }
     }
-    Err(
-        first.map_or("There is no address to connect to.".into(), |why| {
-            explain(&why)
-        }),
-    )
+    Err(first.unwrap_or_else(|| NotConnected::Failed(NOT_FOUND.into())))
 }
 
-fn explain(why: &NotConnected) -> String {
+/// For somebody who started the program with words.
+pub fn explain(why: &NotConnected) -> String {
     match why {
         NotConnected::InUse => {
             format!("{why} To disconnect it and use this computer instead, add \"--take-over\".")
+        }
+        NotConnected::Failed(text) if text == NOT_FOUND => {
+            format!("{text} The host's IP address works too.")
         }
         NotConnected::Refused(_) => format!("{why} The key file was not changed."),
         _ => why.to_string(),

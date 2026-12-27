@@ -18,6 +18,10 @@ fn run(words: &[&str]) -> Output {
     command.env("SDL_VIDEO_DRIVER", "dummy");
     command.env("SDL_AUDIO_DRIVER", "dummy");
     command.env("SDL_RENDER_DRIVER", "software");
+    // The settings and key of whoever runs the test are left alone.
+    let folder = concat!(env!("CARGO_TARGET_TMPDIR"), "/program");
+    command.env("LOCALAPPDATA", folder);
+    command.env("XDG_CONFIG_HOME", folder);
     command.output().unwrap()
 }
 

@@ -38,6 +38,7 @@ use crate::saved::{Folder, Saved};
 use crate::{Busy, Clipboard, Content, Found, from_utf16};
 
 pub use self::files::data_object;
+pub use self::folders::new_private_file;
 pub(crate) use self::folders::new_private_folder;
 
 const TEXT: u32 = CF_UNICODETEXT.0 as u32;

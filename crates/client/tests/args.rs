@@ -34,6 +34,7 @@ fn options_in_any_order() {
     assert_eq!(all.key_file, Some(PathBuf::from("my key.txt")));
     assert!(all.take_over && all.view_only && all.stats && all.overlay && all.hardware_decoding);
     assert_eq!(words(&["my-pc", "--help"]), Ok(Command::Help));
+    assert_eq!(words(&[]), Ok(Command::Window));
 }
 
 #[test]
@@ -42,7 +43,7 @@ fn wrong_words_are_never_repeated() {
     let key = "0123abcd ".repeat(9);
     let key = key.trim_end();
     let mut lists = vec![
-        vec![],
+        vec!["--stats"],
         vec!["pc", "--key"],
         vec!["pc", "--unknown"],
         vec!["pc", "second-pc"],

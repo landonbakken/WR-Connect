@@ -5,8 +5,8 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::thread;
 
-use wr_connect_client::connect::{connect, read_key};
-use wr_connect_net::Host;
+use wr_connect_client::connect::{connect, explain, read_key};
+use wr_connect_net::{Host, NotConnected};
 use wr_connect_protocol::handshake::HostKey;
 
 /// Any free port on this PC only.
@@ -75,6 +75,10 @@ fn good_key_files() {
     }
 }
 
+fn refusal<T>(result: Result<T, NotConnected>) -> String {
+    problem(result.map_err(|why| explain(&why)))
+}
+
 #[test]
 fn a_wrong_key_and_a_host_in_use() {
     let (host, mut events) = Host::listen(ANY, key()).unwrap();
@@ -82,12 +86,12 @@ fn a_wrong_key_and_a_host_in_use() {
     let address = [host.address()];
 
     let wrong = HostKey::from_random([8; 32]);
-    let why = problem(connect(&address, &wrong, false));
+    let why = refusal(connect(&address, &wrong, false));
     let wanted = "The host says that the host key is wrong. The key file was not changed.";
     assert_eq!(why, wanted);
 
     let first = connect(&address, &key(), false).unwrap();
-    let why = problem(connect(&address, &key(), false));
+    let why = refusal(connect(&address, &key(), false));
     assert!(why.contains("--take-over"), "{why}");
     let second = connect(&address, &key(), true);
     assert!(second.is_ok());

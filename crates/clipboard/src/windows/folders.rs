@@ -1,6 +1,7 @@
-//! The folder for real files, which only the signed-in user can read.
+//! Folders and files that only the signed-in user can read.
 
 use std::ffi::{OsString, c_void};
+use std::fs::File;
 use std::io;
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -14,7 +15,10 @@ use windows::Win32::Security::{
     GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE,
     TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
-use windows::Win32::Storage::FileSystem::CreateDirectoryW;
+use windows::Win32::Storage::FileSystem::{
+    CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_WRITE,
+    FILE_SHARE_NONE,
+};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
@@ -34,7 +38,39 @@ pub fn local() -> Option<PathBuf> {
 /// Makes it for this user and Windows itself alone, with everything that will be in it. What is above it
 /// can let others in: some programs add themselves there.
 pub fn new_private_folder(path: &Path) -> io::Result<()> {
-    let access = format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;{})", user()?);
+    let path = HSTRING::from(path);
+    // SAFETY: the text and the attributes live until after the call.
+    private("OICI", |access| unsafe {
+        CreateDirectoryW(&path, Some(access))
+    })
+}
+
+/// Makes a file to write to, for the same two alone from its first moment. Fails if it exists.
+pub fn new_private_file(path: &Path) -> io::Result<File> {
+    let path = HSTRING::from(path);
+    // SAFETY: the text and the attributes live until after the call.
+    let handle = private("", |access| unsafe {
+        CreateFileW(
+            &path,
+            FILE_GENERIC_WRITE.0,
+            FILE_SHARE_NONE,
+            Some(access),
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+    })?;
+    // SAFETY: it was just opened, and nothing else owns it.
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle.0) }.into())
+}
+
+/// Calls `make` with the access of this user and Windows itself alone. `inherit` says what gets the
+/// same.
+fn private<T>(
+    inherit: &str,
+    make: impl FnOnce(&SECURITY_ATTRIBUTES) -> Result<T>,
+) -> io::Result<T> {
+    let access = format!("D:P(A;{inherit};FA;;;SY)(A;{inherit};FA;;;{})", user()?);
     let mut descriptor = PSECURITY_DESCRIPTOR::default();
     // SAFETY: valid out pointer. Windows allocates the descriptor, which is freed at the end.
     unsafe {
@@ -49,8 +85,7 @@ pub fn new_private_folder(path: &Path) -> io::Result<()> {
             lpSecurityDescriptor: descriptor.0,
             bInheritHandle: false.into(),
         };
-        let made = CreateDirectoryW(&HSTRING::from(path), Some(&attributes));
-        let made = made.map_err(|why| match WIN32_ERROR::from_error(&why) {
+        let made = make(&attributes).map_err(|why| match WIN32_ERROR::from_error(&why) {
             Some(code) => io::Error::from_raw_os_error(code.0 as i32),
             None => why.into(),
         });
