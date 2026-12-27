@@ -39,11 +39,10 @@ fn healthy_host_is_started_once_proven_and_stopped_cleanly() {
     let saved = install.saved();
     assert_eq!(saved.proven, Some(version("1.0.0")));
     assert_eq!(saved.attempts, 0);
-    // At once, then every 15 minutes.
+    // At once, then every minute.
     let checks = story.times("check");
-    assert_eq!(checks.len(), 4, "{checks:?}");
     assert_eq!(checks[0], 0);
-    assert!((900..910).contains(&checks[1]));
+    assert!((60..70).contains(&checks[1]));
 }
 
 #[test]
@@ -257,11 +256,11 @@ fn update_that_finishes_while_busy_waits_too() {
     let server = publishing("1.0.0");
     let later = server.clone();
     let mut sim = Sim::new(&install, &server, |version, _| match version {
-        // The check at about 17 minutes takes 2 minutes, and a client connects meanwhile.
-        "1.0.0" => busy(minutes(18), minutes(60)),
+        // The check at 6 minutes takes 2 minutes, and a client connects meanwhile.
+        "1.0.0" => busy(minutes(7), minutes(60)),
         _ => good(),
     })
-    .at(minutes(6), move || later.publish("1.1.0", b"new"));
+    .at(minutes(5), move || later.publish("1.1.0", b"new"));
     sim.check_takes = minutes(2);
     let story = sim.run_for(minutes(70));
     let second = story.starts()[1];
@@ -308,15 +307,15 @@ fn check_is_acted_on_at_once_or_remembered_while_busy() {
     let install = TestInstall::new(&["1.0.0"]);
     let story = Sim::new(&install, &publishing("1.0.0"), |_, _| Host {
         says: vec![
+            (seconds(30), ToKeeper::Check),
             (seconds(100), ToKeeper::Check),
-            (seconds(320), ToKeeper::Check),
         ],
-        ..busy(seconds(300), seconds(400))
+        ..busy(seconds(60), seconds(200))
     })
-    .run_for(minutes(10));
+    .run_for(seconds(240));
     let checks = story.times("check");
-    assert_eq!(checks[..2], [0, 100]);
-    assert!((400..412).contains(&checks[2]), "{checks:?}");
+    assert_eq!(checks[..2], [0, 30]);
+    assert!((200..212).contains(&checks[2]), "{checks:?}");
     assert_eq!(checks.len(), 3);
 }
 

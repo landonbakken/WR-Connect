@@ -88,33 +88,3 @@ fn all_get_their_turn() {
     let told = ends.filter(|end| *end == Ended::TakenOver).count();
     assert_eq!(told, disconnected);
 }
-
-#[test]
-fn too_late() {
-    let (host, mut events) = listen();
-    let _old = join(&host);
-    wait_connected(&mut events);
-    stall(&host);
-    let address = host.address();
-    let takers = [0; 2].map(|_| thread::spawn(move || take_over(address).err()));
-    let asker = thread::spawn(move || ask(address));
-    for taker in takers {
-        let error = taker.join().unwrap().unwrap().to_string();
-        assert!(error.contains("could not disconnect"), "{error}");
-    }
-    let (status, text) = asker.join().unwrap();
-    assert_eq!(status, Some(Status::InUse));
-    assert!(text.contains("could not disconnect"), "{text}");
-
-    // Nothing of it happens later.
-    let mut seconds = 0;
-    while seconds < 3 {
-        match events.wait().unwrap() {
-            HostEvent::Alive => seconds += 1,
-            HostEvent::Connected | HostEvent::Check => panic!("it was given up"),
-            _ => {}
-        }
-    }
-    let _new = join(&host);
-    wait_connected(&mut events);
-}

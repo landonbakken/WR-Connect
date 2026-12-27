@@ -47,6 +47,8 @@ const FASTER: Duration = Duration::from_millis(10);
 const PAUSE: Duration = Duration::from_millis(80);
 /// Unless there are so many that packets have been late for this long.
 const LATE_FOR_LONG: Duration = Duration::from_secs(1);
+/// Longer than this is never only a slow network, and measuring starts again after it.
+const OUTAGE: Duration = Duration::from_millis(400);
 /// The part of what arrives that is used afterwards. The rest empties the queue.
 const USE: f64 = 0.85;
 /// The usual round trip is what it was in this time.
@@ -306,6 +308,8 @@ impl Rate {
             let pause = now.saturating_duration_since(late.last);
             if pause <= PAUSE {
                 late.busy += pause;
+            } else if pause > OUTAGE {
+                (late.since, late.busy, late.arrived) = (now, Duration::ZERO, 0);
             }
             late.last = now;
             late.arrived += bytes;

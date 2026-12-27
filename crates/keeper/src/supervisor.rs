@@ -8,8 +8,8 @@ use crate::update::{self, Found, Release};
 use std::path::Path;
 use std::time::Duration;
 use wr_connect_update::contract::{
-    BUSY_LIMIT, CHECK_EVERY, CHECK_RETRY, HEALTHY_AFTER, READY_WITHIN, SILENT_FOR, STOP_WITHIN,
-    ToKeeper,
+    BUSY_LIMIT, CHECK_EVERY, CHECK_RETRY, HEALTHY_AFTER, INSTALL_AGAIN, READY_WITHIN, SILENT_FOR,
+    STOP_WITHIN, ToKeeper,
 };
 use wr_connect_update::installed::{Problem, RETRY_EVERY, RETRY_FOR, check_program};
 use wr_connect_update::layout::Layout;
@@ -574,7 +574,7 @@ impl<W: World> Supervisor<W> {
         let wait = if tries < INSTALL_TRIES {
             CHECK_RETRY
         } else {
-            CHECK_EVERY
+            INSTALL_AGAIN
         };
         self.next_check = self.world.now() + wait;
         self.note(&format!("Version {version} was not installed. {why}"));

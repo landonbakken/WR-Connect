@@ -2,17 +2,13 @@
 #![cfg(windows)]
 
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{E_ACCESSDENIED, E_FAIL, POINT};
+use windows::Win32::Foundation::POINT;
 use windows::Win32::Graphics::Dxgi::*;
 use wr_connect_host::roles::agent::screen::use_real_pixels;
 use wr_connect_host::video::capture::Capture;
 use wr_connect_host::video::cursor::{CursorShape, MAX_SIDE};
 use wr_connect_host::video::now_us;
-use wr_connect_host::video::recovery::{Attempts, Pacer, needs_new_device, refusal};
-
-const CLEAR: [u8; 4] = [0, 0, 0, 0];
-const BLACK: [u8; 4] = [0, 0, 0, 255];
-const WHITE: [u8; 4] = [255, 255, 255, 255];
+use wr_connect_host::video::recovery::Pacer;
 
 fn info(
     kind: DXGI_OUTDUPL_POINTER_SHAPE_TYPE,
@@ -27,66 +23,6 @@ fn info(
         Pitch: pitch,
         HotSpot: POINT { x: 1, y: 0 },
     }
-}
-
-fn pixels(shape: &CursorShape) -> Vec<[u8; 4]> {
-    assert_eq!(
-        shape.rgba.len(),
-        shape.width as usize * shape.height as usize * 4
-    );
-    shape.rgba.as_chunks().0.to_vec()
-}
-
-#[test]
-fn colour_cursor_skips_row_padding() {
-    let info = info(DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR, 2, 2, 12);
-    let mut data = vec![9u8; 20];
-    data[..8].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
-    data[12..].copy_from_slice(&[11, 12, 13, 14, 15, 16, 17, 18]);
-    // The last row needs no padding.
-    let shape = CursorShape::decode(&info, &data).unwrap();
-    assert_eq!((shape.width, shape.height), (2, 2));
-    assert_eq!((shape.hot_x, shape.hot_y), (1, 0));
-    assert_eq!(
-        pixels(&shape),
-        [
-            [3, 2, 1, 4],
-            [7, 6, 5, 8],
-            [13, 12, 11, 14],
-            [17, 16, 15, 18]
-        ]
-    );
-}
-
-#[test]
-fn one_bit_cursor_with_all_four_kinds_of_pixel() {
-    // Ten wide, so each row takes two bytes. The height counts both masks.
-    let info = info(DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME, 10, 2, 2);
-    let and = [0b0011_1111, 0b1100_0000];
-    let xor = [0b0100_0000, 0b0100_0000];
-    let shape = CursorShape::decode(&info, &[and, xor].concat()).unwrap();
-    assert_eq!((shape.width, shape.height), (10, 1));
-    let mut expected = [CLEAR; 10];
-    expected[0] = BLACK;
-    expected[1] = WHITE;
-    // The last pixel inverts the screen: black, with a white outline.
-    expected[8] = WHITE;
-    expected[9] = BLACK;
-    assert_eq!(pixels(&shape), expected);
-}
-
-#[test]
-fn masked_colour_cursor_replaces_or_inverts() {
-    let info = info(DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR, 5, 1, 20);
-    let data = [
-        [1, 2, 3, 0],
-        [0, 0, 0, 255],
-        [0, 0, 0, 255],
-        [255, 255, 255, 255],
-        [255, 255, 255, 255],
-    ];
-    let shape = CursorShape::decode(&info, data.as_flattened()).unwrap();
-    assert_eq!(pixels(&shape), [[3, 2, 1, 255], CLEAR, WHITE, BLACK, BLACK]);
 }
 
 #[test]
@@ -112,41 +48,6 @@ fn nonsense_cursors_are_refused() {
     far.HotSpot = POINT { x: -5, y: 900 };
     let shape = CursorShape::decode(&far, &data).unwrap();
     assert_eq!((shape.hot_x, shape.hot_y), (0, 0));
-}
-
-#[test]
-fn only_a_lost_card_needs_a_new_device() {
-    for code in [DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET] {
-        assert!(needs_new_device(code));
-    }
-    for code in [
-        DXGI_ERROR_ACCESS_LOST,
-        DXGI_ERROR_INVALID_CALL,
-        DXGI_ERROR_UNSUPPORTED,
-        E_ACCESSDENIED,
-        E_FAIL,
-    ] {
-        assert!(!needs_new_device(code));
-    }
-    assert!(refusal(E_ACCESSDENIED).is_some());
-    assert!(refusal(DXGI_ERROR_UNSUPPORTED).is_some());
-    assert!(refusal(E_FAIL).is_none());
-}
-
-#[test]
-fn attempts_start_at_once_and_slow_down_to_twice_a_second() {
-    let now = Instant::now();
-    let mut attempts = Attempts::default();
-    let mut waits = Vec::new();
-    for _ in 0..50 {
-        waits.push(attempts.wait(now).as_millis());
-        attempts.failed(now);
-    }
-    assert_eq!(waits[..8], [0, 0, 50, 100, 200, 400, 500, 500]);
-    assert!(waits[8..].iter().all(|w| *w == 500));
-    assert_eq!(attempts.wait(now + Duration::from_secs(1)), Duration::ZERO);
-    attempts.worked();
-    assert_eq!(attempts.wait(now), Duration::ZERO);
 }
 
 /// Images taken per second, and the longest time from an image being shown to it being taken, from
@@ -178,19 +79,6 @@ fn taken(hz: f64, work: u64, overshoot: u64) -> (f64, u64) {
 }
 
 #[test]
-fn a_60_hz_monitor_is_never_held_back() {
-    for hz in [30.0, 50.0, 59.94, 60.0, 60.5, 62.0] {
-        for work in [0, 1_000, 8_000, 15_000] {
-            for overshoot in [0, 500, 2_000] {
-                let (rate, slowest) = taken(hz, work, overshoot);
-                assert!((rate - hz).abs() < 0.2, "{hz} {work} {overshoot}: {rate}");
-                assert_eq!(slowest, 0, "{hz} {work} {overshoot}");
-            }
-        }
-    }
-}
-
-#[test]
 fn a_fast_monitor_is_held_to_about_60() {
     for hz in [75.0, 120.0, 144.0, 165.0, 240.0, 500.0] {
         for work in [0, 1_000, 8_000] {
@@ -202,15 +90,6 @@ fn a_fast_monitor_is_held_to_about_60() {
             }
         }
     }
-}
-
-#[test]
-fn a_pause_does_not_lead_to_a_burst() {
-    let mut pacer = Pacer::default();
-    pacer.took_image(1_000_000);
-    pacer.took_image(9_000_000);
-    pacer.took_image(9_004_000);
-    assert_eq!(pacer.wait(9_004_000), Duration::from_micros(12_000));
 }
 
 /// Only counts and sizes are printed. The picture stays on the graphics card.

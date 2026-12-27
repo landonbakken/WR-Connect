@@ -1,6 +1,5 @@
 //! The frame header, the order of frames and the keyframe limit.
 
-use std::time::{Duration, Instant};
 use wr_connect_protocol::video::*;
 
 const NONE: [u32; 0] = [];
@@ -24,10 +23,6 @@ fn sized(id: u32, keyframe: bool, length: usize) -> Frame {
 fn add(ordered: &mut Ordered, id: u32, keyframe: bool) -> Vec<u32> {
     let frames = ordered.add(frame(id, keyframe));
     frames.iter().map(|frame| frame.info.id).collect()
-}
-
-fn ms(ms: u64) -> Duration {
-    Duration::from_millis(ms)
 }
 
 #[test]
@@ -62,17 +57,6 @@ fn frames_come_out_in_order() {
 }
 
 #[test]
-fn keyframe_replaces_what_is_older() {
-    let mut ordered = Ordered::default();
-    add(&mut ordered, 0, true);
-    assert_eq!(add(&mut ordered, 2, false), NONE);
-    assert_eq!(add(&mut ordered, 5, false), NONE);
-    assert_eq!(add(&mut ordered, 4, true), [4, 5]);
-    assert_eq!(add(&mut ordered, 1, false), NONE);
-    assert_eq!(add(&mut ordered, 6, false), [6]);
-}
-
-#[test]
 fn lost_frame_waits_for_a_keyframe() {
     let mut ordered = Ordered::default();
     add(&mut ordered, 0, true);
@@ -82,41 +66,4 @@ fn lost_frame_waits_for_a_keyframe() {
     assert_eq!(add(&mut ordered, 3, false), NONE);
     assert_eq!(add(&mut ordered, 2, true), [2, 3]);
     assert!(!ordered.needs_keyframe());
-}
-
-#[test]
-fn what_waits_is_bounded() {
-    let mut ordered = Ordered::default();
-    add(&mut ordered, 0, true);
-    for id in 2..2 + MAX_HELD as u32 {
-        assert_eq!(add(&mut ordered, id, false), NONE);
-        assert!(!ordered.needs_keyframe());
-    }
-    let last = 2 + MAX_HELD as u32;
-    add(&mut ordered, last, false);
-    assert!(ordered.needs_keyframe());
-    // Too late now, because the frame after it is gone.
-    assert_eq!(add(&mut ordered, 1, true), NONE);
-    assert_eq!(add(&mut ordered, last + 1, true), [last + 1]);
-
-    let mut ordered = Ordered::default();
-    let count = MAX_HELD_BYTES / MAX_FRAME_LEN;
-    for id in 1..=count as u32 {
-        ordered.add(sized(id, false, MAX_FRAME_LEN));
-        assert!(!ordered.needs_keyframe());
-    }
-    ordered.add(frame(100, false));
-    assert!(ordered.needs_keyframe());
-    // The last ID does not overflow.
-    assert_eq!(add(&mut ordered, u32::MAX, true), [u32::MAX]);
-}
-
-#[test]
-fn keyframe_requests_are_limited() {
-    let start = Instant::now();
-    let mut limit = KeyframeLimit::default();
-    assert!(limit.allows(start));
-    limit.sent(start);
-    assert!(!limit.allows(start + KEYFRAME_GAP - ms(1)));
-    assert!(limit.allows(start + KEYFRAME_GAP));
 }

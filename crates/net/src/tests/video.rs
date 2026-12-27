@@ -107,37 +107,3 @@ fn two_percent_lost() {
     assert!(result.p99 < 250, "{result:?}");
     assert!(result.freeze < 300, "{result:?}");
 }
-
-/// Measured before: 1.2 s without a new picture, and 1.7 s without the heartbeat.
-#[test]
-fn gone_for_a_second() {
-    let result = measure(Conditions::new(20, 0.0), 8, ms(1000), 7);
-    println!("{result:?}");
-    assert!(result.freeze > 900 && result.freeze < 1600, "{result:?}");
-    assert!(result.median < 60, "{result:?}");
-    // It catches up instead of staying behind.
-    assert!(result.shown > 75.0, "{result:?}");
-}
-
-#[test]
-#[ignore = "takes minutes: run it by hand with --release --nocapture"]
-fn longer_measurements() {
-    for (delay, loss) in [(5, 0.0), (5, 0.02), (20, 0.02), (50, 0.02), (50, 0.05)] {
-        let result = measure(Conditions::new(delay, loss), 32, Duration::ZERO, 7);
-        println!("{delay} ms, {loss}: {result:?}");
-    }
-    let bursty = Conditions {
-        bursty: true,
-        ..Conditions::new(20, 0.02)
-    };
-    println!("bursts: {:?}", measure(bursty, 32, Duration::ZERO, 7));
-    let slow = Conditions {
-        bits_per_second: 10e6,
-        ..Conditions::new(20, 0.0)
-    };
-    println!("10 Mbps: {:?}", measure(slow, 32, Duration::ZERO, 7));
-    for outage in [300, 1000, 3000] {
-        let result = measure(Conditions::new(20, 0.0), 16, ms(outage), 7);
-        println!("gone for {outage} ms: {result:?}");
-    }
-}

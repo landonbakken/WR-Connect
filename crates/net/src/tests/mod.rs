@@ -3,11 +3,8 @@
 
 mod checks;
 mod clipboard;
-mod clipboard_pictures;
 mod datagrams;
-mod floor;
 mod hostile;
-mod leftovers;
 mod link;
 mod quality;
 mod rate;

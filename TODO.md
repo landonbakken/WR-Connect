@@ -1,94 +1,68 @@
 # TODO
 
-WR-Connect, a personal remote desktop: a Windows host and a client for Windows and Ubuntu, over Tailscale. The full plan, including the owner's setup and decisions, is in [docs/PLAN.md](docs/PLAN.md); `§` numbers below point to its sections. Finished items are deleted from this file, so the plan is where the full spec stays.
+A personal remote desktop: Windows host, Windows and Ubuntu client, over Tailscale. Spec: [docs/PLAN.md](docs/PLAN.md), cited as `§`. Delete finished items.
 
-**Status:** remote control from a Windows client over Tailscale works, and the video is good enough for now (0.1.4). On 2026-12-26 the owner replaced the old milestones with the four stages below. Stage 1 is built and waits for a release and the owner's try-out.
+**Status:** remote control from a Windows client works. Stage 1 (0.1.5) waits for the owner's try-out.
 
-**Tags:** `[design]` needs the owner's approval on a choice first. `[alone]` can't run beside other work. `after:` needs that item merged first. `(?)` is unclear; the text holds the best guess.
+**Tags:** `[design]` owner approves a choice first. `[alone]` nothing runs beside it. `after:` needs that item merged. `(?)` unclear, best guess given.
 
-**Stages run in order.** Each ends with a short owner try-out. Stop there, and do not start the next stage until the owner confirms.
+**Stages run in order.** Each ends with an owner try-out; stop until the owner confirms.
 
 ## Rules for every item
 
-These are standing rules, not tasks.
+Standing rules, not tasks.
 
-- **Goal (§1):** let the owner control one main Windows PC from their other computers with low-latency video, keyboard, mouse, sound, a strong immersive mode and clipboard sync. There is no server other than the host.
-- **Simplicity is a requirement (§1):** when a choice is unclear, pick the one with fewer settings and less code.
-- **Must have (§1):** 1080p60 hardware-encoded H.264; keyboard and mouse only; host sound on the client; full access after a restart, at login and lock screens and at UAC prompts with nobody at the host; immersive mode with one toggle hotkey; two-way clipboard for text, images and files; entering the host's key once per client, then one-click connect; required automatic updates of host and client from one GitHub release.
-- **Out of scope unless the owner asks (§1):** multiple monitors, gamepads, touch, pen, microphone, file transfer other than copy and paste, accounts, web interface, relay server, NAT traversal, Linux host, more than one client at a time.
-- **Later, not now (§1):** a Mac client. Do not build it yet, but avoid choices that would make it hard to add.
-- Do not copy code from Sunshine, Moonlight, Parsec or their forks. General-purpose libraries are fine (§2).
-- Check current versions and docs for every crate and OS API before using it. The plan names libraries, not verified versions (§2).
-- If a choice in the plan proves wrong, explain why and propose a replacement before changing it (§2).
-- Never claim something was tested on hardware you cannot access. Say what was only compiled (§2).
-- Keep tests light for now: small automatic tests for new code, and no new stress, fuzz or long-running tests. Statistics wait for Stage 3 (owner, 2026-12-26).
-- Host and client versions must match, so each release also needs the client rebuilt by hand until Stage 4 updates it.
-- Never log keystrokes, clipboard contents, names of copied files, the host key or private keys (§2).
-- Prefer clear errors in plain English over silent retries (§2).
-- Versions must match exactly. No code for older or newer versions, no protocol ranges, no capability flags (§5).
-- Every network and pipe field has a bounded length, and malformed data never causes a panic (§5).
-- Do not weaken Windows: never disable UAC, the lock screen, Defender or the firewall, and never store the Windows password. Add only the one firewall rule needed (§13).
-- Do not try to bypass anti-cheat. Protected video showing black is expected (§13).
-- The name is WR-Connect, kept in one constant.
-- The host key and the update signing key are different things, and neither is ever committed.
+- Follow §1 (goal, scope, simplicity) and §2 (no copied code, check current versions, propose before changing the plan, never claim untested hardware).
+- Follow the owner's standards for tests, releases and agents in [CLAUDE.md](CLAUDE.md).
+- Until Stage 4, rebuild the client by hand for each release.
+- Never log keystrokes, clipboard contents, names of copied files, the host key or private keys.
+- Give clear plain-English errors, not silent retries.
+- Versions must match exactly: no code for other versions, protocol ranges or capability flags.
+- Bound every network and pipe field. Malformed data never causes a panic.
+- Never disable UAC, the lock screen, Defender or the firewall, or store the Windows password. Add only the one firewall rule needed. Do not bypass anti-cheat.
+- The host key and the update signing key are different, and neither is ever committed.
 
 ## Stage 1: Functionality
 
-Windows client first. Ubuntu follows in Stage 4, so keep code that depends on the OS in its own files.
+Built for Windows and published in 0.1.5, but not yet tried between two computers. Keep OS-dependent code in its own files for Ubuntu.
 
-Everything is built, but none of it has been used between two computers yet.
-
-- Owner try-out, then stop. It needs a release first, because the host and client must match.
-  Sound: a video plays cleanly and in time for several minutes; headphones unplugged or switched; the laptop asleep and awake; the host muted.
-  Hotkeys: with immersive mode on, Alt+Tab, Alt+Shift+Tab, Alt+Esc, Alt+F4, Win alone and with Tab, D, E, R, V, arrows and Shift+S, Ctrl+Esc, Ctrl+Shift+Esc and Print Screen act on the host only; with it off, on the client only. Ctrl+Shift+I always toggles and leaves no key stuck.
-  Volume and mute act once, on the client only. Play/pause, stop, next and previous act once, on the host with the mode on and on the client with it off.
-  Clipboard, both ways: text with accents, emoji and several lines, about 1 MB, and too much; pictures from the Snipping Tool, a browser, Paint and Office; cells from Excel, which stay text; a password, which is not sent; a large picture while typing.
-  Host: sound and the clipboard start after sign-in, stop at sign-out, and follow a user switch.
+- Owner try-out, then stop.
+  Sound: a video plays cleanly and in time for minutes; headphones unplugged or switched; laptop sleep and wake; host muted.
+  Hotkeys: immersive on, Alt+Tab, Alt+Shift+Tab, Alt+Esc, Alt+F4, Win alone and with Tab, D, E, R, V, arrows and Shift+S, Ctrl+Esc, Ctrl+Shift+Esc and Print Screen act only on the host; off, only on the client. Ctrl+Shift+I always toggles, no stuck key.
+  Volume and mute act once, on the client. Play/pause, stop, next, previous act once: host with the mode on, client with it off.
+  Clipboard, both ways: text with accents, emoji and lines, about 1 MB, and too much; pictures from Snipping Tool, a browser, Paint and Office; Excel cells stay text; a password is not sent; a large picture while typing.
+  Host: sound and clipboard start at sign-in, stop at sign-out, follow a user switch.
+  Bad Wi-Fi with 0.1.6 and `--stats`: the size stays put, and a pause does not drop the "at most" speed to 0.3 Mbps.
 
 ## Stage 2: Advanced systems
 
 ### File clipboard
 
-Works both ways. The estimated transfer time decides what happens:
+Both directions (§8). By estimated transfer time: under 1 s sends on copy, 1 to 5 s on paste, over 5 s asks first.
 
-| Estimated time | What happens |
-|---|---|
-| Less than 1 second | Sent as soon as it is copied, and pasted from a local copy |
-| 1 to 5 seconds | Sent when pasted |
-| More than 5 seconds | Asks when pasted, then sent |
-
-- Copy files and folders on one Windows computer and paste them in a folder on the other, in both directions. Done when files, several at once and a folder arrive where they were pasted. (§8)
-  Copying sends only names and sizes. The contents are sent when the owner pastes, straight to that place, with Windows' own progress window and Cancel. Offer them as Windows "virtual files" (`CFSTR_FILEDESCRIPTORW` and `CFSTR_FILECONTENTS`), with async copying so Explorer does not freeze.
-  The other side asks for a file by its number in the current offer, never by a path. Refuse unsafe names, such as `..`, absolute paths and reserved names. If the connection ends, the paste fails with a clear message and leaves no half file.
-  Send in small pieces at the lowest priority, so input, sound and video stay good.
-- Send a copy that would take less than 1 second right away, into the other computer's temporary folder, and put those real files on its clipboard. Done when a small file copied on either computer pastes into the owner's chat apps on the other. after: Copy files and folders
-  This is for programs that accept only real files on disk. Time is for everything copied together, measured as in the next item. Change the other clipboard only once all files have arrived, and drop the transfer if something else is copied first. If it takes much longer than expected, offer the files as virtual files instead.
-  Only that user can read the folder. Delete these files after 7 days, but never those still on the clipboard. Skip items marked as private.
-  Known limit: larger files still cannot be pasted into programs that accept only real files. Paste them into a folder first.
-- Ask before a paste that would take longer than 5 seconds. after: Copy files and folders
-  Time is total size divided by the current speed, for all files together. Use the speed measured on this connection in that direction: the last transfer, or the connection's own estimate before the first one. This includes Tailscale and the internet, which Wi-Fi speed does not.
-  Ask once per paste, on the computer where the owner pastes, before anything is sent: "3 files, 850 MB, about 1 min 10 s. Paste?" with *Paste* and *Cancel*. Cancel leaves nothing behind.
+- Copy files and folders on one Windows computer and paste them into a folder on the other. Done when a file, several at once and a folder arrive where pasted.
+  Contents go on paste, straight to that place, with Windows' progress window and Cancel. Use virtual files (`CFSTR_FILEDESCRIPTORW`, `CFSTR_FILECONTENTS`), async so Explorer does not freeze.
+  Ask by number in the offer, never by path, and refuse unsafe names. A dropped connection fails the paste clearly and leaves no half file. Send small pieces at lowest priority.
+- Send copies under 1 second at once into the other computer's temporary folder and put those real files on its clipboard. Done when a small file pastes into the owner's chat apps, both ways. after: Copy files and folders
+  Change that clipboard only after all files arrive, drop the transfer if something else is copied first, and offer virtual files if it runs much over. Only that user can read the folder. Delete after 7 days, never files still on the clipboard. Skip private-marked items.
+- Ask before a paste estimated over 5 seconds, once, on the pasting computer, before anything is sent. after: Copy files and folders
+  Show "3 files, 850 MB, about 1 min 10 s. Paste?" with *Paste* and *Cancel*; Cancel leaves nothing behind. Use the speed measured in that direction (last transfer, else the connection's estimate).
 
 ### Advanced screenshot
 
-- Make Win+Shift+S in immersive mode take the screenshot on the host and put it on the client's clipboard at full quality. Done when it can be pasted on the client both as a picture and as a file. (§8)
-  Use the picture that the host's Snipping Tool puts on the clipboard, sent as lossless PNG and not taken from the video.
-  A path on the host means nothing on the client. So the client saves the PNG in the same temporary folder as small copied files and puts both the picture and that file on its clipboard. It then pastes into chats and documents as a picture, into folders as a file, and into a terminal as a path that works.
-  Treat a picture as a screenshot only when it comes from the Snipping Tool. Other copied pictures stay ordinary pictures. Try it in the owner's usual programs, since each chooses between picture and file itself.
+- Make Win+Shift+S in immersive mode screenshot the host and put it on the client's clipboard at full quality. Done when it pastes on the client as a picture and as a file.
+  Send the Snipping Tool's picture as PNG (§8); save it in the small-files temporary folder and put picture and file on the clipboard. Only Snipping Tool pictures count. Try the owner's usual programs.
 
-- Owner try-out, then stop: files both ways, the question before a long paste, and screenshots.
+- Owner try-out, then stop: files both ways, the long-paste question, screenshots.
 
 ## Stage 3: Performance
 
 Measure before and after each change.
 
-- Add packet loss to `--stats`, then show the statistics over the picture, turned on with a client option until the session menu exists.
-  FPS, bitrate, round-trip time, loss, encode time, decode time, estimated total latency, decoder in use, and direct or relayed from `tailscale status --json` when available. Show a small notice when relayed.
-- Add hardware decoding: D3D11VA on Windows, falling back to software automatically if it fails. after: Add packet loss
-- Improve smoothness where the statistics show a problem. after: Add packet loss
-  Targets: no more than about 40 ms added to the network round-trip time at 1080p60; usable at 2% packet loss; recovered within 1 second after a brief dropout.
-  Known weak spots: the first 5 seconds when connecting at 0.5 Mbps, and links whose delay jumps by 100 ms or more. Not yet tried on a real link: the 720p and 540p sizes. Also check whether the picture freezes while the window is dragged.
-- Add forward error correction only if measurements show it helps. `[design]`
+- Add packet loss to `--stats` and show statistics over the picture (§6), via a client option until the session menu exists.
+- Add D3D11VA hardware decoding on Windows, falling back to software if it fails. after: Add packet loss
+- Improve smoothness where statistics show a problem. after: Add packet loss
+  Done when 1080p60 adds at most about 40 ms to round-trip time, is usable at 2% loss and recovers within 1 s of a dropout. Weak spots: first 5 s at 0.5 Mbps, 100 ms+ delay jumps, untried 720p and 540p, maybe a freeze while dragging the window.
 
 - Owner try-out, then stop.
 
@@ -96,68 +70,66 @@ Measure before and after each change.
 
 ### Client updates
 
-- Package the Windows client with its libraries and add it to the release command. If any build fails, publish nothing. Signing stays on the laptop.
-- Update the client before connecting, at launch and on *Connect*, with no skip option. Done when it restarts and continues the connection by itself. (§10) after: Package the Windows client, Build the client window
-  Show a simple progress screen. Install per user without administrator rights. If GitHub cannot be reached within 5 seconds, try to connect anyway; the exact version check still applies.
-- Keep the client's previous version and restore it if the new one does not start correctly. Done when a deliberately broken build rolls back. after: Update the client
+- Package the Windows client with its libraries and add it to the release command. Done when a release carries it; if any build fails, publish nothing. Signing stays on the laptop.
+- Update the client before connecting, at launch and on *Connect*, with no skip. Done when it restarts and continues the connection itself. after: Package the Windows client, Build the client window
+  Follow the client rules in §10.
+- Keep the client's previous version and restore it if the new one fails to start. Done when a broken build rolls back. after: Update the client
 - Handle version mismatches. after: Update the client
-  Older client: update, then reconnect. Older host: show "Updating the host", ask it to update, and retry for up to 3 minutes. If the host failed or rolled back, show the reason and a *Try again* button. Only the version check and "update now" are allowed between mismatched versions, and only after the host key check.
-- Finish host updates: do not check during a session, check at once when a client with the host key asks, and report a rollback to the client.
-  A client request only means "check now" and can never supply a file, URL or version.
+  Follow §10. Between mismatched versions allow only the version check and "update now", after the host key check.
+- Finish host updates: no checks during a session, immediate check when a keyed client asks, rollback reported to the client (§10). A request never supplies a file, URL or version.
 - Update the owner's guide for client installs, including SmartScreen and Smart App Control. after: Package the Windows client
 
 ### Client window and menus
 
-- Build the client window with `egui` inside the SDL3 window: saved host, *Connect*, a place to enter the host key once, and Settings. `[design]`
-  Save the key in a file only that user can read; today the owner makes that file by hand. Settings has only quality (Low 8, Balanced 20, High 40 Mbps), volume, clipboard sync, start in immersive mode and update status. Store config as a readable file in the normal per-user folder.
-- Add a small session menu, shown when immersive mode is off: send Ctrl+Alt+Del, lock the host, desktop or game mouse, statistics, mute, and disconnect. `[design]` after: Build the client window
-- Make Ctrl+Alt+Del (`SendSAS`) and locking the host work from the session menu. after: Add a small session menu
-  The installer sets the Windows policy that lets services simulate Ctrl+Alt+Del, after telling the owner.
-- Add game mouse mode: relative motion with the pointer locked, switched only from the session menu and never automatically when the host cursor hides. after: Add a small session menu
-- Reconnect automatically after an unexpected disconnect: keep the last frame dimmed and retry until the owner cancels. Done when it survives a host restart.
+- Build the client window with `egui` in the SDL3 window: saved host, *Connect*, one-time host key entry and Settings. `[design]`
+  Keep the key in a file only that user can read (made by hand today). Settings: only quality (Low 8, Balanced 20, High 40 Mbps), volume, clipboard sync, start in immersive mode, update status (§9).
+- Add a small session menu when immersive mode is off: Ctrl+Alt+Del, lock host, desktop or game mouse, statistics, mute, disconnect. `[design]` after: Build the client window
+- Make Ctrl+Alt+Del (`SendSAS`) and host lock work from the menu; the installer sets the policy that allows it and tells the owner. after: Add a small session menu
+- Add game mouse mode: relative motion with locked pointer, switched only from the menu, never automatically when the host cursor hides. after: Add a small session menu
+- Reconnect automatically after an unexpected disconnect, last frame dimmed, until cancelled. Done when it survives a host restart.
 
 ### Host comfort
 
-- Keep the host awake, with its display on, while a client is connected.
-- Add the host tray icon with status, show key, make new key, open logs and stop service.
-  Showing or replacing the key needs administrator approval. A new key disconnects any client and shuts out every computer until it is entered there. Show clearly when someone is connected. Say why when Tailscale is not running.
-- Ask a second client with the key whether to take over, and disconnect the first with a clear message. Held keys are released on takeover.
+- Keep the host awake, display on, while a client is connected.
 
 ### Ubuntu client
 
-- Set up building on Ubuntu, and install what SDL3 and FFmpeg need, after the owner agrees. Done when the client builds and connects there.
-  WSL on the laptop has no Linux distribution; the other choice is the owner's Ubuntu computer.
+- Set up building on Ubuntu and, once the owner agrees, install what SDL3 and FFmpeg need. Done when the client builds and connects there. The laptop's WSL has no distribution; the other choice is the owner's Ubuntu computer.
 - Bring sound, clipboard and immersive mode to Ubuntu. after: Set up building on Ubuntu
-  Wayland may allow clipboard access only with focus, so also sync when the client gains focus. Explain it when GNOME refuses to inhibit shortcuts.
+  Wayland may allow clipboard access only with focus, so also sync on focus. Explain it when GNOME refuses to inhibit shortcuts.
 - Bring the file clipboard and screenshots to Ubuntu. after: Bring sound
-  Ubuntu's file manager takes only real files. Small files already work that way. Best guess for the rest: on paste, ask if needed, download to a temporary folder and hand over those paths. Check first that the file manager does not ask for them before the owner pastes. `(?)`
-- Add VA-API decoding, falling back to software. NVIDIA on Ubuntu may lack VA-API. after: Set up building on Ubuntu
-- Package the Ubuntu client as a self-contained folder in the user's home, with updates, built by GitHub Actions if the laptop cannot. Pin third-party actions to exact commits. after: Set up building on Ubuntu
+  Its file manager takes only real files, which small files already are. `(?)` For the rest, on paste, ask if needed, download to a temporary folder and hand over paths; first check it does not request them before the paste.
+- Add VA-API decoding with software fallback (NVIDIA may lack VA-API). after: Set up building on Ubuntu
+- Package the Ubuntu client as a self-contained folder in the user's home, with updates, built by GitHub Actions if the laptop cannot, third-party actions pinned to exact commits. after: Set up building on Ubuntu
 
 ### Relying on it with nobody at the host
 
-Until the restart test passes, WR-Connect must not be the owner's only way into the host.
+Until the restart test passes, WR-Connect must not be the owner's only way in.
 
-- Owner test, whenever they are at the host: restart it with the proof running, and remove the proof afterwards. The steps are in [docs/HOST.md](docs/HOST.md).
-  Already shown: the host updates itself, and the UAC prompt and lock screen work with hardware encoding. Done when an update check succeeded before sign-in after a restart, and the proof's result is clear for the login screen.
-- Let a host update replace the keeper, including its public keys, and restore the old keeper if the new one does not run. Done when the install test passes on the GitHub runner. `[alone]`
-  Designed in `crates/update/src/contract.rs`. Until it exists, a keeper fix or new signing keys need an installer run on the host.
-- Give the owner a short summary of the host's security design, and finish what is missing: every message between roles validated, and any role that dies back within 10 seconds, the service included. `[design]`
-- Finish following the login, lock and UAC screens, sign-in, sign-out and user switching. after: Give the owner a short summary
-- Extend the host installer to check Tailscale setup: *Run unattended* is on, and how to disable key expiry.
-- Write the owner's host setup guide covering the known risks in §13. after: Extend the host installer
-  Powered-off monitor (leave it on or use an HDMI dummy plug). BitLocker PIN, BIOS password and boot menu cannot be controlled; BitLocker may ask for a recovery key after firmware changes. The program cannot wake a sleeping or powered-off host: disable sleep on AC power and enable power-on after an outage in the BIOS. Check that the network connects before sign-in; Ethernet is preferred. Keep another way in until several real updates have succeeded.
+- Owner: run the 0.1.6+ installer once at the host (the keeper cannot update itself) so it checks for updates every minute, not every 15. Done when the next release is installed within about 2 minutes. keeper.log does not repeat a check that found nothing.
+- Owner test at the host: restart with the proof running, then remove it ([docs/HOST.md](docs/HOST.md)). Done when an update check succeeded before sign-in and the login screen result is clear.
+- Let a host update replace the keeper and its public keys, restoring the old one if the new fails. Done when the install test passes on the GitHub runner. `[alone]`
+  Design: `crates/update/src/contract.rs`. Until then these need an installer run.
+- Give the owner a short summary of the host's security design and finish gaps: validate every message between roles; any dead role, service included, returns within 10 s. `[design]`
+- Finish following login, lock and UAC screens, sign-in, sign-out and user switching. after: Give the owner a short summary
+- Extend the host installer to check Tailscale: *Run unattended* is on, and say how to disable key expiry.
+- Write the owner's host setup guide. Done when it covers every host risk in §13 and keeping another way in. after: Extend the host installer
 
 ### Heavy tests
 
-Put off by the owner on 2026-12-26. Do these last, or when they ask.
+Do last, or when the owner asks.
 
-- Add fuzz targets for every network parser in `crates/protocol`. Done when a short fuzz run finds no panic.
-- Add a CI workflow: host on Windows, client on Windows and Ubuntu, with formatting, lints and tests, plus one local script that runs the same checks.
-- Prove both updaters reject a bad signature, a bad hash and an older version, and that a broken release rolls back on each side.
+- Add one local script that runs the client's checks (format, lints, tests) on Windows and Ubuntu. No new GitHub workflow.
+- Prove both updaters reject a bad signature, bad hash and older version, and that a broken release rolls back on each side.
 - Full owner test, then stop.
-  15 minutes of use and 30 minutes of sound on each client OS with no crash, growing delay or stuck keys, including pulling the network cable while holding a key.
-  Keys and mouse: Right Ctrl, Right Alt/AltGr, Print Screen, Pause, numpad, arrow and media keys, both side buttons, both scroll directions, drags that leave the window, and display scaling.
-  Video: resolution change, HDR on and off, display sleep, a full-screen program in front on the host, and bad Wi-Fi.
-  With nobody touching the host: restart it from the client and sign in, lock and unlock it, approve a UAC prompt, control an administrator app, send Ctrl+Alt+Del, and reinstall through a remote session. Do the first restart while physically near the host.
-  Updates: one release updates the host and clients, and *Connect* needs no extra click, including with nobody signed in to the host.
+  Each client OS: 15 min of use and 30 of sound, no crash, growing delay or stuck keys, including pulling the network cable with a key held.
+  Input: Right Ctrl, Right Alt/AltGr, Print Screen, Pause, numpad, arrow and media keys, side buttons, both scroll directions, drags leaving the window, display scaling.
+  Video: resolution change, HDR on and off, display sleep, full-screen program in front on the host, bad Wi-Fi.
+  Hands off the host: restart it from the client and sign in, lock and unlock, approve UAC, control an admin app, send Ctrl+Alt+Del, reinstall remotely. Do the first restart while nearby.
+  Updates: one release updates host and clients with no extra click on *Connect*, even with nobody signed in.
+
+## Postponed, only when the owner asks
+
+- Ask a second client with the key whether to take over, and disconnect the first with a clear message, releasing held keys.
+- Add the host tray icon (§9): status, show key, new key, logs, stop service. Show or new key needs admin approval; a new key disconnects all clients. Show when someone is connected, and why when Tailscale is down.
+- Add fuzz targets for every network parser in `crates/protocol`. Done when a short run finds no panic.

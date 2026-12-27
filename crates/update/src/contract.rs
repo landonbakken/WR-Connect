@@ -107,9 +107,11 @@ pub const STOP_WITHIN: Duration = Duration::from_secs(10);
 /// Failed starts in a row before the keeper goes back to the previous version, if there is one.
 pub const MAX_FAILURES: u32 = 3;
 /// Time between update checks. There is also one when the service starts.
-pub const CHECK_EVERY: Duration = Duration::from_secs(15 * 60);
+pub const CHECK_EVERY: Duration = Duration::from_secs(60);
 /// Time until the next check after one that failed.
 pub const CHECK_RETRY: Duration = Duration::from_secs(60);
+/// Time until a version that could not be installed several times is downloaded again.
+pub const INSTALL_AGAIN: Duration = Duration::from_secs(15 * 60);
 /// An unbroken run of `BUSY` stops holding back updates after this, so a faulty host cannot
 /// block its own fix.
 pub const BUSY_LIMIT: Duration = Duration::from_secs(12 * 60 * 60);

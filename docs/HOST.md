@@ -2,44 +2,66 @@
 
 Commands are for PowerShell. "Laptop" is where you build and sign. "Host" is the PC that is hard to visit.
 
-**The one thing to remember:** whoever has a signing key, its passphrase and your GitHub account can run anything on the host with full rights. Any one of these alone is not enough. A virus on the laptop could get all three, so keep the laptop clean and locked.
+**Whoever has a signing key, its passphrase and your GitHub account can run anything on the host with full rights.** Keep the laptop clean and locked. Never put a `.key` file in the repo, in cloud storage or in a message.
 
-1. [Before anything](#1-before-anything)
-2. [Make the signing keys](#2-make-the-signing-keys)
-3. [First releases](#3-first-releases)
-4. [The visit](#4-the-visit)
-5. [After the visit](#5-after-the-visit)
-6. [What would still need a visit](#6-what-would-still-need-a-visit)
+## 1. Releases
 
-## 1. Before anything
-
-1. **Two-factor authentication.** On GitHub: your picture > **Settings** > **Password and authentication** > **Enable two-factor authentication**. Use an authenticator app, a passkey or a security key. Save the recovery codes somewhere other than the laptop. Do the same for the email account that can reset your GitHub password.
-2. **Immutable releases: turn this on** before the first release. In the repo: **Settings** > **Releases** > **Enable release immutability**. Nobody can then swap a published file or move its tag. It covers only releases published after you turn it on. The release command works with it, because it uploads to a draft first.
-3. **Keep the repo's name, your GitHub user name and the repo's public visibility.** The installed service looks only at `github.com/landonbakken/WR-Connect`. GitHub forwards a renamed repo only until somebody uses the old name. Nobody can install anything that way without your key, but updates would stop.
-4. **Smart App Control on the host.** Look in **Windows Security** > **App & browser control** > **Smart App Control settings**.
-   - **Off**, or not there: go on.
-   - **On** or **Evaluation**: stop. It can block these unsigned programs, now or later. Do not turn it off for this. Decide what to do before you plan the visit.
-5. **Keep your other remote access to the host.** WR-Connect's remote control is new, and it always needs a fallback.
-
-## 2. Make the signing keys
-
-Do this once, on the laptop. You need an empty USB stick, Git, Rust and the GitHub CLI. Sign in to the last one with `gh auth login`.
-
-1. Pick two passphrases, one per key. A normal password of **at least 8 characters** works, but use ones that you use nowhere else. Longer is safer: if a key file is stolen, a short one can be guessed.
-2. Save both in a password manager, or on paper kept away from the USB stick. Nobody can recover a forgotten passphrase.
-3. Plug in the USB stick. Open **PowerShell from the Start menu**, not a terminal inside another app, so that no other program sees what you type.
-4. Go to the repo folder and run:
+1. Commit on `main` and push. Under **Actions**, the newest **Host install test** must be green. It runs by itself only after installer, keeper or updater changes. You can start it there by hand.
+2. Run `cargo test -p wr-connect-client`, because `publish` leaves the client out.
+3. Raise `version` in the main `Cargo.toml`, in small steps (the host never goes back to a lower number). Then:
 
    ```powershell
-   cargo run -p wr-connect-release -- keys
+   cargo check
+   git add Cargo.toml Cargo.lock
+   git commit -m "Version X.Y.Z"
+   git push
+   cargo run -p wr-connect-release -- publish
    ```
 
-5. Type the main passphrase twice. Nothing shows while you type. Then give the folder for the backup key, such as `E:\`, and type the backup passphrase twice.
-   - Main key: `%USERPROFILE%\WR-Connect-signing\main.key`
-   - Backup key: `backup.key` on the stick
-   - A note that the stick "cannot limit who reads the file" is normal.
-6. Open `crates/update/src/keys.rs`. Put in the two **public** keys that the command printed, in place of the empty `main` and `backup`. They start with `RW` and are safe to publish.
-7. Commit and push:
+4. It lists the commits since the last release. Anyone can put your name on one, so check what each says. If one is not yours, press **Ctrl+C** and find out why.
+5. It asks for the passphrase twice. At **Your confirmation**, note the SHA-256 if you may install by hand, then type the version number.
+6. Wait for `is published, and its public download is correct.`
+
+`check` in place of `publish` does everything except signing and uploading. `verify` checks the newest release and changes nothing. Make releases only with this command, never on the GitHub website.
+
+The host installs a release by itself, with nobody signed in. It checks every minute. A host with an older keeper checks every 15 minutes until you run a newer installer on it once, because the keeper cannot update itself.
+
+| Message | What to do |
+|---|---|
+| `Nothing was published.` | Safe. Fix the reason given. |
+| `... public signing key is missing from this build.` | Put the public keys in `crates/update/src/keys.rs` (section 2). |
+| `main here and main on GitHub differ.` | Push. If GitHub has commits you did not make, stop and find out why. |
+| `IS PUBLISHED, but its public download is not checked yet.` | GitHub was slow. Run `verify` later. |
+| `was public for a moment and has been taken back.` | Use a new version number. |
+| `could not be taken back`, `NOT KNOWN` or `IS WRONG` | Do what it says at once. It prints the exact command. |
+
+**Version rule:** once `Tagging the source` has started, never use that number again, unless the message says `You can try again with the same version`. Leave the old tag alone.
+
+## 2. Keys and accounts
+
+The main key is `%USERPROFILE%\WR-Connect-signing\main.key`. The backup is `backup.key` on a USB stick, kept offline and away from the laptop.
+
+Keep two-factor authentication on for GitHub and its email account, with recovery codes off the laptop. Keep release immutability on (repo **Settings** > **Releases**). Do not rename the repo or your GitHub user, or make the repo private: the host looks only at `github.com/landonbakken/WR-Connect`.
+
+| What happened | What to do |
+|---|---|
+| Main key or its passphrase lost | Sign with the backup: `cargo run -p wr-connect-release -- publish --key E:\backup.key`. Then replace both keys at the next chance. |
+| Backup lost | Replace both keys at the next chance. |
+| Both lost | No update can ever be installed. Make new keys and install by hand. |
+| Laptop or a key stolen | From another device, change your GitHub password, sign out other sessions and revoke **GitHub CLI** and all tokens. Look for releases and commits that are not yours. Replace both keys soon: the host accepts the stolen one until then. |
+| Key stolen **and** GitHub used by somebody else | At once, through your other remote access, in an administrator PowerShell: `Set-Service WR-Connect -StartupType Disabled; Stop-Service WR-Connect`. If a release you did not make was installed, reinstall Windows. |
+| GitHub account lost for good | Updates stop. A new address needs a code change and an installer run on the host. |
+
+On a new laptop, install Git, Rust and the GitHub CLI, run `gh auth login`, and clone the repo.
+
+### Replace both keys
+
+The host holds its own copy of both public keys. **An update does not change them.**
+
+1. Rename the `WR-Connect-signing` folder, if any. Plug in an empty USB stick.
+2. Pick two new passphrases of **at least 8 characters**, used nowhere else. Save them away from the stick. Nobody can recover them.
+3. Open **PowerShell from the Start menu** (so no other program sees what you type), go to the repo and run `cargo run -p wr-connect-release -- keys`. Give a folder on the stick, such as `E:\`, for the backup.
+4. In `crates/update/src/keys.rs`, replace `main` and `backup` with the two **public** keys it printed. Commit and push. `git diff` must show only those two lines.
 
    ```powershell
    git diff
@@ -48,185 +70,69 @@ Do this once, on the laptop. You need an empty USB stick, Git, Rust and the GitH
    git push
    ```
 
-   `git diff` must show only those two lines.
-8. **Test the backup key**, with the stick still in:
+5. Run `cargo run -p wr-connect-release -- publish --key E:\backup.key`. At `The key and passphrase are right`, press **Ctrl+C**. Take the stick out.
+6. Raise the version and publish. The host refuses this release, which is expected. Install it there by hand (section 3).
+
+## 3. Install or repair the host
+
+For a first install, a repair, new keys or a newer keeper. First check that your other remote access works, and note the release's SHA-256. If **Smart App Control** (Windows Security > App & browser control) is **On** or **Evaluation**, stop. Do not turn it off for this.
+
+1. On the host, download `wr-connect-host.exe` from the newest release on the Releases page, not from *Actions* (those trust a test key).
+2. It must match the SHA-256 from the laptop, not one from the website:
 
    ```powershell
-   cargo run -p wr-connect-release -- publish --key E:\backup.key
+   (Get-FileHash "$env:USERPROFILE\Downloads\wr-connect-host.exe").Hash.ToLower()
    ```
 
-   When it says `The key and passphrase are right`, press **Ctrl+C**. Nothing was published.
-9. Take the stick out. Keep it offline, away from the laptop.
-
-Never put a `.key` file in the repo, in cloud storage or in a message.
-
-### If a key is lost or stolen
-
-The installed service holds its own copy of both public keys. **An ordinary update does not change them.** New keys reach the host only when you run a newer installer there. A way to do that by update is planned but not built.
-
-| What happened | What to do |
-|---|---|
-| Main key or its passphrase lost | Sign with the backup: `publish --key E:\backup.key`. Updates go on. You now have no spare, so replace both keys at the next chance. |
-| Backup lost | Updates go on. Replace both keys at the next chance. |
-| Both lost | No update can ever be installed. Make new keys and install by hand. |
-| Laptop or a key stolen | 1. From another device, change your GitHub password. 2. Sign out the other sessions, and revoke **GitHub CLI** and any tokens in GitHub's settings. 3. Look for releases and commits that are not yours. 4. Replace both keys soon, because the host accepts the stolen one until then. |
-| Key stolen **and** GitHub used by somebody else | Stop the service at once through your other remote access, in an administrator PowerShell: `Set-Service WR-Connect -StartupType Disabled; Stop-Service WR-Connect`. If a release you did not make was already installed, treat the host as taken over and reinstall Windows. |
-
-**To replace both keys:** rename the `WR-Connect-signing` folder, do section 2 again with a new stick, raise the version and publish. The host will refuse that release, which is expected. Install that newest release on the host yourself, as in section 4, steps 1 to 4. That puts in the new keys and turns the service on again.
-
-## 3. First releases
-
-Everything must be committed on `main` and pushed.
-
-**Before each release,** make sure every commit is yours. Somebody in your GitHub account could add one, and you would sign it. `check` and `publish` list the commits since the last release, before they ask for a passphrase. If one is not yours, press **Ctrl+C** and find out why. Anyone can put your name on a commit, so check what each one says too.
-
-The first release has nothing to compare with, so look yourself:
-
-```powershell
-git log --format="%h %an: %s"
-```
-
-On GitHub, under **Actions**, the newest **Host install test** must be green.
-
-### Publish 0.1.0
-
-1. Try everything except signing and uploading:
-
-   ```powershell
-   cargo run -p wr-connect-release -- check
-   ```
-
-   It must end with `Everything a release needs is in order.`
-2. Publish:
-
-   ```powershell
-   cargo run -p wr-connect-release -- publish
-   ```
-
-   It asks for the passphrase twice: near the start, then after the tests and builds to sign.
-3. At **Your confirmation**, **write down the SHA-256 of the host program**, or take a photo. You need it at the visit. Then type `0.1.0`.
-4. Wait for `WR-Connect 0.1.0 is published, and its public download is correct.`
-
-### Publish 0.1.1
-
-This is the update that the host will install by itself.
-
-1. In the main `Cargo.toml`, change `version = "0.1.0"` to `version = "0.1.1"`.
-2. Run `cargo check`. It updates `Cargo.lock`.
-3. Commit both and push:
-
-   ```powershell
-   git add Cargo.toml Cargo.lock
-   git commit -m "Version 0.1.1"
-   git push
-   ```
-
-4. Run `publish` again, as above.
-5. You can check the newest release at any time. This changes nothing:
-
-   ```powershell
-   cargo run -p wr-connect-release -- verify
-   ```
-
-### What the messages mean
-
-| Message | Meaning |
-|---|---|
-| `Nothing was published.` | Safe. Fix the reason given and look at the version rule below. |
-| `... public signing key is missing from this build.` | Section 2, steps 6 and 7, is not done. |
-| `main here and main on GitHub differ.` | Push. If GitHub has commits you did not make, stop and find out why. |
-| `IS PUBLISHED, but its public download is not checked yet.` | GitHub was slow. Run `verify` later. |
-| `was public for a moment and has been taken back.` | The download was wrong. Use a new version number. |
-| `could not be taken back`, `NOT KNOWN` or `IS WRONG` | Do what it says at once. It prints the exact command. |
-
-**Version rule:** once the step `Tagging the source` has started, never use that number again, unless the message says `You can try again with the same version`. Go to the next number and leave the old tag alone. If it stopped before that step, the same number is fine.
-
-Raise versions in small steps. The host never goes back to a lower number, so a typing mistake such as 100.0.0 stays. Make releases only with this command, never on the GitHub website.
-
-## 4. The visit
-
-Plan **about an hour**. Print this section or have it on your phone, with the **SHA-256 of 0.1.0**.
-
-**Stop and leave the PC as it was** if Smart App Control is On or in Evaluation, if the SHA-256 differs, or if your other remote access does not work.
-
-### Install
-
-- [ ] **1. Download 0.1.0.** On the host, open `github.com/landonbakken/WR-Connect/releases/tag/v0.1.0` and download **`wr-connect-host.exe`**. Take it only from the Releases page. Files under *Actions* are test programs that trust a public key. If the browser warns that the file is not commonly downloaded, choose **Keep**.
-- [ ] **2. Check that it is genuine.** In PowerShell:
-
-  ```powershell
-  (Get-FileHash "$env:USERPROFILE\Downloads\wr-connect-host.exe").Hash.ToLower()
-  ```
-
-  It must equal the SHA-256 you wrote down on the laptop. Do not compare with a number from the website: whoever changed the file could change that too.
-- [ ] **3. Start it.** Double-click it. At **Windows protected your PC**, choose **More info** > **Run anyway**. That is expected, because it has no paid certificate.
-- [ ] **4. Install.** Type `1` and Enter, then **Yes** for administrator rights. A new window opens. It must end with `WR-Connect 0.1.0 is installed, and its service is running.` This takes up to two minutes.
-
-### Watch it update
-
-- [ ] **5. Status.** In the same window, type `2`. It must say `The service is installed and running.`
-- [ ] **6. Wait for 0.1.1.** The first check starts within seconds, and the download is only a few MB, so expect it **within about two minutes**. Repeat Status until it shows `"current": "0.1.1"`.
-- [ ] **7. Wait 5 more minutes,** until Status shows `"proven": "0.1.1"`. Both versions stay in the list, so that it can go back.
-
-"This program: WR-Connect host 0.1.0" does not change. That is the file you downloaded.
-
-### Run the proof (about 15 minutes)
-
-- [ ] **8. Start it.** Close anything private and turn the monitor on. Type `3`. **Take a photo of the steps it shows**, because signing out closes the window. Then type `y`.
-- [ ] **9. Do the steps in your photo.** They are the same as in [proof/README.md](../proof/README.md), which has more help. Skip its steps for copying and for the terminal. The menu does those.
-- [ ] **10. At the restart:** sign out first, then choose **Restart** on the login screen, not Shut down. When the login screen is back, press Space once, then touch nothing for **3 minutes** (the photo says 2; the extra one gives slow Wi-Fi time). **Note the time when you sign in.**
-
-### Check that it updates before sign-in
-
-- [ ] **11. Read the log.** Right-click Start > **Terminal (Admin)**:
-
-  ```powershell
-  Get-Content "C:\ProgramData\WR-Connect\logs\keeper.log" -Tail 30
-  ```
-
-  After the last `keeper 0.1.0 started`, look for these, **with a time before you signed in**:
-
-  ```text
-  Version 0.1.1 is ready.
-  No update to install. Version 0.1.1 is not newer than the installed version 0.1.1.
-  ```
-
-  An `update check failed` line first is fine if the second line still came before sign-in. The keeper is the service itself. It stays at 0.1.0, because updates replace only the host program.
-
-### Finish
-
-- [ ] **12. Get the results.** Start `wr-connect-host.exe` again and type `4`. Read the `RESULT` line, then type `y` to copy `report.txt` and `log.txt` to the desktop. Take both with you. To see the pictures too, use step 9 of [proof/README.md](../proof/README.md).
-- [ ] **13. Remove the proof.** Type `5`. It keeps its pictures, which can show private things. When you have what you need, delete the folder `C:\ProgramData\WR-Connect Proof`.
-- [ ] **14. PC settings.**
-  - Settings > System > Power: never sleep when plugged in.
-  - BIOS: turn on again after a power cut. It is often called *Restore on AC power loss*.
-  - Network: use a cable if you can. Wi-Fi must connect before anyone signs in, which step 11 shows.
-- [ ] **15. Final Status.** `The service is installed and running.` and `"current": "0.1.1"`. Test your other remote access once more before you leave.
-
-### If something goes wrong
+3. Double-click it. At **Windows protected your PC**, choose **More info** > **Run anyway**.
+4. Type `1` and Enter, then **Yes**. It must end with `is installed, and its service is running.`
+5. Set the PC never to sleep when plugged in, and to turn on after a power cut (BIOS). Use a network cable if you can.
 
 | What you see | What to do |
 |---|---|
-| Windows blocks the program with no **Run anyway** | Stop. Smart App Control or antivirus did it. Do not turn them off. Note the message. |
-| A question about Smart App Control, `Install anyway?` | Type `n`. Stop. |
-| `was installed, but its service is NOT running` | Wait a minute and check Status. Then install once more. If it still fails, copy the log, uninstall and stop. |
-| `is still running. Close other WR-Connect windows` | Close them, or restart the PC, then install again. |
-| Still on 0.1.0 after 5 minutes | Read the log as in step 11. The next rows explain it. |
-| `The update server could not be reached` | Check the internet connection. It tries again every minute. |
-| `could not prove who it is` | Set the PC's clock. If that is right, a network filter or antivirus is reading secure traffic. |
-| `answered with error 404` | The release is missing or not public. Run `verify` on the laptop. |
-| `not signed with either of this program's signing keys` | Stop and uninstall. The keys in 0.1.0 are not the ones you sign with. |
-| `Version 0.1.1 failed: ...` | It returns to 0.1.0 by itself after 3 failures. Copy the log. You can leave 0.1.0 installed, because a fixed 0.1.2 can still arrive. |
-| Updates work after sign-in, but not before | The network needs a sign-in. Use a cable, or save the Wi-Fi for all users, then restart and look again. **Do not leave it like this.** |
-| The proof shows `PROBLEM`, `NOT VERIFIED` or software encoding | Not a reason to stop. Take the report and log with you. |
+| Windows blocks it with no **Run anyway**, or asks `Install anyway?` | Stop. Do not turn protection off. |
+| `its service is NOT running` | Wait a minute, check Status (`2`), then install again. If it still fails, copy the log and uninstall. |
+| `is still running. Close other WR-Connect windows` | Close them or restart the PC, then install again. |
+| `The update server could not be reached` | Check the internet connection. It retries every minute. |
+| `could not prove who it is` | Set the PC's clock. If it is right, a network filter or antivirus is reading secure traffic. |
+| `answered with error 404` | The release is missing or not public. Run `verify`. |
+| `not signed with either of this program's signing keys` | Install the newest release by hand. If it still says this, uninstall. |
+| `Version X.Y.Z failed: ...` | After 3 failures it goes back by itself. Copy the log and publish a fix. |
 
-If you give up, type `6` to uninstall. The PC is then as before, apart from the proof's results and the downloaded file.
+## 4. Restart and login-screen test
 
-## 5. After the visit
+**Until this passes, do not let WR-Connect be your only way into the host.** Sit at the host, with about 15 minutes.
 
-**Publish an update:** the same steps as for 0.1.1, with the next number. The host checks every 15 minutes and needs nobody signed in.
+1. Close private things and turn the monitor on. Start `wr-connect-host.exe`, type `3`, **take a photo of the steps** (signing out closes the window), then type `y`.
+2. Do the steps in the photo. [proof/README.md](../proof/README.md) has more help. Skip its copying and terminal steps.
+3. At the restart, sign out first, then choose **Restart** on the login screen. When it is back, press Space once and wait **3 minutes**. **Note the time when you sign in.**
+4. In **Terminal (Admin)**:
 
-**Test one rollback on purpose,** while your other remote access works:
+   ```powershell
+   Get-Content "C:\ProgramData\WR-Connect\logs\keeper.log" -Tail 30
+   ```
+
+5. After the last `keeper ... started`, `No update to install.` must have **a time before you signed in**. If updates work only after sign-in, the network needs a sign-in: use a cable, or save the Wi-Fi for all users, and test again.
+6. Start the program again, type `4`, read the `RESULT` line and type `y` to copy `report.txt` and `log.txt` to the desktop. Take both with you.
+7. Type `5` to remove the proof. Then delete `C:\ProgramData\WR-Connect Proof`: its pictures can show private things.
+
+## 5. Running the host
+
+**Restart, do not shut down:** with Fast Startup, *Shut down* does not start the service afresh.
+
+**Logs** (administrator) are in `C:\ProgramData\WR-Connect\logs`: `keeper.log` for updates, `host.log` for connections. If missing or old, look in `C:\Program Files\WR-Connect\data\logs`. Service failures are in Event Viewer > Application, source `WR-Connect`.
+
+**The host key controls the whole PC** for anyone who can reach the host. Treat it like the administrator password. Choose **Show the host key** in the program and type the 72 digits into each client. Do not send or photograph it. **If it may have leaked,** or the host says this installation did not make it: delete `C:\ProgramData\WR-Connect\host.key` as administrator, restart, and enter the new key on each client.
+
+**Who can connect:** your computers in Tailscale. To allow the local network too, make `C:\ProgramData\WR-Connect\host.json` as administrator containing `{"lan": true}`. A `"port"` can be there too (default 47850).
+
+**Try the host without installing,** for a client on the same PC (add `--input` to allow keyboard and mouse):
+
+```powershell
+cargo run -p wr-connect-host -- console target\console
+```
+
+**Rollback drill,** while your other remote access works:
 
 1. In `crates/host/src/win/roles.rs`, add this as the first lines inside `pub fn main() -> u8 {`:
 
@@ -236,60 +142,20 @@ If you give up, type `6` to uninstall. The PC is then as before, apart from the 
        }
    ```
 
-   The host then ends as soon as the service starts it. The release command's own checks still pass.
-2. Raise the version to the next number, commit all of it, push and publish. The install test on GitHub will fail this time, which is expected.
-3. Within about 15 minutes, the host's log shows `Installed version` with that number, three failures, and `Switching to version` with the version before it. The last part takes about a minute.
-4. Take the three lines out, raise the version to the next number again and publish. The host installs it, because it is newer than the one that failed.
+2. Raise the version, commit all, push and publish. If the GitHub install test runs, it fails, as expected.
+3. Within a few minutes (about 15 with an older keeper), `keeper.log` shows `Installed version`, three failures, and `Switching to version` with the previous one.
+4. Remove the three lines, raise the version again and publish.
 
-**Restart, do not shut down.** With Windows' Fast Startup, *Shut down* does not start the service afresh. *Restart* does.
-
-**Logs** need an administrator:
-
-- `C:\ProgramData\WR-Connect\logs\keeper.log`, and `keeper.old.log` for older lines
-- `host.log` and `host.old.log` in the same folder: when a computer connected and left, how the video was, and what went wrong. If nobody can connect, look here first. `The user helper works.` comes only after somebody signs in. That part is for sound and the clipboard, and everything else works without it
-- If they are missing or old, look in `C:\Program Files\WR-Connect\data\logs`. The service uses that folder when it cannot trust the normal one.
-- If the service itself fails: Event Viewer > Windows Logs > Application, source `WR-Connect`
-
-**The host key** is what lets your other computers in. **Anyone who has it and can reach the host over the network controls the whole PC**, also when nobody is signed in. Treat it like the PC's administrator password:
-
-1. On the host, start the newest `wr-connect-host.exe` and choose **Show the host key**. It needs administrator rights.
-2. Type or paste the 72 digits into WR-Connect on each computer that may control the host. Mistakes are noticed. Then close the window.
-3. Do not send the key in a message or keep a photo of it. You can always show it again.
-
-- **If somebody else may have it:** delete `C:\ProgramData\WR-Connect\host.key` as an administrator, restart the PC, show the new key and enter it on each computer again. The old one then opens nothing.
-- **If it says that this installation did not make the key,** somebody put that file there. Do the same.
-- Uninstalling deletes the key. Repairing and updating keep it.
-
-**Who can connect.** Normally only your computers in Tailscale. To let computers in the same network connect without it, make the file `C:\ProgramData\WR-Connect\host.json` as an administrator with this in it:
-
-```json
-{"lan": true}
-```
-
-A `"port"` can be there too. Without one it is 47850. The host notices a change within seconds, and corrects its firewall rule itself.
-
-**Try the host without installing it,** on a PC with a monitor, for a client on that same PC:
-
-```powershell
-cargo run -p wr-connect-host -- console target\console
-```
-
-The key is in `host.key` in that folder. The client's keyboard and mouse do nothing, because they would come back to the client. Add `--input` to let them. Ctrl+C ends it.
-
-**Repair:** download the **newest** release on the host, start it and choose `1`. It replaces damaged files and turns the service back on. An older file also works, but it puts back the older service and signing keys. The host program then updates itself again. The service does not.
-
-**Uninstall:** start the newest downloaded copy, not the one in `C:\Program Files`, and choose `6`. It removes the service, the programs, the settings, the host key, the logs and the firewall rule. The 0.1.0 program does not know the firewall rule and leaves it there.
+**Uninstall:** start the newest downloaded copy, not the one in `C:\Program Files`, and choose `6`. It also removes the host key, settings and logs.
 
 ## 6. What would still need a visit
 
 Or other remote access that can answer a UAC prompt:
 
-- The service itself (the keeper) is broken or needs a fix. Updates replace only the host program until that part is built.
-- Both signing keys are lost, or a key must be replaced.
-- The repo or your GitHub user name changed and the old address no longer works.
-- Smart App Control or antivirus starts to block the programs.
-- The PC is off, asleep, without network, or stuck before Windows starts, such as at a BitLocker or BIOS prompt.
-- Windows itself is broken, or its disk is full or failing.
+- The keeper is broken, or keys must be replaced.
+- The repo address changed.
+- Smart App Control or antivirus blocks the programs.
+- The PC is off, asleep, offline, stuck before Windows starts, or Windows or its disk is broken.
 - Both installed versions fail **and** no fixed release can be downloaded.
 
-A release that works well enough to stay running for 5 minutes, but does its job badly, is **not** rolled back. Fix that with a newer release.
+A release that stays running for 5 minutes but works badly is **not** rolled back. Publish a newer one.

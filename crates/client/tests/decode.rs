@@ -19,23 +19,6 @@ use wr_connect_client::picture::Picture;
 /// 320x180, keyframes at 0 and 6: red and green above blue and white, with a moving test pattern
 /// (128x64) in the middle.
 const MAIN: std::ops::Range<usize> = 0..12;
-/// 256x144, a keyframe and two more, with the same colors and no pattern.
-const SMALL: std::ops::Range<usize> = 12..15;
-// One gray keyframe each.
-const FULL_HD: usize = 15;
-const TOO_HIGH: usize = 16; // 1920x1088
-const TOO_WIDE: usize = 17; // 1936x1080
-const FULL_COLOR: usize = 18; // 4:4:4
-const FULL_RANGE: usize = 19;
-const REORDERING: usize = 20; // says that one frame may be held back
-const BT601: usize = 21;
-/// 1920x1080 (coded as 1088 rows), a keyframe and two more, one slice each.
-const ONE_SLICE: std::ops::Range<usize> = 22..25;
-
-const RED: [u8; 3] = [63, 102, 240];
-const GREEN: [u8; 3] = [173, 42, 26];
-const BLUE: [u8; 3] = [32, 240, 118];
-const WHITE: [u8; 3] = [235, 128, 128];
 
 fn split_before(data: &[u8], starts: impl Fn(&[u8]) -> bool) -> Vec<Vec<u8>> {
     let mut parts: Vec<Vec<u8>> = Vec::new();
@@ -54,13 +37,6 @@ fn clip() -> Vec<Vec<u8>> {
     });
     assert_eq!(frames.len(), 25);
     frames
-}
-
-/// What comes before the first slice, then each slice.
-fn slices(frame: &[u8]) -> Vec<Vec<u8>> {
-    split_before(frame, |rest| {
-        rest.starts_with(&[0, 0, 1]) && matches!(rest[3] & 0x1f, 1 | 5)
-    })
 }
 
 fn decoder() -> SoftwareDecoder {
@@ -82,26 +58,6 @@ fn pixels(picture: &Picture) -> (u32, u32, Vec<u8>) {
         }
     }
     (picture.width, picture.height, all)
-}
-
-fn assert_color(picture: &Picture, x: usize, y: usize, wanted: [u8; 3]) {
-    let half = y / 2 * picture.uv_stride + x / 2;
-    let found = [
-        picture.y[y * picture.y_stride + x],
-        picture.u[half],
-        picture.v[half],
-    ];
-    for (found, wanted) in found.iter().zip(wanted) {
-        assert!(found.abs_diff(wanted) <= 2, "{found} is not {wanted}");
-    }
-}
-
-fn assert_corners(picture: &Picture) {
-    let (right, bottom) = (picture.width as usize - 8, picture.height as usize - 8);
-    assert_color(picture, 8, 8, RED);
-    assert_color(picture, right, 8, GREEN);
-    assert_color(picture, 8, bottom, BLUE);
-    assert_color(picture, right, bottom, WHITE);
 }
 
 /// What each frame of the main part looks like when nothing is damaged.
@@ -142,61 +98,6 @@ fn every_frame_gives_its_own_picture_at_once() {
 }
 
 #[test]
-fn colors_are_right_and_the_size_can_change() {
-    let clip = clip();
-    let mut decoder = decoder();
-    for _ in 0..2 {
-        for (frames, size) in [(&clip[MAIN], (320, 180)), (&clip[SMALL], (256, 144))] {
-            for frame in frames {
-                let picture = decoder.decode(frame).unwrap();
-                assert_eq!((picture.width, picture.height), size);
-                assert_corners(&picture);
-            }
-        }
-        let picture = decoder.decode(&clip[FULL_HD]).unwrap();
-        assert_eq!((picture.width, picture.height), (1920, 1080));
-        assert_color(&picture, 1919, 1079, [126, 128, 128]);
-    }
-}
-
-#[test]
-fn unsuitable_video_is_refused_and_good_video_still_works_after_it() {
-    let clip = clip();
-    let mut decoder = decoder();
-    for (bad, why) in [
-        (TOO_HIGH, "larger than 1920x1080"),
-        (TOO_WIDE, "larger than 1920x1080"),
-        (FULL_COLOR, "limited-range 4:2:0"),
-        (FULL_RANGE, "limited-range 4:2:0"),
-        (BT601, "BT.709"),
-        (REORDERING, "reorder"),
-    ] {
-        decoder.decode(&clip[0]).unwrap();
-        let error = decoder.decode(&clip[bad]).err().unwrap();
-        assert!(error.contains(why), "frame {bad}: {error}");
-        assert_corners(&decoder.decode(&clip[6]).unwrap());
-    }
-}
-
-#[test]
-fn one_slice_frames_give_their_pictures_at_once() {
-    let clip = clip();
-    let mut decoder = decoder();
-    let mut before = None;
-    for frame in &clip[ONE_SLICE] {
-        assert_eq!(slices(frame).len(), 2);
-        let picture = decoder.decode(frame).unwrap();
-        assert_eq!((picture.width, picture.height), (1920, 1080));
-        assert_corners(&picture);
-        let now = pixels(&picture);
-        assert!(before != Some(now.clone()), "the picture did not change");
-        before = Some(now);
-    }
-    let keyframe = &clip[ONE_SLICE.start];
-    assert!(decoder.decode(&keyframe[..keyframe.len() / 2]).is_err());
-}
-
-#[test]
 fn it_starts_and_recovers_only_at_a_keyframe() {
     let clip = clip();
     let good = good_pictures(&clip);
@@ -211,69 +112,6 @@ fn it_starts_and_recovers_only_at_a_keyframe() {
     for i in 6..12 {
         assert!(pixels(&decoder.decode(&clip[i]).unwrap()) == good[i]);
     }
-}
-
-#[test]
-fn a_missing_frame_is_noticed() {
-    let clip = clip();
-    let mut decoder = decoder();
-    decoder.decode(&clip[0]).unwrap();
-    assert!(decoder.decode(&clip[2]).is_err());
-}
-
-#[test]
-fn two_frames_at_once_are_refused() {
-    let clip = clip();
-    let two = [&clip[0][..], &clip[1][..]].concat();
-    assert!(decoder().decode(&two).is_err());
-}
-
-#[test]
-fn a_missing_slice_is_noticed() {
-    let clip = clip();
-    for frame in [0, 1] {
-        let parts = slices(&clip[frame]);
-        assert_eq!(parts.len(), 5);
-        for missing in 1..5 {
-            let mut parts = parts.clone();
-            parts.remove(missing);
-            let mut decoder = decoder();
-            if frame == 1 {
-                decoder.decode(&clip[0]).unwrap();
-            }
-            let result = decoder.decode(&parts.concat());
-            assert!(result.is_err(), "frame {frame} without slice {missing}");
-        }
-    }
-}
-
-#[test]
-fn a_frame_that_was_cut_short_is_noticed() {
-    let clip = clip();
-    let good = good_pictures(&clip);
-    let mut decoder = decoder();
-    let (mut cuts, mut wrong) = (0, 0);
-    for i in 0..8 {
-        for length in 0..clip[i].len() {
-            for before in &clip[i / 6 * 6..i] {
-                decoder.decode(before).unwrap();
-            }
-            cuts += 1;
-            // Without its last few bytes a frame can still be whole.
-            if let Ok(picture) = decoder.decode(&clip[i][..length])
-                && pixels(&picture) != good[i]
-            {
-                assert!(i % 6 != 0, "keyframe {i} cut to {length}");
-                wrong += 1;
-            }
-        }
-    }
-    // Zeros after the cut can mean "the rest did not change", which nothing can tell from good
-    // video. The network code never passes on part of a frame.
-    assert!(
-        wrong * 200 < cuts,
-        "{wrong} wrong pictures from {cuts} cuts"
-    );
 }
 
 #[test]

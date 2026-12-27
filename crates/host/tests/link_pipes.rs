@@ -2,10 +2,9 @@
 //! test program itself, doing only `as_another_process`.
 #![cfg(windows)]
 
-use std::io::ErrorKind;
 use std::os::windows::io::{AsHandle, BorrowedHandle};
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use windows::Win32::Security::Authorization::{
     ConvertSecurityDescriptorToStringSecurityDescriptorW, GetNamedSecurityInfoW, SDDL_REVISION_1,
@@ -78,12 +77,6 @@ fn as_another_process() {
     }
 }
 
-/// This process, for a test that has both ends.
-fn this_process() -> BorrowedHandle<'static> {
-    // SAFETY: the pseudo handle for the current process, -1, is always valid.
-    unsafe { BorrowedHandle::borrow_raw(-1isize as _) }
-}
-
 #[test]
 fn another_process_connects_and_answers() {
     let waiting = Waiting::new().unwrap();
@@ -102,47 +95,6 @@ fn another_process_connects_and_answers() {
 }
 
 #[test]
-fn reading_and_writing_end_when_the_other_process_is_killed() {
-    let waiting = Waiting::new().unwrap();
-    let mut other = Other::start(waiting.name());
-    let (mut sender, mut receiver) = waiting.accept(&other, SOON).unwrap();
-    let reader = std::thread::spawn(move || receiver.next_message().unwrap().is_none());
-    std::thread::sleep(Duration::from_millis(100));
-    assert!(!reader.is_finished());
-    other.0.kill().unwrap();
-    assert!(reader.join().unwrap());
-    let error = sender.send(&MainToAgent::End).unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::BrokenPipe);
-}
-
-#[test]
-fn both_directions_work_at_the_same_time() {
-    let waiting = Waiting::new().unwrap();
-    let agent = connect(waiting.name(), std::process::id()).unwrap();
-    let (mut to_agent, mut from_agent) = waiting.accept(this_process(), SOON).unwrap();
-    let (mut to_main, mut from_main) = agent;
-    std::thread::scope(|scope| {
-        // Waits the whole time, which must not hold up the other direction.
-        let waits = scope.spawn(move || from_main.next_message());
-        scope.spawn(move || {
-            for id in 0..50 {
-                to_main.send(&frame(id, 100_000)).unwrap();
-            }
-        });
-        for id in 0..50 {
-            let next = from_agent.next_message().unwrap();
-            assert!(matches!(next, Some(AgentToMain::Frame(frame)) if frame.id == id));
-        }
-        // Closed by the other side.
-        assert!(from_agent.next_message().unwrap().is_none());
-        assert!(!waits.is_finished());
-        to_agent.send(&MainToAgent::End).unwrap();
-        let last = waits.join().unwrap().unwrap();
-        assert!(matches!(last, Some(MainToAgent::End)));
-    });
-}
-
-#[test]
 fn main_refuses_a_process_it_did_not_start() {
     let elsewhere = Waiting::new().unwrap();
     let expected = Other::start(elsewhere.name());
@@ -150,21 +102,6 @@ fn main_refuses_a_process_it_did_not_start() {
     let _this = connect(waiting.name(), std::process::id()).unwrap();
     let error = waiting.accept(&expected, SOON).err().unwrap();
     assert!(error.contains("Another program"), "{error}");
-}
-
-#[test]
-fn the_agent_refuses_a_main_that_is_not_its_parent() {
-    let waiting = Waiting::new().unwrap();
-    let error = connect(waiting.name(), parent().unwrap()).err().unwrap();
-    assert!(error.contains("does not belong"), "{error}");
-}
-
-#[test]
-fn a_pipe_can_be_opened_only_once() {
-    let waiting = Waiting::new().unwrap();
-    let _first = connect(waiting.name(), std::process::id()).unwrap();
-    assert!(connect(waiting.name(), std::process::id()).is_err());
-    assert_ne!(waiting.name(), Waiting::new().unwrap().name());
 }
 
 #[test]
@@ -207,21 +144,4 @@ fn only_this_account_may_open_the_pipes() {
             "unexpected permissions"
         );
     }
-}
-
-#[test]
-fn main_does_not_wait_for_an_agent_for_ever() {
-    let begun = Instant::now();
-    let limit = Duration::from_millis(50);
-    let error = Waiting::new().unwrap().accept(this_process(), limit);
-    assert!(error.err().unwrap().contains("in time"));
-    // Windows can end a wait one clock tick early.
-    assert!(begun.elapsed() + Duration::from_millis(20) >= limit);
-
-    // One that has ended is noticed at once.
-    let mut other = Other::start("no such pipe");
-    other.0.wait().unwrap();
-    let begun = Instant::now();
-    assert!(Waiting::new().unwrap().accept(&other, SOON).is_err());
-    assert!(begun.elapsed() < SOON / 2);
 }

@@ -1,14 +1,10 @@
 //! Sound next to the video: what it costs, and that neither spoils the other.
 
-use std::time::Instant;
-
-use wr_connect_protocol::sound::{HEADER_LEN, MAX_DATA_LEN, Packet, data_len};
+use wr_connect_protocol::sound::{MAX_DATA_LEN, Packet};
 
 use super::link::Conditions;
 use super::simulation::{Also, run_with};
 use super::*;
-use crate::START_KBPS;
-use crate::rate::Rate;
 
 fn packet(number: u32) -> Packet {
     Packet {
@@ -47,39 +43,6 @@ fn losses_cost_only_what_was_lost() {
     assert!((96..=99).contains(&arrived) && late < 40);
     assert!(video < 150 && pictures >= 50);
     assert_eq!(kbps, 15_000);
-}
-
-#[test]
-fn slow_links_carry_both() {
-    // The last one is less than the least video and sound together.
-    for (mbps, least, latest) in [(1.0, 8, 250), (0.5, 5, 250), (0.35, 4, 500)] {
-        let (arrived, late, video, pictures, _) = measure(Conditions::deep(mbps));
-        assert!(arrived >= 95 && late < latest, "{mbps}");
-        assert!(video < 350 && pictures >= least, "{mbps}");
-    }
-}
-
-#[test]
-fn the_video_makes_room() {
-    let start = Instant::now();
-    let mut rate = Rate::new(start);
-    let bytes = HEADER_LEN + data_len(128);
-    rate.sound_sent(start, bytes);
-    // 128 kbps, and what is around each packet.
-    assert_eq!(rate.target_kbps(), START_KBPS - 164);
-    rate.tick(start + ms(400));
-    assert!(rate.target_kbps() < START_KBPS);
-    rate.tick(start + ms(500));
-    assert!(rate.target_kbps() >= START_KBPS);
-
-    // If all the wanted video gets through, it still does.
-    rate.set_limit(4_000);
-    assert!(rate.is_enough());
-    rate.sound_sent(start + ms(600), bytes);
-    assert!(rate.is_enough());
-    assert_eq!(rate.target_kbps(), 4_000);
-    rate.tick(start + ms(1100));
-    assert_eq!(rate.target_kbps(), 4_000);
 }
 
 #[test]

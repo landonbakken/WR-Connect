@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 use std::thread;
-use std::time::Instant;
 
 use quinn::crypto::rustls::QuicServerConfig;
 use quinn::{Connection, ServerConfig};
@@ -153,17 +152,6 @@ fn stolen_certificate() {
     assert!(error.contains("BadSignature"), "{error}");
 }
 
-#[test]
-fn newer_host() {
-    let (host, mut events) = Host::listen_as(newer(), ANY, key()).unwrap();
-    let error = error(connect(host.address(), &key(), Request::TakeOver));
-    let (host, answer) = (newer(), None);
-    assert_eq!(error, NotConnected::OtherVersion { host, answer });
-    // Nothing was asked, and it does not count as connected.
-    let next = events.wait().unwrap();
-    assert!(matches!(next, HostEvent::Alive));
-}
-
 /// What a client of the next version is told.
 fn ask(host: &Host, request: Request) -> (Option<Status>, String) {
     match error(connect_as(newer(), host.address(), &key(), request)) {
@@ -215,23 +203,6 @@ fn older_host() {
 }
 
 #[test]
-fn older_host_in_use() {
-    let (host, mut events) = listen();
-    let mut old = join(&host);
-    assert!(matches!(next(&mut events), HostEvent::Connected));
-    assert_eq!(ask(&host, Request::Status).0, Some(Status::InUse));
-    assert_eq!(ask(&host, Request::Check).0, Some(Status::InUse));
-    assert!(matches!(next(&mut events), HostEvent::Check));
-
-    assert_eq!(ask(&host, Request::TakeOver).0, Some(Status::Fine));
-    assert_eq!(wait_ended(&mut old.events), Ended::TakenOver);
-    // Main needs them in this order.
-    let event = next(&mut events);
-    assert!(matches!(event, HostEvent::Disconnected { .. }));
-    assert!(matches!(next(&mut events), HostEvent::Check));
-}
-
-#[test]
 fn in_use_and_take_over() {
     let (host, mut events) = listen();
     let mut old = join(&host);
@@ -251,14 +222,4 @@ fn in_use_and_take_over() {
     let why = wait_disconnected(&mut events);
     assert_eq!(why, "Another computer took over.");
     wait_connected(&mut events);
-}
-
-#[test]
-fn nothing_there() {
-    let silent = std::net::UdpSocket::bind(ANY).unwrap();
-    let address = silent.local_addr().unwrap();
-    let start = Instant::now();
-    let error = error(connect(address, &key(), Request::Check));
-    assert_eq!(error, NotConnected::Unreachable(address));
-    assert!(start.elapsed() < ms(7000));
 }

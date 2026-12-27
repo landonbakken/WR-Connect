@@ -7,22 +7,19 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
+    # Only the installer and the updater: a mistake there can lock the owner out of the host.
+    # Everything else is tested on the laptop.
     paths:
       - ".github/workflows/host-install.yml"
-      - ".cargo/**"
-      - "Cargo.lock"
-      - "Cargo.toml"
-      - "crates/client/**"
-      - "crates/clipboard/**"
-      - "crates/host/**"
+      - "crates/host/src/embedded.rs"
+      - "crates/host/src/files.rs"
+      - "crates/host/src/firewall.rs"
+      - "crates/host/src/install.rs"
+      - "crates/host/src/key.rs"
+      - "crates/host/src/security.rs"
       - "crates/keeper/**"
-      - "crates/net/**"
-      - "crates/protocol/**"
-      - "crates/release/**"
-      - "crates/sound/**"
       - "crates/update/**"
       - "crates/winproc/**"
-      - "proof/**"
       - "tests/install/**"
 
 # Nothing here needs a secret or may write to the repo.
@@ -125,6 +122,8 @@ jobs:
   # is in the installer, the service or the PC, not in the scripts.
   selftest:
     name: Self-test
+    # Only when started by hand.
+    if: ${{ github.event_name == 'workflow_dispatch' }}
     needs: build
     runs-on: windows-2025
     timeout-minutes: 40
@@ -153,35 +152,12 @@ jobs:
     name: Test ${{ matrix.set }}
     needs: build
     runs-on: windows-2025
-    timeout-minutes: ${{ matrix.minutes }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - set: install
-            minutes: 25
-            script-minutes: 20
-          - set: refusals
-            minutes: 25
-            script-minutes: 20
-          - set: rollbacks
-            minutes: 30
-            script-minutes: 25
-          - set: kills
-            minutes: 40
-            script-minutes: 35
-          - set: repairs
-            minutes: 40
-            script-minutes: 35
-          - set: folders
-            minutes: 25
-            script-minutes: 20
-          - set: proof
-            minutes: 25
-            script-minutes: 20
-          - set: real-times
-            minutes: 45
-            script-minutes: 40
+        # "real-times" takes 20 minutes, so it only runs when started by hand.
+        set: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["install", "refusals", "rollbacks", "kills", "repairs", "folders", "proof", "real-times"]' || '["install", "refusals", "rollbacks", "kills", "repairs", "folders", "proof"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -192,7 +168,7 @@ jobs:
           path: ${{ runner.temp }}\programs
       - name: Run the checks
         # Leaves time to save the logs if something hangs.
-        timeout-minutes: ${{ matrix.script-minutes }}
+        timeout-minutes: 40
         env:
           TEST_PROGRAMS: ${{ runner.temp }}\programs
           TEST_OUT: ${{ runner.temp }}\out

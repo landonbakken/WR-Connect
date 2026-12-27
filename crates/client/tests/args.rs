@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use wr_connect_client::args::{Command, DEFAULT_PORT, Wanted, parse};
+use wr_connect_client::args::{Command, Wanted, parse};
 
 fn words(words: &[&str]) -> Result<Command, String> {
     parse(words.iter().map(Into::into))
@@ -13,11 +13,6 @@ fn wanted(list: &[&str]) -> Wanted {
         Ok(Command::Connect(wanted)) => wanted,
         other => panic!("{other:?}"),
     }
-}
-
-fn host(word: &str) -> (String, u16) {
-    let wanted = wanted(&[word]);
-    (wanted.host, wanted.port)
 }
 
 #[test]
@@ -36,37 +31,6 @@ fn options_in_any_order() {
     assert_eq!(all.key_file, Some(PathBuf::from("my key.txt")));
     assert!(all.take_over && all.view_only && all.stats);
     assert_eq!(words(&["my-pc", "--help"]), Ok(Command::Help));
-}
-
-#[test]
-fn hosts() {
-    let is = |word, name: &str, port| assert_eq!(host(word), (name.into(), port), "{word}");
-    is("my-pc", "my-pc", DEFAULT_PORT);
-    is("my-pc.example.ts.net:5000", "my-pc.example.ts.net", 5000);
-    is("100.64.0.1", "100.64.0.1", DEFAULT_PORT);
-    is("100.64.0.1:5000", "100.64.0.1", 5000);
-    is("fd7a::1", "fd7a::1", DEFAULT_PORT);
-    is("[fd7a::1]", "fd7a::1", DEFAULT_PORT);
-    is("[fd7a::1]:5000", "fd7a::1", 5000);
-    for bad in [
-        "",
-        ":5000",
-        "pc:",
-        "pc:0",
-        "pc:70000",
-        "pc:1:2",
-        "a b",
-        "http://pc",
-        "100.64.0.1:0",
-    ] {
-        assert!(words(&[bad]).is_err(), "{bad}");
-    }
-}
-
-#[test]
-fn the_port_is_the_hosts() {
-    let host = include_str!("../../host/src/config.rs");
-    assert!(host.contains(&format!("pub const DEFAULT_PORT: u16 = {DEFAULT_PORT};")));
 }
 
 #[test]

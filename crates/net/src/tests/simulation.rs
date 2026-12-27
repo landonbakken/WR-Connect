@@ -18,7 +18,6 @@ use tokio::runtime::Builder;
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, Sleep, interval, sleep, sleep_until};
-use wr_connect_protocol::clipboard::{Clip, Kind, MAX_PIECE_LEN};
 use wr_connect_protocol::messages::{Cursor, HostControl, Input, Place};
 use wr_connect_protocol::sound::{FULL_KBPS, Packet, data_len, kbps_beside};
 use wr_connect_protocol::video::{Frame, FrameInfo, HEADER_LEN, Ordered};
@@ -28,9 +27,8 @@ use super::link::{Conditions, Link};
 use super::{Request, frame, key};
 use crate::START_KBPS;
 use crate::client::check;
-use crate::clipboard::{self, Uplink};
 use crate::host::{HostEvent, parts, serve};
-use crate::tls::{CLIENT_UNANSWERED, server_config};
+use crate::tls::server_config;
 use crate::wire::{read, write};
 
 /// Only names. There are no real sockets.
@@ -113,10 +111,9 @@ pub fn frame_bytes(kbps: u32) -> usize {
     (kbps * 2).min(kbps.max(15_000)) as usize * 1000 / 8 / 60
 }
 
-/// What the encoders make of a page of text that scrolls all the time, as measured by
-/// `crates/host/tests/low_rates.rs`: how many lines, the bytes of a keyframe, and of another
-/// picture. The coarse ones take more than their share. `lines` is what the last one had: as on the
-/// host, a size stays until the target is clearly above or below its limit.
+/// What the encoders make of a page of text that scrolls all the time, as measured with
+/// the sizes and settings up to 0.1.5: how many lines, the bytes of a keyframe, and of another
+/// picture. The coarse ones take more than their share. `lines` is what the last one had: a size stays until the target is clearly above or below its limit.
 fn picture(kbps: u32, lines: u32) -> (u32, usize, usize) {
     let each = frame_bytes(kbps);
     if kbps < 700 || lines == 540 && kbps <= 1_000 {
@@ -139,8 +136,6 @@ pub struct Second {
     pub input: u128,
     /// From when each packet of sound was played on the host until it arrived.
     pub sound: Vec<u128>,
-    /// How much of what was copied arrived at the client, and at the host.
-    pub copied: [usize; 2],
 }
 
 /// What there is besides video, the cursor and input.
@@ -148,21 +143,6 @@ pub struct Second {
 pub enum Also {
     Nothing,
     Sound,
-    /// Sound, and at [`COPIED_AT`] this many bytes of it are copied on both sides.
-    SoundAndCopy(Kind, usize),
-}
-
-pub const COPIED_AT: usize = 8;
-
-/// What is copied, as the messages that carry it.
-fn messages(also: Also) -> Option<impl Iterator<Item = Clip>> {
-    let Also::SoundAndCopy(kind, length) = also else {
-        return None;
-    };
-    let piece = Clip::Piece(vec![0x5A; MAX_PIECE_LEN]);
-    let pieces = std::iter::repeat_n(piece, length.div_ceil(MAX_PIECE_LEN));
-    let length = length as u32;
-    Some(std::iter::once(Clip::Begin { kind, length }).chain(pieces))
 }
 
 /// Connects under the first conditions, which change at the times given in seconds, and returns
@@ -272,14 +252,6 @@ async fn play(
     }
     // The host's agent and main.
     let noted = note.clone();
-    let mut copied = messages(also);
-    if let Some(copied) = &mut copied {
-        let (told, first) = (told.clone(), copied.next().unwrap());
-        tokio::spawn(async move {
-            sleep_until(start + Duration::from_secs(COPIED_AT as u64)).await;
-            let _ = told.clip.send((1, first));
-        });
-    }
     tokio::spawn(async move {
         let (mut kbps, mut size, mut id, mut captured) = (START_KBPS, 1080, 0, None);
         // When to capture next, if that is not now. Everything else goes on until then.
@@ -301,19 +273,6 @@ async fn play(
                     // It starts at 0 again every 65 s.
                     let late = u128::from((since(0) as u16).wrapping_sub(x));
                     noted(&mut |second| second.input = second.input.max(late));
-                    false
-                }
-                HostEvent::Clip(clip) => {
-                    if let Clip::Piece(piece) = clip {
-                        noted(&mut |second| second.copied[1] += piece.len());
-                    }
-                    told.clip_taken.notify_one();
-                    false
-                }
-                HostEvent::ClipSent => {
-                    if let Some(clip) = copied.as_mut().unwrap().next() {
-                        let _ = told.clip.send((1, clip));
-                    }
                     false
                 }
                 HostEvent::Connected | HostEvent::FrameSent { .. } => true,
@@ -363,33 +322,9 @@ async fn play(
             sleep(Duration::from_millis(100)).await;
         }
     });
-    let mut clip = connection.open_uni().await.unwrap();
-    clip.set_priority(clipboard::PRIORITY).unwrap();
-    if let Some(messages) = messages(also) {
-        let connection = connection.clone();
-        tokio::spawn(async move {
-            let uplink = Uplink::of(&connection).unwrap();
-            sleep_until(start + Duration::from_secs(COPIED_AT as u64)).await;
-            for message in messages {
-                let has_room = |bytes| uplink.has_room(&connection, CLIENT_UNANSWERED, bytes);
-                clipboard::send(&mut clip, &message, has_room)
-                    .await
-                    .unwrap();
-            }
-            // Dropping it would end it.
-            std::future::pending::<()>().await;
-        });
-    }
     let mut cursor = connection.accept_uni().await.unwrap();
-    let mut clip = connection.accept_uni().await.unwrap();
-    let noted = note.clone();
-    tokio::spawn(async move {
-        while let Ok(message) = read(&mut clip).await {
-            if let Clip::Piece(piece) = message {
-                noted(&mut |second| second.copied[0] += piece.len());
-            }
-        }
-    });
+    // The one for the clipboard, which comes before the first picture.
+    let _clip = connection.accept_uni().await.unwrap();
     let noted = note.clone();
     tokio::spawn(async move {
         while let Ok(cursor) = read(&mut cursor).await {

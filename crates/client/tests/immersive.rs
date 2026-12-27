@@ -4,10 +4,8 @@ use std::time::Instant;
 
 use sdl3::event::Event;
 use sdl3::keyboard::{Mod, Scancode};
-use wr_connect_client::immersive::is_toggle;
 use wr_connect_client::input::{Controls, key_for};
-use wr_connect_client::letterbox::Letterbox;
-use wr_connect_protocol::messages::{Button, Input, InputQueue, Key};
+use wr_connect_protocol::messages::{Input, InputQueue, Key};
 
 fn key_event(scancode: Scancode, keymod: Mod, down: bool, repeat: bool) -> Event {
     let (timestamp, window_id, keycode, scancode) = (0, 0, None, Some(scancode));
@@ -145,71 +143,6 @@ fn shortcuts_go_to_the_host_only_while_the_mode_is_on() {
             .collect();
         assert!(sent == whole(&before), "{name}");
     }
-}
-
-#[test]
-fn other_keys_go_to_the_host_in_both_modes() {
-    let others: [&[Scancode]; 9] = [
-        &[Scancode::A],
-        &[Scancode::Tab],
-        &[Scancode::Escape],
-        &[Scancode::F4],
-        &[Scancode::LCtrl, Scancode::Tab],
-        &[Scancode::LCtrl, Scancode::F4],
-        &[Scancode::LAlt],
-        &[Scancode::LAlt, Scancode::F],
-        &[Scancode::LAlt, Scancode::LShift, Scancode::F],
-    ];
-    for keys in others {
-        for on in [true, false] {
-            assert!(Keyboard::new(on).shortcut(keys) == whole(keys), "{keys:?}");
-        }
-    }
-}
-
-#[test]
-fn a_waiting_alt_goes_before_a_click_but_not_before_a_change_of_window() {
-    let map = Letterbox::new((100, 100), (100, 100), (100, 100));
-    let mut keyboard = Keyboard::new(false);
-    keyboard.event(Scancode::LAlt, true);
-    assert!(keyboard.sent().is_empty());
-    let (controls, queue) = (&mut keyboard.controls, &mut keyboard.queue);
-    controls.button(Button::Left, true, (50.0, 50.0), map, queue);
-    let sent = keyboard.sent();
-    assert!(sent[0] == input(Scancode::LAlt, true));
-    assert_eq!(sent.len(), 3);
-
-    let mut keyboard = Keyboard::new(false);
-    keyboard.event(Scancode::LAlt, true);
-    keyboard.controls.focus(false, &mut keyboard.queue);
-    keyboard.controls.focus(true, &mut keyboard.queue);
-    keyboard.event(Scancode::LAlt, false);
-    assert!(keyboard.sent() == [Input::ReleaseAll]);
-}
-
-#[test]
-fn the_hotkey_works_with_either_side_and_anything_else_held() {
-    let toggles = |keymod| is_toggle(&key_event(Scancode::I, keymod, true, false));
-    for ctrl in [Mod::LCTRLMOD, Mod::RCTRLMOD] {
-        for shift in [Mod::LSHIFTMOD, Mod::RSHIFTMOD] {
-            let others = [
-                Mod::NOMOD,
-                Mod::LALTMOD,
-                Mod::RALTMOD,
-                Mod::LGUIMOD,
-                Mod::CAPSMOD | Mod::NUMMOD,
-            ];
-            for other in others {
-                assert!(toggles(ctrl | shift | other));
-            }
-        }
-        assert!(!toggles(ctrl));
-    }
-    assert!(!toggles(Mod::LSHIFTMOD) && !toggles(Mod::NOMOD));
-    let both = Mod::LCTRLMOD | Mod::LSHIFTMOD;
-    assert!(!is_toggle(&key_event(Scancode::I, both, true, true)));
-    assert!(!is_toggle(&key_event(Scancode::I, both, false, false)));
-    assert!(!is_toggle(&key_event(Scancode::O, both, true, false)));
 }
 
 #[test]

@@ -31,8 +31,6 @@ const STUCK: Duration = Duration::from_secs(1);
 const KEYFRAME_BITRATE: u32 = 300_000;
 /// Microsoft's encoder starts again only for a bitrate that differs by more than this factor.
 const WORTH_A_START: f64 = 1.5;
-/// The finest that a coarse picture may be, from 0 to 51. Text can just be read.
-const COARSE: u32 = 40;
 
 /// Parts of a frame that the client can decode at the same time.
 const SLICES: u32 = 4;
@@ -73,10 +71,6 @@ pub trait Encoder {
     /// for a small difference.
     fn set_bitrate(&mut self, bitrate: u32);
 
-    /// Whether pictures stay coarse even if there are bits to spare. A change starts the encoder
-    /// again, with a keyframe.
-    fn set_coarse(&mut self, coarse: bool);
-
     /// Which encoder is in use and anything unusual about it, for the log.
     fn describe(&self) -> String;
 }
@@ -84,7 +78,6 @@ pub trait Encoder {
 /// The graphics card's own encoder, or Microsoft's software encoder while that does not work.
 pub struct MediaFoundation {
     bitrate: u32,
-    coarse: bool,
     keyframe: bool,
     running: Option<Running>,
     fallback: Fallback,
@@ -99,7 +92,6 @@ impl MediaFoundation {
     pub fn new() -> Self {
         Self {
             bitrate: START_BITRATE,
-            coarse: false,
             keyframe: false,
             running: None,
             fallback: Fallback::default(),
@@ -134,7 +126,6 @@ impl MediaFoundation {
         Wanted {
             bitrate: self.bitrate,
             small_start: !self.no_small_start,
-            coarse: self.coarse,
         }
     }
 
@@ -246,13 +237,6 @@ impl Encoder for MediaFoundation {
         }
     }
 
-    fn set_coarse(&mut self, coarse: bool) {
-        if coarse != self.coarse {
-            self.coarse = coarse;
-            self.running = None;
-        }
-    }
-
     fn describe(&self) -> String {
         let (mut text, hardware) = match &self.running {
             Some(running) => (
@@ -274,7 +258,6 @@ struct Wanted {
     bitrate: u32,
     /// Begin with [`KEYFRAME_BITRATE`].
     small_start: bool,
-    coarse: bool,
 }
 
 /// One encoder, set up for one size on one graphics card.
@@ -483,9 +466,6 @@ impl Running {
             if !self.set(&id, true) {
                 self.refused.push(setting);
             }
-        }
-        if wanted.coarse && !self.set(&CODECAPI_AVEncVideoMinQP, COARSE) {
-            self.refused.push("coarse pictures");
         }
         // Keyframes only when asked for. They are large, and nothing is gained by regular ones.
         if ![u32::MAX, 1000]

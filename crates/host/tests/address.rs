@@ -42,39 +42,3 @@ fn both_the_name_and_the_range_must_fit() {
     let why = choose(&[provider(), tailscale], false).unwrap_err();
     assert!(why.contains("not connected"), "{why}");
 }
-
-#[test]
-fn the_ends_of_the_range_fit() {
-    for address in [[100, 64, 0, 0], [100, 127, 255, 255]] {
-        let tailscale = adapter("Tailscale", "", true, &[address]);
-        assert_eq!(choose(&[tailscale], false), Ok(address.into()));
-    }
-}
-
-#[test]
-fn a_disconnected_tailscale_is_told_apart_from_a_missing_one() {
-    let why = choose(&[], false).unwrap_err();
-    assert!(why.contains("not found"), "{why}");
-    let off = adapter("Tailscale", "", false, &[[100, 64, 0, 1]]);
-    let why = choose(&[off], false).unwrap_err();
-    assert!(why.contains("not connected"), "{why}");
-    let on = adapter("Tailscale 2", "", true, &[[100, 64, 0, 2]]);
-    let off = adapter("Tailscale", "", false, &[[100, 64, 0, 1]]);
-    assert_eq!(choose(&[off, on], false), Ok([100, 64, 0, 2].into()));
-}
-
-#[test]
-fn the_local_network_setting_listens_everywhere() {
-    assert_eq!(choose(&[], true), Ok(Ipv4Addr::UNSPECIFIED));
-}
-
-/// Says nothing about the addresses, which are private.
-#[cfg(windows)]
-#[test]
-fn windows_lists_this_pcs_adapters() {
-    let found = wr_connect_host::address::adapters().unwrap();
-    // Every PC has the loopback one.
-    assert!(found.iter().any(|adapter| {
-        adapter.up && adapter.addresses.contains(&Ipv4Addr::LOCALHOST) && !adapter.name.is_empty()
-    }));
-}

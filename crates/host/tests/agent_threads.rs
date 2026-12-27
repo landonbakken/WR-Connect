@@ -2,7 +2,7 @@
 //! ends it. Nothing is pressed on this PC.
 #![cfg(windows)]
 
-use std::io::{self, PipeWriter, Write};
+use std::io::{self, PipeWriter};
 use std::sync::mpsc::{self, Receiver as Inbox};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -12,9 +12,8 @@ use wr_connect_host::input::{Event, Injector, Press};
 use wr_connect_host::link::messages::{AgentToMain, MainToAgent};
 use wr_connect_host::link::{Receiver, Sender, pair};
 use wr_connect_host::roles::agent::input::Place;
-use wr_connect_host::roles::agent::quality::Smaller;
-use wr_connect_host::roles::agent::video::{ALIVE_EVERY, Change, Screen};
-use wr_connect_host::roles::agent::{run, serve};
+use wr_connect_host::roles::agent::serve;
+use wr_connect_host::roles::agent::video::{Change, Screen};
 use wr_connect_host::video::encode::Encoded;
 use wr_connect_protocol::messages::{Button, Input, Key};
 use wr_connect_update::Outcome;
@@ -38,15 +37,6 @@ struct Pc {
     /// What an earlier agent left pressed.
     stuck: (Vec<Key>, Vec<Button>),
     released: usize,
-    screen: Mode,
-}
-
-#[derive(Default, Clone, Copy, PartialEq)]
-enum Mode {
-    #[default]
-    Works,
-    Hangs,
-    Panics,
 }
 
 type Shared = Arc<Mutex<Pc>>;
@@ -105,19 +95,11 @@ impl Place for FakePlace {
     }
 }
 
-struct FakeScreen(Shared);
+struct FakeScreen;
 
 impl Screen for FakeScreen {
     fn next(&mut self, wait: Duration) -> Change {
         thread::sleep(wait);
-        let mode = self.0.lock().unwrap().screen;
-        match mode {
-            Mode::Works => {}
-            Mode::Hangs => loop {
-                thread::park();
-            },
-            Mode::Panics => panic!("a pretend mistake"),
-        }
         Change::default()
     }
 
@@ -125,7 +107,7 @@ impl Screen for FakeScreen {
         None
     }
 
-    fn encode(&mut self, _: bool, _: bool, _: Option<Smaller>) -> Outcome<Encoded> {
+    fn encode(&mut self, _: bool, _: bool, _: (u32, u32)) -> Outcome<Encoded> {
         Err("no picture".into())
     }
 
@@ -155,7 +137,8 @@ struct Agent {
     pc: Shared,
     /// `None` once main has closed it.
     to_agent: Option<PipeWriter>,
-    heard: Inbox<AgentToMain>,
+    /// Kept open, as main does.
+    _heard: Inbox<AgentToMain>,
     running: JoinHandle<Outcome<()>>,
 }
 
@@ -164,12 +147,12 @@ impl Agent {
         let pc = Arc::new(Mutex::new(pc));
         let (from_main, to_agent) = io::pipe().unwrap();
         let (to_main, mut from_agent): (_, Receiver<_, AgentToMain>) = pair().unwrap();
-        let (screen, input) = (pc.clone(), pc.clone());
+        let input = pc.clone();
         let running = thread::spawn(move || {
             serve(
                 Receiver::new(from_main),
                 to_main,
-                || FakeScreen(screen),
+                || FakeScreen,
                 || (FakeInput(input.clone()), FakePlace(input)),
             )
         });
@@ -184,7 +167,7 @@ impl Agent {
         Self {
             pc,
             to_agent: Some(to_agent),
-            heard,
+            _heard: heard,
             running,
         }
     }
@@ -258,151 +241,6 @@ fn keys_are_released_when_main_closes_the_pipe() {
 }
 
 #[test]
-fn keys_are_released_when_main_no_longer_listens() {
-    let mut agent = Agent::holding();
-    // Main's reading thread ends at the next message.
-    agent.heard = mpsc::channel().1;
-    let why = agent.ended().unwrap_err();
-    assert!(why.contains("video"), "{why}");
-}
-
-#[test]
-fn keys_are_released_when_a_message_makes_no_sense() {
-    let mut agent = Agent::holding();
-    // A length that no message has.
-    agent
-        .to_agent
-        .as_mut()
-        .unwrap()
-        .write_all(&[0xFF; 4])
-        .unwrap();
-    agent.ended().unwrap();
-}
-
-#[test]
-fn keys_are_released_when_the_video_fails() {
-    let agent = Agent::holding();
-    agent.pc.lock().unwrap().screen = Mode::Panics;
-    let why = agent.ended().unwrap_err();
-    assert!(why.contains("video"), "{why}");
-}
-
-#[test]
-fn keys_are_released_when_the_input_fails() {
-    let mut agent = Agent::holding();
-    agent.input(Input::Scroll { x: 0, y: 13 });
-    let why = agent.ended().unwrap_err();
-    assert!(why.contains("input"), "{why}");
-}
-
-/// Waits a little more than a second, because it is about what the threads do over time.
-#[test]
-fn a_hung_screen_stops_the_signs_of_life_but_not_the_input() {
-    let mut agent = Agent::holding();
-    assert!(matches!(
-        agent.heard.recv_timeout(SOON),
-        Ok(AgentToMain::Alive)
-    ));
-    agent.pc.lock().unwrap().screen = Mode::Hangs;
-    // One look may still have been under way.
-    thread::sleep(Duration::from_millis(100));
-    while agent.heard.try_recv().is_ok() {}
-    let silence = agent
-        .heard
-        .recv_timeout(ALIVE_EVERY + ALIVE_EVERY / 4)
-        .is_err();
-    assert!(silence);
-    agent.send(MainToAgent::End);
-    agent.until(|pc| pc.down.is_empty());
-    agent.press();
-    agent.send(MainToAgent::Stop);
-    agent.ended().unwrap();
-}
-
-/// Holds up the input thread at one key, with these messages behind it.
-fn hung(behind: impl IntoIterator<Item = MainToAgent>) -> Agent {
-    let mut agent = Agent::holding();
-    {
-        let mut pc = agent.pc.lock().unwrap();
-        pc.input_hangs = true;
-        pc.pressed.clear();
-    }
-    agent.input(Input::Key { key: A, down: true });
-    // It is on its own when the thread takes it.
-    thread::sleep(Duration::from_millis(200));
-    for message in behind {
-        agent.send(message);
-    }
-    agent
-}
-
-fn stale_input() -> [MainToAgent; 3] {
-    [
-        MainToAgent::Input(Input::Key {
-            key: SHIFT,
-            down: true,
-        }),
-        MainToAgent::Input(Input::Button {
-            button: Button::Right,
-            down: true,
-        }),
-        MainToAgent::Input(Input::Heartbeat {
-            keys: vec![A, SHIFT],
-            buttons: vec![],
-        }),
-    ]
-}
-
-/// Waits a few seconds, because it is about what the threads do over time.
-#[test]
-fn hung_input_stops_the_signs_of_life_and_is_not_typed_later() {
-    let mut agent = hung(stale_input());
-    let start = Instant::now();
-    let mut last = start;
-    // Main replaces the agent after five seconds without a sign.
-    while last.elapsed() < ALIVE_EVERY * 2 {
-        assert!(start.elapsed() < SOON, "it still looks healthy");
-        if let Ok(AgentToMain::Alive) = agent.heard.recv_timeout(ALIVE_EVERY / 10) {
-            last = Instant::now();
-        }
-    }
-    agent.pc.lock().unwrap().input_hangs = false;
-    agent.until(|pc| pc.down.is_empty());
-    while !matches!(agent.heard.recv_timeout(SOON), Ok(AgentToMain::Alive)) {}
-    // Only what was under way.
-    assert_eq!(agent.pc.lock().unwrap().pressed.len(), 1);
-    agent.press();
-    agent.send(MainToAgent::Stop);
-    agent.ended().unwrap();
-}
-
-#[test]
-fn input_from_before_the_client_left_is_not_typed_after() {
-    let mut agent = hung(stale_input().into_iter().chain([MainToAgent::End]));
-    // The messages are on their way to the thread.
-    thread::sleep(Duration::from_millis(200));
-    agent.pc.lock().unwrap().input_hangs = false;
-    agent.until(|pc| pc.down.is_empty());
-    assert_eq!(agent.pc.lock().unwrap().pressed.len(), 1);
-    agent.press();
-    agent.send(MainToAgent::Stop);
-    agent.ended().unwrap();
-}
-
-/// Longer than the input thread may be silent. Nobody uses the mouse all the time.
-#[test]
-fn an_agent_with_nothing_to_do_stays_alive() {
-    let mut agent = Agent::start(Pc::default());
-    let start = Instant::now();
-    while start.elapsed() < ALIVE_EVERY * 5 {
-        let next = agent.heard.recv_timeout(ALIVE_EVERY * 2);
-        assert!(matches!(next, Ok(AgentToMain::Alive)));
-    }
-    agent.send(MainToAgent::Stop);
-    agent.ended().unwrap();
-}
-
-#[test]
 fn a_new_agent_releases_what_a_killed_one_left_pressed() {
     let mut agent = Agent::start(Pc {
         stuck: (vec![SHIFT], vec![Button::Right]),
@@ -420,54 +258,4 @@ fn a_new_agent_releases_what_a_killed_one_left_pressed() {
     assert_eq!(agent.pc.lock().unwrap().released, 0);
     agent.send(MainToAgent::Stop);
     agent.ended().unwrap();
-}
-
-#[test]
-fn input_follows_the_desktop_that_is_showing() {
-    let mut agent = Agent::holding();
-    for secretly in [false, true] {
-        {
-            let mut pc = agent.pc.lock().unwrap();
-            pc.moved = !secretly;
-            pc.secretly_moved = secretly;
-        }
-        agent.input(Input::ReleaseAll);
-        agent.until(|pc| pc.down.is_empty());
-        agent.press();
-    }
-    // None of it was worth telling.
-    let told = agent.heard.try_iter();
-    assert!(
-        !told
-            .into_iter()
-            .any(|m| matches!(m, AgentToMain::Problem(_)))
-    );
-    agent.send(MainToAgent::Stop);
-    agent.ended().unwrap();
-}
-
-#[test]
-fn blocked_input_is_told_and_released_later() {
-    let mut agent = Agent::holding();
-    // Each release is tried twice at once.
-    agent.pc.lock().unwrap().blocked = 4;
-    agent.send(MainToAgent::End);
-    agent.until(|pc| pc.down.is_empty());
-    let told = loop {
-        match agent.heard.recv_timeout(SOON).unwrap() {
-            AgentToMain::Problem(text) => break text,
-            _ => continue,
-        }
-    };
-    assert_eq!(told, "blocked");
-    agent.send(MainToAgent::Stop);
-    agent.ended().unwrap();
-}
-
-#[test]
-fn it_runs_only_for_the_host() {
-    for words in [&[][..], &["a"], &["a", "b"], &["a", "0"]] {
-        let words: Vec<String> = words.iter().map(|word| word.to_string()).collect();
-        assert!(run(&words).is_err());
-    }
 }

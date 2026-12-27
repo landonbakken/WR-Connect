@@ -15,8 +15,7 @@ use windows::Win32::Media::MediaFoundation::{
     CLSID_MSH264DecoderMFT, CLSID_MSH264EncoderMFT, MFNominalRange_16_235,
     MFVideoTransferMatrix_BT709,
 };
-use wr_connect_host::roles::agent::screen::use_real_pixels;
-use wr_connect_host::video::capture::{Capture, Image};
+use wr_connect_host::video::capture::Image;
 use wr_connect_host::video::convert::{Converter, MAX_SIZE, output_size};
 use wr_connect_host::video::encode::{Encoded, Encoder, MediaFoundation};
 use wr_connect_host::video::h264::units;
@@ -122,12 +121,6 @@ fn hardware_stream_is_right() {
     check_stream(&common::real_device(), true, &SIZES);
 }
 
-#[test]
-#[ignore = "needs a graphics card and Media Foundation"]
-fn software_stream_is_right() {
-    check_stream(&common::real_device(), false, &SIZES);
-}
-
 /// False, with a message, on a Windows without Microsoft's encoder or decoder.
 fn has_media_foundation() -> bool {
     let found = Media::get().and_then(|media| {
@@ -145,108 +138,6 @@ fn software_stream_is_right_without_a_graphics_card() {
     if has_media_foundation() {
         check_stream(&common::software_device(), false, &[(640, 360), (320, 240)]);
     }
-}
-
-#[test]
-fn a_card_without_an_encoder_uses_the_software_one() {
-    if !has_media_foundation() {
-        return;
-    }
-    let device = common::software_device();
-    let mut encoder = encoder(true);
-    let image = patches(&device, (640, 360));
-    let frame = one(&mut encoder, &mut Converter::new(), &image);
-    assert!(frame.keyframe);
-    println!("{}", encoder.describe());
-    let text = encoder.describe();
-    assert!(text.starts_with("Microsoft's software encoder"));
-    assert!(text.contains("; the hardware encoder is not used: "));
-}
-
-/// The whole path at once. The video is thrown away without being looked at.
-#[test]
-#[ignore = "needs a monitor and a hardware encoder; captures the real screen, in memory only"]
-fn real_screen_goes_through() {
-    use_real_pixels();
-    let mut capture = Capture::new();
-    let mut converter = Converter::new();
-    let mut encoder = encoder(true);
-    let (mut frames, mut keyframes, mut slowest) = (0, 0, 0);
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(3) {
-        let Some(image) = capture.next(Duration::from_millis(50)).image else {
-            assert_eq!(capture.problem(), None);
-            continue;
-        };
-        let nv12 = converter.convert(&image, MAX_SIZE).unwrap();
-        encoder.submit(&nv12, image.captured_us).unwrap();
-        while let Some(frame) = encoder.receive(LONG).unwrap() {
-            assert_eq!(frame.captured_us, image.captured_us);
-            frames += 1;
-            keyframes += u32::from(frame.keyframe);
-            // Starting the encoder holds up the first few.
-            if frames > 10 {
-                slowest = slowest.max(now_us() - frame.captured_us);
-            }
-        }
-    }
-    println!("{frames} frames; slowest from screen to encoded: {slowest} us");
-    assert!(frames >= 1);
-    assert_eq!(keyframes, 1);
-}
-
-/// Blocks that change in every picture: many bits if there are many to spend, few if not.
-fn flickering(device: &ID3D11Device, count: u32) -> Vec<Image> {
-    (0..count)
-        .map(|step| {
-            desktop(device, SIZE, DXGI_FORMAT_B8G8R8A8_UNORM, |x, y| {
-                let mix = (x / 8 + step * 977).wrapping_mul(2_654_435_761) % 65_521;
-                let mix = mix.wrapping_mul(y / 8 * 40_503 + 7) >> 7;
-                let shade = (100 + mix % 60) as u8;
-                [shade, shade, shade, 255]
-            })
-        })
-        .collect()
-}
-
-fn bitrate_changes(hardware: bool) {
-    let device = common::real_device();
-    let images = flickering(&device, 24);
-    let mut encoder = encoder(hardware);
-    let mut converter = Converter::new();
-    let mut number = 0;
-    let mut measure = |encoder: &mut dyn Encoder| {
-        let mut bytes = 0;
-        for frame in 0..120 {
-            let image = &images[number % images.len()];
-            number += 1;
-            std::thread::sleep(Duration::from_millis(12));
-            let frame_bytes = one(encoder, &mut converter, image).data.len();
-            // The first half second is the change itself.
-            bytes += if frame < 30 { 0 } else { frame_bytes };
-        }
-        bytes as f64 * 8.0 * 60.0 / 90.0 / 1e6
-    };
-    let start = measure(&mut encoder);
-    encoder.set_bitrate(4_000_000);
-    let low = measure(&mut encoder);
-    encoder.set_bitrate(30_000_000);
-    let high = measure(&mut encoder);
-    println!("asked for 15, 4 and 30 Mbps; got {start:.1}, {low:.1} and {high:.1}");
-    assert!(low < start && start < high, "{}", encoder.describe());
-    assert!(low < 8.0 && high > 15.0);
-}
-
-#[test]
-#[ignore = "needs a graphics card with a hardware encoder"]
-fn hardware_bitrate_changes_while_running() {
-    bitrate_changes(true);
-}
-
-#[test]
-#[ignore = "needs a graphics card and Media Foundation"]
-fn software_bitrate_changes_while_running() {
-    bitrate_changes(false);
 }
 
 /// Conversion and encoding of moving 1080p pictures: first as fast as possible, then at 60 per

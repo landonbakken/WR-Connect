@@ -5,7 +5,7 @@ use super::gpu::{self, Monitor};
 use super::recovery::{self, Attempts, Pacer};
 use super::{Explain, explain, hdr, now_us, ticks_to_us};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{LUID, RECT};
+use windows::Win32::Foundation::LUID;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
@@ -14,9 +14,6 @@ use wr_connect_update::Outcome;
 
 /// Far more than the largest cursor needs.
 const MAX_CURSOR_BYTES: u32 = 4 * 1024 * 1024;
-
-/// Far more than Windows needs to say what changed.
-const MAX_RECT_BYTES: u32 = 1024 * 1024;
 
 /// How often to look whether the owner moved the brightness slider for HDR.
 const WHITE_AGE: Duration = Duration::from_secs(3);
@@ -37,8 +34,6 @@ pub struct Image {
 #[derive(Default)]
 pub struct Update {
     pub image: Option<Image>,
-    /// How many of its pixels may be new. It counts those twice that Windows names twice.
-    pub area: u32,
     pub cursor: Option<CursorPlace>,
     pub cursor_shape: Option<CursorShape>,
 }
@@ -155,7 +150,6 @@ impl Capture {
             latest.captured_us = now_us();
             return Ok(Update {
                 image: Some(latest.clone()),
-                area: u32::MAX,
                 ..Default::default()
             });
         }
@@ -197,10 +191,6 @@ impl Capture {
         } else {
             Ok(None)
         };
-        let area = match first {
-            true => u32::MAX,
-            false => changed_area(duplication, info.TotalMetadataBufferSize).unwrap_or(u32::MAX),
-        };
         let cursor_shape = read_shape(duplication, info.PointerShapeBufferSize);
         // SAFETY: a frame was acquired above.
         let released = unsafe { duplication.ReleaseFrame() };
@@ -220,7 +210,6 @@ impl Capture {
         let moved = info.LastMouseUpdateTime != 0;
         Ok(Update {
             image,
-            area,
             cursor: moved.then_some(CursorPlace {
                 visible: place.Visible.as_bool(),
                 x: place.Position.x,
@@ -303,37 +292,6 @@ fn keep(
     // SAFETY: both textures have the same size and format and are on this device.
     unsafe { gpu::context(device)?.CopyResource(&texture, &image) };
     Ok(texture)
-}
-
-/// The pixels that Windows says were moved or drawn since the last image. `None` if it does not say.
-fn changed_area(duplication: &IDXGIOutputDuplication, size: u32) -> Option<u32> {
-    if size > MAX_RECT_BYTES {
-        return None;
-    }
-    // At least one of each, so that there is room even if Windows counts nothing.
-    let room = size as usize;
-    let mut moves =
-        vec![DXGI_OUTDUPL_MOVE_RECT::default(); room / size_of::<DXGI_OUTDUPL_MOVE_RECT>() + 1];
-    let mut drawn = vec![RECT::default(); room / size_of::<RECT>() + 1];
-    let (mut moves_used, mut drawn_used) = (0, 0);
-    // SAFETY: each buffer is as long as the size passed with it.
-    unsafe {
-        let long = size_of_val(&moves[..]) as u32;
-        duplication
-            .GetFrameMoveRects(long, moves.as_mut_ptr(), &mut moves_used)
-            .ok()?;
-        let long = size_of_val(&drawn[..]) as u32;
-        duplication
-            .GetFrameDirtyRects(long, drawn.as_mut_ptr(), &mut drawn_used)
-            .ok()?;
-    }
-    moves.truncate(moves_used as usize / size_of::<DXGI_OUTDUPL_MOVE_RECT>());
-    drawn.truncate(drawn_used as usize / size_of::<RECT>());
-    let all = moves.iter().map(|moved| moved.DestinationRect).chain(drawn);
-    Some(all.fold(0, |sum: u32, rect| {
-        let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
-        sum.saturating_add(width.max(0) as u32 * height.max(0) as u32)
-    }))
 }
 
 /// The cursor's new shape. One that cannot be read is skipped: the old one stays in use.

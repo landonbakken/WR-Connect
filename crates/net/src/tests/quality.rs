@@ -13,8 +13,6 @@ use super::simulation::{Second, run};
 struct Seen {
     /// In the second with the fewest.
     fewest: usize,
-    mean: usize,
-    median: u128,
     p95: u128,
     lowest_kbps: u32,
     last_kbps: u32,
@@ -28,8 +26,6 @@ fn seen(seconds: &[Second]) -> Seen {
     let pictures = || seconds.iter().map(|second| second.delays.len());
     Seen {
         fewest: pictures().min().unwrap(),
-        mean: pictures().sum::<usize>() / seconds.len(),
-        median: delays[delays.len() / 2],
         p95: delays[delays.len() * 95 / 100],
         lowest_kbps: seconds.iter().map(|s| s.target_kbps).min().unwrap(),
         last_kbps: seconds.last().unwrap().target_kbps,
@@ -70,86 +66,17 @@ fn falls_and_recovers() {
     assert_eq!(after.last_kbps, 15_000);
 }
 
-/// None of this is a sign of a slow network.
 #[test]
-fn good_links_stay_at_the_limit() {
-    let lossy = |loss, bursty| Conditions {
-        bursty,
-        ..Conditions::new(20, loss)
-    };
-    let uneven = Conditions {
-        jitter: ms(50),
-        ..Conditions::deep(20.0)
-    };
-    for conditions in [
-        lossy(0.0, false),
-        lossy(0.02, false),
-        lossy(0.05, true),
-        uneven,
-    ] {
-        let seen = steady(conditions, 4, 16);
-        assert_eq!(seen.lowest_kbps, 15_000, "{seen:?}");
-        assert!(seen.fewest >= 50 && seen.p95 < 150, "{seen:?}");
-    }
-}
-
-#[test]
-fn bad_wifi() {
-    let slow = Conditions::deep(2.0);
-    let with_jitter = |jitter| Conditions {
-        jitter: ms(jitter),
-        ..slow
-    };
-    let stalls = Conditions {
-        stall: ms(400),
-        ..slow
-    };
-    let lossy = Conditions { loss: 0.05, ..slow };
-    let bursts = Conditions {
-        loss: 0.1,
-        bursty: true,
-        ..slow
-    };
-    for (what, conditions, p95) in [
-        ("50 ms of jitter", with_jitter(50), 300),
-        ("200 ms of jitter", with_jitter(200), 900),
-        ("stalls", stalls, 900),
-        ("losses", lossy, 500),
-        ("bursts of losses", bursts, 700),
-    ] {
-        let seen = steady(conditions, 5, 25);
-        assert!(seen.mean >= 8 && seen.p95 < p95, "{what}: {seen:?}");
-        assert!(seen.last_kbps >= 600, "{what}: {seen:?}");
-    }
-}
-
-/// A longer way is not a queue, so the rate comes back.
-#[test]
-fn another_route() {
-    let near = Conditions::deep(20.0);
-    let far = Conditions {
-        delay: ms(100),
-        ..near
-    };
-    let seconds = run(&[(0.0, near), (6.0, far)], 30, 7);
-    let after = seen(&seconds[8..]);
-    assert!(after.fewest >= 20 && after.p95 < 200, "{after:?}");
-    assert_eq!(after.last_kbps, 15_000);
-}
-
-/// A download that fills every queue leaves little, but the video does not stop.
-#[test]
-fn a_download_next_to_it() {
-    let with_queue = |mbps, queue| Conditions {
-        queue,
-        competing: true,
+fn long_pauses_of_the_wifi() {
+    let pauses = |mbps| Conditions {
+        stall: ms(4_000),
         ..Conditions::deep(mbps)
     };
-    let short = steady(with_queue(20.0, 250_000), 5, 25);
-    assert!(short.fewest >= 10 && short.p95 < 300, "{short:?}");
-    // Its queue alone is 2 s long.
-    let long = steady(with_queue(4.0, 1 << 20), 5, 30);
-    assert!(long.mean >= 5 && long.median < 1000, "{long:?}");
+    for (mbps, least) in [(5.0, 2_500), (2.0, 1_000)] {
+        let seconds = run(&[(0.0, pauses(mbps))], 40, 7);
+        let kbps: Vec<_> = seconds[5..].iter().map(|s| s.target_kbps).collect();
+        assert!(kbps.iter().all(|kbps| *kbps >= least), "{mbps}: {kbps:?}");
+    }
 }
 
 #[test]

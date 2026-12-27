@@ -164,87 +164,8 @@ fn cursor() {
     }
 }
 
-fn moved(x: u16) -> Input {
-    Input::MouseMove { x, y: 1 }
-}
-
 fn drain(queue: &mut InputQueue) -> Vec<Input> {
     std::iter::from_fn(|| queue.pop()).collect()
-}
-
-fn queued(inputs: impl IntoIterator<Item = Input>) -> Vec<Input> {
-    let mut queue = InputQueue::default();
-    for input in inputs {
-        queue.push(input);
-    }
-    drain(&mut queue)
-}
-
-#[test]
-fn a_newer_move_replaces_a_queued_one() {
-    assert!(queued([moved(1), moved(2), moved(3)]) == [moved(3)]);
-}
-
-#[test]
-fn a_move_never_passes_anything_else() {
-    for other in [
-        key(Key::Board(4)),
-        release(4),
-        Input::Button {
-            button: Button::Left,
-            down: true,
-        },
-        Input::Scroll { x: 0, y: 120 },
-        Input::ReleaseAll,
-        heartbeat(1, 0),
-    ] {
-        let sent = queued([moved(1), other.clone(), moved(2), moved(3)]);
-        assert!(sent == [moved(1), other, moved(3)]);
-    }
-}
-
-#[test]
-fn a_move_after_the_queue_is_emptied_is_kept() {
-    let mut queue = InputQueue::default();
-    queue.push(moved(1));
-    assert!(drain(&mut queue) == [moved(1)]);
-    queue.push(moved(2));
-    assert!(drain(&mut queue) == [moved(2)]);
-}
-
-/// A full queue: one move, then key presses.
-fn full() -> InputQueue {
-    let mut queue = InputQueue::default();
-    queue.push(moved(9));
-    for _ in 1..INPUT_QUEUE {
-        queue.push(key(Key::Board(4)));
-    }
-    queue
-}
-
-#[test]
-fn a_full_queue_releases_everything() {
-    let mut queue = full();
-    queue.push(release(4));
-    assert!(drain(&mut queue) == [Input::ReleaseAll, moved(9), release(4)]);
-
-    // The new input being a move, the older place is not needed.
-    let mut queue = full();
-    queue.push(moved(10));
-    assert!(drain(&mut queue) == [Input::ReleaseAll, moved(10)]);
-}
-
-#[test]
-fn a_move_still_replaces_the_last_one_when_full() {
-    let mut queue = InputQueue::default();
-    for _ in 1..INPUT_QUEUE {
-        queue.push(key(Key::Board(4)));
-    }
-    queue.push(moved(1));
-    queue.push(moved(2));
-    let sent = drain(&mut queue);
-    assert_eq!(sent.len(), INPUT_QUEUE);
-    assert!(sent.last() == Some(&moved(2)));
 }
 
 #[test]

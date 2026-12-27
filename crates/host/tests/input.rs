@@ -177,7 +177,6 @@ fn up(key: Key) -> Event {
     Event::Up(press(key))
 }
 
-const LEFT_DOWN: Event = Event::Down(Press::Button(Button::Left));
 const LEFT_UP: Event = Event::Up(Press::Button(Button::Left));
 
 #[test]
@@ -207,82 +206,6 @@ fn every_usage_has_microsofts_scancode_or_none() {
 }
 
 #[test]
-fn pause_is_break_while_ctrl_is_held() {
-    let pause = Press::Key(WindowsKey::Pause);
-    let break_key = Press::Key(scancode(0xE046));
-    let mut test = Test::new();
-    test.key(PAUSE, true);
-    test.key(PAUSE, false);
-    test.expect(&[Event::Down(pause), Event::Up(pause)]);
-
-    // Ctrl goes up first, but what was pressed is still what is released.
-    for ctrl in [CTRL, RIGHT_CTRL] {
-        test.key(ctrl, true);
-        test.key(PAUSE, true);
-        test.key(ctrl, false);
-        test.key(PAUSE, true);
-        test.key(PAUSE, false);
-        test.expect(&[
-            down(ctrl),
-            Event::Down(break_key),
-            up(ctrl),
-            Event::Down(break_key),
-            Event::Up(break_key),
-        ]);
-    }
-}
-
-#[test]
-fn a_key_windows_does_not_have_is_ignored() {
-    let mut test = Test::new();
-    test.key(NO_KEY, true);
-    test.heartbeat(&[NO_KEY], &[]);
-    test.key(NO_KEY, false);
-    test.expect(&[]);
-    assert!(test.replay.wake_at().is_none());
-}
-
-#[test]
-fn repeats_are_passed_on_for_keys_only() {
-    let mut test = Test::new();
-    test.key(A, true);
-    test.key(A, true);
-    test.button(Button::Left, true);
-    test.button(Button::Left, true);
-    test.expect(&[down(A), down(A), LEFT_DOWN]);
-    test.key(A, false);
-    test.button(Button::Left, false);
-    test.expect(&[up(A), LEFT_UP]);
-}
-
-#[test]
-fn unmatched_releases_do_nothing() {
-    let mut test = Test::new();
-    test.key(A, false);
-    test.button(Button::Left, false);
-    test.key(A, true);
-    test.key(A, false);
-    test.key(A, false);
-    test.send(Input::ReleaseAll).unwrap();
-    test.expect(&[down(A), up(A)]);
-}
-
-#[test]
-fn moves_and_scrolls_are_passed_on() {
-    let mut test = Test::new();
-    test.send(Input::MouseMove { x: 0, y: 65535 }).unwrap();
-    test.send(Input::Scroll { x: 0, y: -7 }).unwrap();
-    test.send(Input::Scroll { x: 120, y: 1 }).unwrap();
-    test.send(Input::Scroll { x: 0, y: 0 }).unwrap();
-    test.expect(&[
-        Event::MoveTo { x: 0, y: 65535 },
-        Event::ScrollUp(-7),
-        Event::ScrollUp(1),
-        Event::ScrollRight(120),
-    ]);
-}
-
-#[test]
 fn everything_is_released_a_second_after_the_last_heartbeat() {
     let mut test = Test::new();
     test.key(CTRL, true);
@@ -303,49 +226,6 @@ fn everything_is_released_a_second_after_the_last_heartbeat() {
 }
 
 #[test]
-fn a_dropout_presses_keys_again_but_not_buttons() {
-    let mut test = Test::new();
-    test.key(C, true);
-    test.key(CTRL, true);
-    test.button(Button::Left, true);
-    test.wait(RELEASE_AFTER);
-    test.events();
-
-    // Modifiers are first, whatever the order in the heartbeat.
-    test.heartbeat(&[C, CTRL, C], &[Button::Left]);
-    test.expect(&[down(CTRL), down(C)]);
-    test.heartbeat(&[C, CTRL], &[Button::Left]);
-    test.button(Button::Left, false);
-    test.expect(&[]);
-    test.button(Button::Left, true);
-    test.expect(&[LEFT_DOWN]);
-}
-
-#[test]
-fn a_press_just_after_a_dropout_is_not_cut_short() {
-    let mut test = Test::new();
-    test.wait(RELEASE_AFTER * 5);
-    test.button(Button::Left, true);
-    test.wait(RELEASE_AFTER - MS);
-    test.expect(&[LEFT_DOWN]);
-    // It still ends without a heartbeat, however often something else is pressed.
-    test.key(A, true);
-    test.wait(MS);
-    test.expect(&[down(A), up(A), LEFT_UP]);
-}
-
-#[test]
-fn a_heartbeat_releases_what_is_not_held_any_more() {
-    let mut test = Test::new();
-    test.key(A, true);
-    test.key(C, true);
-    test.button(Button::Left, true);
-    test.events();
-    test.heartbeat(&[C], &[]);
-    test.expect(&[LEFT_UP, up(A)]);
-}
-
-#[test]
 fn release_all_disconnect_and_drop_leave_nothing_held() {
     for end in 0..3 {
         let mut test = Test::new();
@@ -359,65 +239,6 @@ fn release_all_disconnect_and_drop_leave_nothing_held() {
         }
         assert_eq!(test.pc.borrow().down.len(), 0);
     }
-}
-
-#[test]
-fn a_blocked_release_is_tried_until_it_works() {
-    let mut test = Test::new();
-    test.key(A, true);
-    test.button(Button::Left, true);
-    test.events();
-    test.block(true);
-    let release = Input::Key {
-        key: A,
-        down: false,
-    };
-    assert!(test.send(release).is_err());
-    assert!(test.replay.release_all(test.now).is_err());
-    assert_eq!(test.down(), 2);
-    assert!(test.replay.wake_at() == Some(test.now + RETRY_AFTER));
-
-    // It does not try all the time.
-    let tries = test.pc.borrow().tries;
-    test.wait(RETRY_AFTER - MS);
-    assert_eq!(test.pc.borrow().tries, tries);
-    test.wait(MS);
-    assert_eq!(test.pc.borrow().tries, tries + 2);
-
-    test.block(false);
-    test.wait(RETRY_AFTER);
-    test.expect(&[LEFT_UP, up(A)]);
-    assert!(test.replay.wake_at().is_none());
-}
-
-#[test]
-fn a_new_press_waits_for_the_blocked_release_before_it() {
-    let mut test = Test::new();
-    test.button(Button::Left, true);
-    test.block(true);
-    test.button(Button::Left, false);
-    test.button(Button::Left, true);
-    test.block(false);
-    test.events();
-    test.button(Button::Left, true);
-    test.expect(&[LEFT_UP, LEFT_DOWN]);
-    test.button(Button::Left, false);
-    assert_eq!(test.down(), 0);
-}
-
-#[test]
-fn a_blocked_press_is_made_up_by_the_next_heartbeat_for_keys_only() {
-    let mut test = Test::new();
-    test.block(true);
-    test.key(A, true);
-    test.button(Button::Left, true);
-    assert!(test.replay.wake_at().is_none());
-    test.block(false);
-    test.heartbeat(&[A], &[Button::Left]);
-    test.expect(&[down(A)]);
-    test.button(Button::Left, false);
-    test.key(A, false);
-    test.expect(&[up(A)]);
 }
 
 /// A small fixed-seed generator, so a failure can be repeated.

@@ -96,7 +96,8 @@ if ($Moved) { Add-Problem 'A folder that is held open could be renamed.'; $Folde
 
 # Scripts that the workflow starts.
 $Workflow = [IO.File]::ReadAllText("$Repo\.github\workflows\host-install.yml")
-$Named = @([regex]::Matches($Workflow, '(?m)^\s+- set: (\S+)') | ForEach-Object { "$($_.Groups[1].Value).ps1" })
+$Sets = [regex]::Match($Workflow, "(?m)^\s+set: .*?'\[(.+?)\]'").Groups[1].Value
+$Named = @([regex]::Matches($Sets, '"([^"]+)"') | ForEach-Object { "$($_.Groups[1].Value).ps1" })
 $Expected = @($Scripts.Name | Where-Object { $_ -notin $Harmless -and $_ -ne 'machine.ps1' })
 if (Compare-Object $Named $Expected) { Add-Problem "The workflow runs $Named, but there are $Expected." }
 foreach ($Use in [regex]::Matches($Workflow, 'uses: (\S+)')) {

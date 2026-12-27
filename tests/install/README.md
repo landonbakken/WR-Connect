@@ -4,7 +4,7 @@ Tests the real installer, the keeper service, updates and rollbacks on throwaway
 
 ## Running it
 
-On GitHub: **Actions > Host install test > Run workflow**. It also runs on every push to `main` that touches these programs. It uses no secrets, and the test keys in `crates/release/tests/keys`, which real releases refuse.
+On GitHub: **Actions > Host install test > Run workflow**. It also runs on every push to `main` that touches the installer, the keeper or the updater, then without `Self-test` and `real-times`. It uses no secrets, and the test keys in `crates/release/tests/keys`, which real releases refuse.
 
 On any PC, without installing anything:
 

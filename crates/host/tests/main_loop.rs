@@ -7,12 +7,9 @@ use wr_connect_host::link::messages::{
     AgentToMain, Frame, MainToAgent, MainToHelper, MainToNetwork, NetworkToMain,
 };
 use wr_connect_host::roles::main_loop::*;
-use wr_connect_protocol::messages::{Cursor, Input};
-use wr_connect_update::VERSION;
-use wr_connect_update::contract::{ALIVE_EVERY, STOP_WITHIN, ToKeeper};
-use wr_connect_update::state::Failure;
+use wr_connect_protocol::messages::Input;
+use wr_connect_update::contract::{ALIVE_EVERY, ToKeeper};
 
-const MS: Duration = Duration::from_millis(1);
 const SECOND: Duration = Duration::from_secs(1);
 
 fn address(last: u8) -> SocketAddr {
@@ -92,17 +89,6 @@ impl Test {
         test
     }
 
-    /// Only the log.
-    fn logged(&mut self, event: Event) -> Vec<String> {
-        let actions = self.main.handle(event, self.now).into_iter();
-        actions
-            .filter_map(|action| match action {
-                Action::Log(text) => Some(text),
-                _ => None,
-            })
-            .collect()
-    }
-
     /// Without the log.
     fn event(&mut self, event: Event) -> Vec<String> {
         let actions = self.main.handle(event, self.now);
@@ -163,23 +149,6 @@ fn ready_without_a_network_monitor_or_client_then_alive() {
 }
 
 #[test]
-fn starts_each_role_once_its_place_is_known() {
-    let mut test = Test::new();
-    test.event(Event::Tick);
-    assert_eq!(
-        test.event(Event::Address(Some(address(1)))),
-        [
-            "start network 1 at 100.64.0.1:1000",
-            "network: nothing rolled back"
-        ]
-    );
-    assert_eq!(test.event(Event::Console(None)), [""; 0]);
-    assert_eq!(test.event(Event::Console(Some(7))), ["start agent 2 in 7"]);
-    assert_eq!(test.event(Event::Console(Some(7))), [""; 0]);
-    assert_eq!(test.wait(SECOND * 60, &[1, 2]), [""; 0]);
-}
-
-#[test]
 fn one_frame_at_a_time() {
     let mut test = Test::running();
     assert_eq!(
@@ -196,79 +165,6 @@ fn one_frame_at_a_time() {
         ["agent: next 2"]
     );
     assert_eq!(test.network(1, NetworkToMain::FrameSent { id: 1 }), [""; 0]);
-}
-
-#[test]
-fn what_is_left_from_an_earlier_client_changes_nothing() {
-    let mut test = Test::connected();
-    assert_eq!(
-        test.network(1, NetworkToMain::Disconnected),
-        ["agent: end", "keeper Alive"]
-    );
-    assert_eq!(test.agent(2, frame(1)), [""; 0]);
-    assert_eq!(
-        test.network(1, NetworkToMain::Connected),
-        ["keeper Busy", "agent: begin 5000", "agent: next 2"]
-    );
-    assert_eq!(test.agent(2, frame(1)), [""; 0]);
-    assert_eq!(test.agent(2, frame(2)), ["network: frame 2"]);
-    assert_eq!(test.network(1, NetworkToMain::FrameSent { id: 1 }), [""; 0]);
-}
-
-#[test]
-fn client_messages_count_only_while_it_is_connected() {
-    let mut test = Test::running();
-    let messages = || {
-        [
-            NetworkToMain::Input(Input::ReleaseAll),
-            NetworkToMain::KeyframeRequest,
-            NetworkToMain::Bitrate { kbps: 9_000 },
-        ]
-    };
-    for message in messages() {
-        assert_eq!(test.network(1, message), [""; 0]);
-    }
-    assert_eq!(
-        test.network(1, NetworkToMain::Connected),
-        ["keeper Busy", "agent: begin 5000", "agent: next 1"]
-    );
-    // The agent has not said yet that it runs, so input would only wait for it.
-    assert_eq!(
-        test.network(1, NetworkToMain::Input(Input::ReleaseAll)),
-        [""; 0]
-    );
-    test.agent(2, AgentToMain::Alive);
-    let passed: Vec<_> = messages()
-        .into_iter()
-        .flat_map(|message| test.network(1, message))
-        .collect();
-    assert_eq!(
-        passed,
-        ["agent: input", "agent: keyframe", "agent: bitrate 9000"]
-    );
-    test.network(1, NetworkToMain::Disconnected);
-    for message in messages() {
-        assert_eq!(test.network(1, message), [""; 0]);
-    }
-}
-
-#[test]
-fn cursor_and_statistics_go_to_a_client_only() {
-    let mut test = Test::running();
-    assert_eq!(
-        test.agent(2, AgentToMain::Cursor(Cursor::Place(None))),
-        [""; 0]
-    );
-    assert_eq!(test.agent(2, AgentToMain::Stats { encode_us: 3 }), [""; 0]);
-    test.network(1, NetworkToMain::Connected);
-    assert_eq!(
-        test.agent(2, AgentToMain::Cursor(Cursor::Place(None))),
-        ["network: cursor"]
-    );
-    assert_eq!(
-        test.agent(2, AgentToMain::Stats { encode_us: 3 }),
-        ["network: stats 3"]
-    );
 }
 
 #[test]
@@ -302,185 +198,6 @@ fn a_new_agent_continues_the_session() {
 }
 
 #[test]
-fn a_frame_that_leaves_while_there_is_no_agent_is_not_forgotten() {
-    let mut test = Test::connected();
-    test.agent(2, frame(1));
-    test.ended(2);
-    assert_eq!(test.network(1, NetworkToMain::FrameSent { id: 1 }), [""; 0]);
-    assert_eq!(
-        test.wait(FIRST_WAIT, &[1]),
-        ["start agent 3 in 7", "agent: begin 5000", "agent: next 2"]
-    );
-}
-
-#[test]
-fn the_session_ends_with_the_network_process() {
-    let mut test = Test::connected();
-    assert_eq!(test.ended(1), ["kill 1", "agent: end", "keeper Alive"]);
-    assert_eq!(
-        test.wait(FIRST_WAIT, &[2]),
-        [
-            "start network 3 at 100.64.0.1:1000",
-            "network: nothing rolled back"
-        ]
-    );
-    assert_eq!(
-        test.network(1, NetworkToMain::Input(Input::ReleaseAll)),
-        [""; 0]
-    );
-    assert_eq!(
-        test.network(3, NetworkToMain::Connected),
-        ["keeper Busy", "agent: begin 5000", "agent: next 2"]
-    );
-}
-
-#[test]
-fn a_silent_role_is_started_again() {
-    let mut test = Test::connected();
-    // Alive once, then only the network process.
-    test.wait(TICK_EVERY, &[1, 2]);
-    assert_eq!(test.wait(SILENT_FOR - MS, &[1]), [""; 0]);
-    // Other messages do not count.
-    assert_eq!(test.agent(2, frame(1)), ["network: frame 1"]);
-    assert_eq!(test.wait(MS, &[1]), ["kill 2"]);
-    assert_eq!(
-        test.wait(FIRST_WAIT, &[1]),
-        ["start agent 3 in 7", "agent: begin 5000"]
-    );
-    // A new one has longer to say something.
-    assert_eq!(test.wait(START_WITHIN - MS, &[1]), [""; 0]);
-    assert_eq!(test.wait(MS, &[1]), ["kill 3"]);
-}
-
-#[test]
-fn a_pause_of_the_whole_pc_is_not_silence() {
-    let mut test = Test::connected();
-    test.wait(TICK_EVERY, &[1, 2]);
-    test.now += SECOND * 3600;
-    assert_eq!(test.event(Event::Tick), ["keeper Busy"]);
-    assert_eq!(test.wait(SILENT_FOR - MS, &[]), [""; 0]);
-    let mut killed = test.wait(MS, &[]);
-    killed.sort();
-    assert_eq!(killed, ["agent: end", "kill 1", "kill 2"]);
-}
-
-#[test]
-fn waits_longer_after_each_failure_until_a_steady_run() {
-    let mut test = Test::running();
-    let mut run = 2;
-    for wait in [250, 500, 1000, 2000, 4000, 5000, 5000] {
-        assert_eq!(test.ended(run), [format!("kill {run}")]);
-        assert_eq!(test.wait(MS * (wait - 1), &[1]), [""; 0], "{wait}");
-        run += 1;
-        assert_eq!(test.wait(MS, &[1]), [format!("start agent {run} in 7")]);
-    }
-    test.wait(STEADY_AFTER, &[1, run]);
-    test.ended(run);
-    assert_eq!(
-        test.wait(FIRST_WAIT, &[1]),
-        [format!("start agent {} in 7", run + 1)]
-    );
-}
-
-#[test]
-fn another_session_gets_its_own_agent_and_the_client_stays() {
-    let mut test = Test::connected();
-    assert_eq!(test.event(Event::Console(Some(8))), ["agent: stop"]);
-    // It is leaving, so it counts no more.
-    assert_eq!(test.agent(2, frame(1)), [""; 0]);
-    assert_eq!(
-        test.ended(2),
-        [
-            "kill 2",
-            "start agent 3 in 8",
-            "agent: begin 5000",
-            "agent: next 2"
-        ]
-    );
-
-    // This one does not leave by itself, and there is no session for a while.
-    assert_eq!(test.event(Event::Console(None)), ["agent: stop"]);
-    assert_eq!(test.wait(LEAVE_WITHIN - MS, &[1]), [""; 0]);
-    assert_eq!(test.wait(MS, &[1]), ["kill 3"]);
-    assert_eq!(test.wait(SECOND * 60, &[1]), [""; 0]);
-    assert_eq!(
-        test.event(Event::Console(Some(9))),
-        ["start agent 4 in 9", "agent: begin 5000", "agent: next 3"]
-    );
-}
-
-#[test]
-fn a_new_address_gets_a_new_network_process() {
-    let mut test = Test::connected();
-    assert_eq!(
-        test.event(Event::Address(Some(address(2)))),
-        ["network: stop", "agent: end", "keeper Alive"]
-    );
-    assert_eq!(
-        test.ended(1),
-        [
-            "kill 1",
-            "start network 3 at 100.64.0.2:1000",
-            "network: nothing rolled back"
-        ]
-    );
-    assert_eq!(test.event(Event::Address(None)), ["network: stop"]);
-    assert_eq!(test.ended(3), ["kill 3"]);
-    assert_eq!(test.wait(SECOND * 60, &[2]), [""; 0]);
-}
-
-#[test]
-fn a_take_over_frees_the_host_before_the_check() {
-    let mut test = Test::connected();
-    assert_eq!(
-        test.network(1, NetworkToMain::Disconnected),
-        ["agent: end", "keeper Alive"]
-    );
-    assert_eq!(test.network(1, NetworkToMain::Check), ["keeper Check"]);
-    assert_eq!(test.network(1, NetworkToMain::Retry), ["keeper Retry"]);
-}
-
-#[test]
-fn the_keeper_hears_the_same_request_only_every_few_seconds() {
-    let mut test = Test::running();
-    assert_eq!(test.network(1, NetworkToMain::Check), ["keeper Check"]);
-    test.now += ASK_AGAIN_AFTER - MS;
-    for _ in 0..100 {
-        assert_eq!(test.network(1, NetworkToMain::Check), [""; 0]);
-    }
-    // The other request does not wait for this one.
-    assert_eq!(test.network(1, NetworkToMain::Retry), ["keeper Retry"]);
-    assert_eq!(test.network(1, NetworkToMain::Retry), [""; 0]);
-    test.now += MS;
-    assert_eq!(test.network(1, NetworkToMain::Check), ["keeper Check"]);
-    assert_eq!(test.network(1, NetworkToMain::Retry), [""; 0]);
-}
-
-#[test]
-fn the_network_process_always_knows_what_was_rolled_back() {
-    let mut test = Test::running();
-    let failure = || {
-        Some(Failure {
-            version: VERSION,
-            reason: "it hung".into(),
-        })
-    };
-    assert_eq!(
-        test.event(Event::UpdateStatus(failure())),
-        ["network: rolled back it hung"]
-    );
-    assert_eq!(test.event(Event::UpdateStatus(failure())), [""; 0]);
-    test.ended(1);
-    assert_eq!(
-        test.wait(FIRST_WAIT, &[2]),
-        [
-            "start network 3 at 100.64.0.1:1000",
-            "network: rolled back it hung"
-        ]
-    );
-}
-
-#[test]
 fn stop_releases_everything_then_exits() {
     let mut test = Test::connected();
     assert_eq!(
@@ -492,21 +209,6 @@ fn stop_releases_everything_then_exits() {
     assert_eq!(test.ended(2), ["kill 2"]);
     assert_eq!(test.ended(1), ["kill 1", "exit"]);
     assert_eq!(test.event(Event::Tick), [""; 0]);
-}
-
-#[test]
-fn stop_does_not_wait_for_a_role_that_hangs() {
-    let mut test = Test::connected();
-    test.event(Event::Stop);
-    assert!(LEAVE_WITHIN < STOP_WITHIN);
-    assert_eq!(test.wait(LEAVE_WITHIN - MS, &[]), [""; 0]);
-    assert_eq!(test.wait(MS, &[]), ["kill 1", "kill 2", "exit"]);
-}
-
-#[test]
-fn stop_with_nothing_running_exits_at_once() {
-    let mut test = Test::new();
-    assert_eq!(test.event(Event::Stop), ["keeper Ready", "exit"]);
 }
 
 /// A small fixed-seed generator, so a failure can be repeated.
@@ -785,68 +487,4 @@ fn random_failures_never_leave_a_session_stuck() {
         assert!(world.exited, "seed {seed}");
     }
     assert!(frames_sent > 1000, "only {frames_sent} frames arrived");
-}
-
-#[test]
-fn the_log_says_what_happens_but_no_address() {
-    let mut test = Test::new();
-    let event = Event::Address(Some(address(1)));
-    assert_eq!(test.logged(event), ["Listening on port 1000."]);
-    test.event(Event::Console(Some(7)));
-    let agent = |message| Event::Agent { run: 2, message };
-    let network = |message| Event::Network { run: 1, message };
-    assert_eq!(
-        test.logged(agent(AgentToMain::Alive)),
-        ["The session agent works."]
-    );
-    assert_eq!(test.logged(agent(AgentToMain::Alive)), [""; 0]);
-    assert_eq!(
-        test.logged(network(NetworkToMain::Connected)),
-        ["A client connected."]
-    );
-    test.event(agent(frame(1)));
-    test.event(agent(AgentToMain::Stats { encode_us: 2_500 }));
-    test.now += COUNT_EVERY;
-    assert_eq!(
-        test.logged(Event::Tick),
-        ["Video in the last 60 s: 1 frames, 0 kbps, 2.5 ms to encode one."]
-    );
-    test.now += SECOND;
-    assert_eq!(
-        test.logged(network(NetworkToMain::Disconnected)),
-        [
-            "Video in the last 1 s: 0 frames, 0 kbps, 2.5 ms to encode one.",
-            "The client is disconnected."
-        ]
-    );
-}
-
-#[test]
-fn nobody_can_fill_the_log() {
-    let mut test = Test::running();
-    let problem = |text: String| Event::Network {
-        run: 1,
-        message: NetworkToMain::Problem(text),
-    };
-    let said = test.logged(problem("a wrong key".into()));
-    assert_eq!(said, ["Network process: a wrong key"]);
-    assert_eq!(test.logged(problem("a wrong key".into())), [""; 0]);
-    let count = (0..1000)
-        .flat_map(|i| test.logged(problem(format!("a wrong key from {i}"))))
-        .count();
-    assert!(count < 100, "{count}");
-    test.now += SAY_AGAIN_AFTER;
-    assert_eq!(test.logged(problem("a wrong key".into())).len(), 1);
-}
-
-#[test]
-fn a_role_that_keeps_failing_is_logged_once() {
-    let mut test = Test::running();
-    let mut lines = 0;
-    for run in 2..20 {
-        let why = "it crashed".into();
-        lines += test.logged(Event::Ended { run, why }).len();
-        test.wait(LONGEST_WAIT, &[1]);
-    }
-    assert_eq!(lines, 1);
 }

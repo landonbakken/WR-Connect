@@ -446,7 +446,7 @@ impl<W: World> Run<'_, W> {
             let mut clippy = vec!["clippy"];
             clippy.extend(common);
             // Not --workspace: that adds the client, which needs libraries that this PC may not
-            // have, and is not part of a release yet. The checks on GitHub include it.
+            // have, and is not part of a release yet. Test it by hand: cargo test -p wr-connect-client.
             clippy.extend(["--all-targets", "--", "-D", "warnings"]);
             self.cargo(&clippy, &[])?;
             let mut test = vec!["test"];

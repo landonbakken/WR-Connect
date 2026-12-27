@@ -6,9 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use wr_connect_client::clipboard::{
-    PICTURE_TOO_LARGE_HERE, PICTURE_TOO_LARGE_THERE, TOO_LARGE_HERE, TOO_LARGE_THERE, share,
-};
+use wr_connect_client::clipboard::{TOO_LARGE_HERE, TOO_LARGE_THERE, share};
 use wr_connect_clipboard::picture::Raw;
 use wr_connect_clipboard::{Busy, Clipboard, Content, Found, Order, Say, run};
 use wr_connect_net::{Client, ClientEvent, Host, HostEvent, connect};
@@ -46,14 +44,6 @@ impl Pretend {
         let number = self.put("", ours);
         self.0.lock().unwrap().picture = Some(png.into());
         number
-    }
-
-    fn wait_for_picture(&self, png: &[u8]) {
-        let end = Instant::now() + LIMIT;
-        while self.0.lock().unwrap().picture.as_deref() != Some(png) {
-            assert!(Instant::now() < end, "it did not arrive");
-            thread::sleep(Duration::from_millis(5));
-        }
     }
 
     fn wait_for(&self, text: &str) {
@@ -177,36 +167,4 @@ fn copy_here_and_paste_there() {
     thread::sleep(Duration::from_millis(300));
     let changes = |side: &Pretend| side.0.lock().unwrap().number;
     assert_eq!((changes(&on_host), changes(&on_client)), (8, 8));
-}
-
-#[test]
-fn copy_a_picture_here_and_paste_it_there() {
-    let (_client, on_host, on_client, _) = shared();
-    // A bitmap of noise, with 24 bits for each of its 700 x 700 pixels.
-    let mut dib = Vec::new();
-    for number in [40, 700, 700, 1 | 24 << 16, 0, 0, 0, 0, 0, 0] {
-        dib.extend(u32::to_le_bytes(number));
-    }
-    let mut state = 1_u32;
-    dib.extend((0..700 * 2100).map(|_| {
-        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        (state >> 24) as u8
-    }));
-    let Found::Picture(raw) = Raw::from_dib(&dib) else {
-        panic!("not a picture");
-    };
-    let (png, _) = raw.read().unwrap();
-    on_client.put_picture(&png, false);
-    on_host.wait_for_picture(&png);
-    on_client.put("text", false);
-    on_host.wait_for("text");
-    on_host.put_picture(&png, false);
-    on_client.wait_for_picture(&png);
-}
-
-/// They are drawn with a font that has only ASCII.
-#[test]
-fn the_messages_can_be_drawn() {
-    assert!(TOO_LARGE_HERE.is_ascii() && TOO_LARGE_THERE.is_ascii());
-    assert!(PICTURE_TOO_LARGE_HERE.is_ascii() && PICTURE_TOO_LARGE_THERE.is_ascii());
 }

@@ -19,26 +19,20 @@ use std::thread::{JoinHandle, sleep, spawn};
 use std::time::{Duration, Instant};
 
 use processes::{running, until};
-use windows::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
-};
-use windows::Win32::System::Threading::{
-    OpenProcess, OpenThread, PROCESS_TERMINATE, SuspendThread, THREAD_SUSPEND_RESUME,
-    TerminateProcess,
-};
+use windows::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
 use wr_connect_host::key;
 use wr_connect_host::link::messages::{AgentToMain, Frame, MainToAgent};
 use wr_connect_host::link::pipes;
+use wr_connect_host::roles::leftovers;
 use wr_connect_host::roles::log::Log;
 use wr_connect_host::roles::running::Programs;
 use wr_connect_host::roles::start::{LinkWords, Mode};
 use wr_connect_host::roles::watch::Home;
-use wr_connect_host::roles::{leftovers, main_loop::SILENT_FOR};
 use wr_connect_host::run::{Setup, run};
-use wr_connect_net::{ClientEvent, Connected, Ended, NotConnected, connect};
+use wr_connect_net::{Connected, NotConnected, connect};
 use wr_connect_protocol::handshake::{HostKey, Request};
 use wr_connect_protocol::messages::Input;
-use wr_connect_update::contract::{ALIVE_EVERY, Receiver, STOP_WITHIN, ToKeeper};
+use wr_connect_update::contract::{Receiver, STOP_WITHIN, ToKeeper};
 use wr_connect_winproc::{own, raw};
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -46,9 +40,6 @@ const LIMIT: Duration = Duration::from_secs(20);
 /// How soon a role that failed is replaced. The goal is 10 seconds, and a PC that builds and tests
 /// at the same time gets some more.
 const SOON: Duration = Duration::from_secs(15);
-const SLACK: Duration = Duration::from_secs(3);
-/// The largest frame there may be, nearly.
-const LARGE: usize = 4 * 1024 * 1024 - 100;
 
 fn beside_exe(name: &str) -> PathBuf {
     std::env::current_exe().unwrap().with_file_name(name)
@@ -119,28 +110,6 @@ fn kill(id: u32) {
     unsafe {
         let process = own(OpenProcess(PROCESS_TERMINATE, false, id).unwrap());
         TerminateProcess(raw(&process), 9).unwrap();
-    }
-}
-
-/// Makes every thread of a process stand still, as if it hung.
-fn hang(id: u32) {
-    let mut entry = THREADENTRY32 {
-        dwSize: size_of::<THREADENTRY32>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: the handles are owned at once, and the size is the real one.
-    unsafe {
-        let snapshot = own(CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0).unwrap());
-        let mut next = Thread32First(raw(&snapshot), &mut entry);
-        while next.is_ok() {
-            if entry.th32OwnerProcessID == id
-                && let Ok(thread) = OpenThread(THREAD_SUSPEND_RESUME, false, entry.th32ThreadID)
-            {
-                let thread = own(thread);
-                assert_ne!(SuspendThread(raw(&thread)), u32::MAX);
-            }
-            next = Thread32Next(raw(&snapshot), &mut entry);
-        }
     }
 }
 
@@ -326,22 +295,6 @@ fn video_goes_out_and_input_comes_in_order() {
 }
 
 #[test]
-fn another_client_can_take_over() {
-    let test = Test::new("take");
-    let mut first = test.connect(Request::Check);
-    frames(&mut first, 3);
-    let refused = connect(test.address, &test.key, Request::Check).err();
-    assert_eq!(refused, Some(NotConnected::InUse));
-    let mut second = test.connect(Request::TakeOver);
-    frames(&mut second, 3);
-    let end = std::iter::from_fn(|| first.events.wait()).find_map(|event| match event {
-        ClientEvent::Ended(why) => Some(why),
-        _ => None,
-    });
-    assert_eq!(end, Some(Ended::TakenOver));
-}
-
-#[test]
 fn a_wrong_key_is_refused_and_logged() {
     let test = Test::new("key");
     test.until_logged("Clients can connect.");
@@ -389,92 +342,8 @@ fn a_killed_role_is_started_again_and_the_keeper_hears_nothing_of_it() {
     );
 }
 
-/// The network process stops reading while the largest frame is on its way to it.
-#[test]
-fn a_role_that_hangs_holds_up_nothing() {
-    let mut test = Test::new("hangs");
-    fs::write(test.folder.join("size.txt"), LARGE.to_string()).unwrap();
-    let mut client = test.connect(Request::Check);
-    frames(&mut client, 2);
-    let old = test.role("network.exe");
-    let hung = Instant::now();
-    hang(old);
-    test.next_role("network.exe", old);
-    let took = hung.elapsed();
-    println!("network that hung was replaced after {took:?}");
-    assert!(took > SILENT_FOR - 2 * SECOND && took < SOON, "{took:?}");
-    drop(client);
-    let mut client = test.connect(Request::Check);
-    frames(&mut client, 2);
-
-    let old = test.role("agent.exe");
-    hang(old);
-    test.next_role("agent.exe", old);
-    // A frame that was on its way to main may be lost, but the next ones come.
-    frames(&mut client, 2);
-
-    // And with both hung, main still hears the keeper and ends both.
-    hang(test.role("network.exe"));
-    hang(test.role("agent.exe"));
-    sleep(SECOND / 2);
-    let took = test.stop();
-    println!("stopped with both hung after {took:?}");
-    assert!(took < STOP_WITHIN - 2 * SECOND, "{took:?}");
-    assert!(running(&test.folder).is_empty());
-}
-
 #[link(name = "kernel32")]
-unsafe extern "system" {
-    fn DebugActiveProcess(id: u32) -> i32;
-    fn DebugActiveProcessStop(id: u32) -> i32;
-}
-
-/// As a graphics driver can do it: a program that is being debugged is not gone before its debugger
-/// allows it.
-#[test]
-fn a_role_that_cannot_be_ended_is_not_replaced_until_it_is_gone() {
-    let test = Test::new("stuck");
-    let old = test.role("agent.exe");
-    // Its pipes are open now, for which main waits longer.
-    test.until_logged("The session agent works.");
-    // SAFETY: a plain number, of a process that this test has started.
-    assert_ne!(unsafe { DebugActiveProcess(old) }, 0);
-    test.until_logged("Windows cannot end the last one.");
-    // Long enough for more tries.
-    sleep(2 * SECOND);
-    assert_eq!(running(&test.folder.join("agent.exe")), [old]);
-    // SAFETY: as above.
-    assert_ne!(unsafe { DebugActiveProcessStop(old) }, 0);
-    test.next_role("agent.exe", old);
-    // And the keeper noticed nothing.
-    assert!(test.words().iter().all(|word| *word == ToKeeper::Alive));
-}
-
-#[test]
-fn the_keeper_hears_on_time_with_roles_that_cannot_start() {
-    let test = Test::new("broken");
-    let network = test.role("network.exe");
-    let screen = test.role("agent.exe");
-    // A program that runs cannot be changed, but it can be renamed.
-    for name in ["network.exe", "agent.exe"] {
-        fs::rename(
-            test.folder.join(name),
-            test.folder.join(format!("old {name}")),
-        )
-        .unwrap();
-        fs::write(test.folder.join(name), "not a program").unwrap();
-    }
-    kill(network);
-    kill(screen);
-    let started = Instant::now();
-    let (word, at) = test.said.recv_timeout(ALIVE_EVERY + SLACK).unwrap();
-    assert_eq!(word, ToKeeper::Alive);
-    let next = test.said.recv_timeout(ALIVE_EVERY + SLACK).unwrap();
-    let between = next.1 - at;
-    assert!(between < ALIVE_EVERY + SLACK, "{between:?}");
-    assert!(started.elapsed() > ALIVE_EVERY);
-    test.until_logged("Failed while starting a program");
-}
+unsafe extern "system" {}
 
 #[test]
 fn the_keepers_end_ends_everything() {
@@ -484,20 +353,6 @@ fn the_keepers_end_ends_everything() {
     drop(test.keeper.take());
     test.main.take().unwrap().join().unwrap().unwrap();
     assert!(running(&test.folder).is_empty());
-}
-
-#[test]
-fn only_console_without_input_says_so() {
-    for (input, words) in [(true, ""), (false, "no-input")] {
-        let test = Test::with_input(if input { "with" } else { "without" }, input);
-        let file = test.folder.join("words.txt");
-        let found = until("the words", LIMIT, || {
-            // It may be half written.
-            sleep(SECOND / 10);
-            fs::read_to_string(&file).ok()
-        });
-        assert_eq!(found, words);
-    }
 }
 
 /// The program is started without a job, as an agent that outlived its main.

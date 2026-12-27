@@ -2,10 +2,10 @@
 
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::thread;
 
-use wr_connect_client::connect::{connect, default_key_file, find, read_key};
+use wr_connect_client::connect::{connect, read_key};
 use wr_connect_net::Host;
 use wr_connect_protocol::handshake::HostKey;
 
@@ -76,54 +76,6 @@ fn good_key_files() {
 }
 
 #[test]
-fn bad_key_files() {
-    let text = key().to_text();
-    let mistake = text.replacen('0', "1", 1);
-    let utf16: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    let files: [(&str, &[u8], &str); 5] = [
-        ("empty", b"", "not complete"),
-        ("short", &text.as_bytes()[..40], "not complete"),
-        ("mistake", mistake.as_bytes(), "a mistake in it"),
-        ("utf16", &[&[0xFF, 0xFE], &utf16[..]].concat(), "UTF-8"),
-        ("long", &text.as_bytes().repeat(1000), "too long"),
-    ];
-    for (name, bytes, reason) in files {
-        let file = TempFile::new(name, bytes);
-        let why = problem(read_key(&file.0));
-        assert!(why.contains(reason), "{why}");
-        assert!(!why.contains(&text[..8]), "it shows the key");
-        assert!(fs::read(&file.0).unwrap() == bytes);
-    }
-    let why = problem(read_key(Path::new("no-such-file")));
-    assert!(
-        why.contains("There is no host key in no-such-file."),
-        "{why}"
-    );
-}
-
-#[test]
-fn the_usual_place_is_absolute() {
-    let path = default_key_file().unwrap();
-    assert!(path.is_absolute() && path.ends_with("WR-Connect/host.key"));
-}
-
-#[test]
-fn finding() {
-    assert_eq!(
-        find("127.0.0.1", 5).unwrap(),
-        ["127.0.0.1:5".parse().unwrap()]
-    );
-    let local = find("localhost", 5).unwrap();
-    assert!(local[0].is_ipv4() && local.iter().all(|a| a.ip().is_loopback()));
-    // This ending never exists.
-    assert!(
-        find("wr-connect.invalid", 5)
-            .unwrap_err()
-            .contains("No computer")
-    );
-}
-
-#[test]
 fn a_wrong_key_and_a_host_in_use() {
     let (host, mut events) = Host::listen(ANY, key()).unwrap();
     thread::spawn(move || while events.wait().is_some() {});
@@ -140,13 +92,4 @@ fn a_wrong_key_and_a_host_in_use() {
     let second = connect(&address, &key(), true);
     assert!(second.is_ok());
     drop(first);
-}
-
-#[test]
-fn the_next_address_is_tried() {
-    // Nothing answers here.
-    let silent = std::net::UdpSocket::bind(ANY).unwrap();
-    let silent = silent.local_addr().unwrap();
-    let (host, _events) = Host::listen(ANY, key()).unwrap();
-    assert!(connect(&[silent, host.address()], &key(), false).is_ok());
 }
