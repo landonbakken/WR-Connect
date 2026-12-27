@@ -26,10 +26,10 @@ Standing rules, not tasks.
 
 Built for Windows and published in 0.1.6. The video was tried between two computers; what is listed here was not. Keep OS-dependent code in its own files for Ubuntu.
 
-- Fix the client's loudness changing with the host's mute (`crates/host/src/roles/helper/loopback.rs`). Done when muting and unmuting the host makes no difference on the client.
-  Seen in 0.1.6: unmuted, the sound follows the host's volume; muted, it arrives at full volume. The code assumes Windows copies the sound before volume and mute, which is not so on that host. The cause is not confirmed.
 - Owner try-out, then stop.
   Sound: laptop sleep and wake. (Clean and in time for 3 minutes: passed. Headphones: skipped, the owner assumes it works.)
+  After the next release: the host's volume and mute change nothing on the client, and sound goes on when the host's sound device changes.
+  Also after it: minimize windows on a mostly still desktop with `--stats` on. In 0.1.6 that stuttered (delay up to 1.6 s) and a video did not. The rate no longer rises untested, which helped in simulations, but those never showed more than 0.4 s, so there may be another cause.
   Hotkeys: immersive on, Alt+Tab, Alt+Shift+Tab, Alt+Esc, Alt+F4, Win alone and with Tab, D, E, R, V, arrows and Shift+S, Ctrl+Esc, Ctrl+Shift+Esc and Print Screen act only on the host; off, only on the client. Ctrl+Shift+I always toggles, no stuck key.
   Volume and mute act once, on the client. Play/pause, stop, next, previous act once: host with the mode on, client with it off.
   Clipboard, both ways: text with accents, emoji and lines, about 1 MB, and too much; pictures from Snipping Tool, a browser, Paint and Office; Excel cells stay text; a password is not sent; a large picture while typing.

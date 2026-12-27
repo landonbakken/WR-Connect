@@ -8,7 +8,7 @@
 //! a new one.
 
 mod clipboard;
-mod loopback;
+pub mod loopback;
 pub mod pulse;
 pub mod sound;
 

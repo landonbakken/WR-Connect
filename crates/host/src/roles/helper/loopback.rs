@@ -1,27 +1,34 @@
-//! A copy of everything that Windows plays on the default device, which goes on playing it.
+//! A copy of everything that Windows plays, which goes on playing it.
 //!
-//! Windows takes the copy before the device's volume and mute, unless a program asks for the
-//! opposite. So the client hears the host even while its speakers are muted.
+//! It is taken from the programs and not from the device. With some devices a copy from there
+//! follows the volume and becomes loud when muted. Only the client's volume should count.
 
+use std::mem::ManuallyDrop;
 use std::os::windows::io::OwnedHandle;
 use std::ptr::null_mut;
 use std::slice;
+use std::sync::mpsc;
 use std::time::Duration;
 
-use windows::Win32::Foundation::{ERROR_NOT_FOUND, RPC_E_CHANGED_MODE};
+use windows::Win32::Foundation::{ERROR_TIMEOUT, RPC_E_CHANGED_MODE};
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR, AUDCLNT_E_DEVICE_INVALIDATED,
     AUDCLNT_E_RESOURCES_INVALIDATED, AUDCLNT_E_SERVICE_NOT_RUNNING, AUDCLNT_SHAREMODE_SHARED,
     AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-    AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioCaptureClient,
-    IAudioClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX, eConsole,
-    eRender,
+    AUDCLNT_STREAMFLAGS_LOOPBACK, AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0,
+    AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
+    ActivateAudioInterfaceAsync, IActivateAudioInterfaceAsyncOperation,
+    IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl,
+    IAudioCaptureClient, IAudioClient, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+    VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVEFORMATEX,
 };
-use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+use windows::Win32::System::Com::StructuredStorage::{
+    PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
 };
+use windows::Win32::System::Com::{BLOB, COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
-use windows::core::{Error, HRESULT, Result};
+use windows::Win32::System::Variant::VT_BLOB;
+use windows::core::{Error, HRESULT, IUnknown, Interface, Ref, Result, implement};
 use wr_connect_protocol::sound::{CHANNELS, RATE};
 use wr_connect_update::Outcome;
 use wr_connect_winproc::{own, raw};
@@ -30,14 +37,81 @@ use crate::video::{Explain, explain, now_us};
 
 /// `WAVE_FORMAT_IEEE_FLOAT`.
 const FLOAT: u16 = 3;
-/// How much the device keeps while this thread is held up, in units of 100 ns: 200 ms.
+/// How long Windows may take to open the copy.
+const OPEN_LIMIT: Duration = Duration::from_secs(5);
+/// How much Windows keeps while this thread is held up, in units of 100 ns: 200 ms.
 const KEEPS: i64 = 2_000_000;
 
-pub struct Devices(IMMDeviceEnumerator);
+/// Tells the thread that waits in [`activate`].
+#[implement(IActivateAudioInterfaceCompletionHandler)]
+struct Done(mpsc::Sender<()>);
 
-impl Devices {
-    /// Everything here must stay on the thread that calls this.
-    pub fn new() -> Outcome<Self> {
+impl IActivateAudioInterfaceCompletionHandler_Impl for Done_Impl {
+    fn ActivateCompleted(&self, _: Ref<IActivateAudioInterfaceAsyncOperation>) -> Result<()> {
+        // It fails only if nobody waits any more.
+        let _ = self.0.send(());
+        Ok(())
+    }
+}
+
+/// What all programs play, except the process `without` and those it started.
+fn activate(without: u32) -> Result<IAudioClient> {
+    let mut what = AUDIOCLIENT_ACTIVATION_PARAMS {
+        ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+        Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+            ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+                TargetProcessId: without,
+                ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+            },
+        },
+    };
+    // Dropping it would free `what`, which is not Windows' to free.
+    let words = ManuallyDrop::new(PROPVARIANT {
+        Anonymous: PROPVARIANT_0 {
+            Anonymous: ManuallyDrop::new(PROPVARIANT_0_0 {
+                vt: VT_BLOB,
+                Anonymous: PROPVARIANT_0_0_0 {
+                    blob: BLOB {
+                        cbSize: size_of_val(&what) as u32,
+                        pBlobData: (&raw mut what).cast(),
+                    },
+                },
+                ..Default::default()
+            }),
+        },
+    });
+    let (done, wait) = mpsc::channel();
+    let done: IActivateAudioInterfaceCompletionHandler = Done(done).into();
+    // SAFETY: `words` and `what` live until the end of this function. Windows copies them in the
+    // call. The out pointers are valid, and the type matches the one that was asked for.
+    unsafe {
+        let started = ActivateAudioInterfaceAsync(
+            VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+            &IAudioClient::IID,
+            Some(&*words),
+            &done,
+        )?;
+        if wait.recv_timeout(OPEN_LIMIT).is_err() {
+            return Err(ERROR_TIMEOUT.to_hresult().into());
+        }
+        let (mut result, mut client): (_, Option<IUnknown>) = (HRESULT(0), None);
+        started.GetActivateResult(&mut result, &mut client)?;
+        result.ok()?;
+        client.ok_or_else(Error::empty)?.cast()
+    }
+}
+
+pub struct Loopback {
+    client: IAudioClient,
+    capture: IAudioCaptureClient,
+    /// Windows sets it when there is something to read.
+    arrived: OwnedHandle,
+}
+
+impl Loopback {
+    /// What all programs play, except the process `without` and those it started, because Windows
+    /// wants one to leave out. It must stay on the thread that calls this.
+    pub fn open(without: u32) -> Outcome<Self> {
         // Once for the thread, because each successful call would have to be undone by one more.
         thread_local! {
             // SAFETY: no arguments.
@@ -47,54 +121,10 @@ impl Devices {
         if com != RPC_E_CHANGED_MODE {
             com.ok().explain("Starting COM for sound")?;
         }
-        // SAFETY: COM is started, and the type matches the class.
-        let devices = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) };
-        devices.explain("Looking for sound devices").map(Self)
+        Self::start(without).explain("Listening to what the PC plays")
     }
 
-    /// Makes `open` the default device, if it is not already. Without any device it is `None`, and
-    /// that is no error.
-    pub fn follow(&self, open: &mut Option<Loopback>) -> Outcome<()> {
-        // The role that ordinary programs play on.
-        // SAFETY: no pointers.
-        let device = match unsafe { self.0.GetDefaultAudioEndpoint(eRender, eConsole) } {
-            Err(e) if e.code() == ERROR_NOT_FOUND.to_hresult() => {
-                *open = None;
-                return Ok(());
-            }
-            device => device.explain("Looking for the default sound device")?,
-        };
-        let id = id(&device).explain("Asking for the name of the sound device")?;
-        if open.as_ref().is_some_and(|open| open.id == id) {
-            return Ok(());
-        }
-        // First, so that a device that cannot be opened does not leave the last one.
-        *open = None;
-        *open = Some(Loopback::open(&device, id).explain("Listening to what the PC plays")?);
-        Ok(())
-    }
-}
-
-fn id(device: &IMMDevice) -> Result<Vec<u16>> {
-    // SAFETY: the text is valid until it is freed here, and is not used after that.
-    unsafe {
-        let id = device.GetId()?;
-        let copy = id.as_wide().to_vec();
-        CoTaskMemFree(Some(id.0.cast_const().cast()));
-        Ok(copy)
-    }
-}
-
-pub struct Loopback {
-    id: Vec<u16>,
-    client: IAudioClient,
-    capture: IAudioCaptureClient,
-    /// Windows sets it when there is something to read.
-    arrived: OwnedHandle,
-}
-
-impl Loopback {
-    fn open(device: &IMMDevice, id: Vec<u16>) -> Result<Self> {
+    fn start(without: u32) -> Result<Self> {
         let block = (CHANNELS * size_of::<f32>()) as u16;
         let format = WAVEFORMATEX {
             wFormatTag: FLOAT,
@@ -108,14 +138,13 @@ impl Loopback {
         // SAFETY: the format is valid during the call, and the event lives as long as the client,
         // which is dropped first.
         unsafe {
-            let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
-            // Windows converts from whatever the device plays, surround sound included.
+            let client: IAudioClient = activate(without)?;
+            // Windows converts from whatever the programs play, surround sound included.
             client.Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
                 AUDCLNT_STREAMFLAGS_LOOPBACK
                     | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
-                    | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
-                    | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                    | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
                 KEEPS,
                 0,
                 &format,
@@ -126,7 +155,6 @@ impl Loopback {
             let capture = client.GetService()?;
             client.Start()?;
             Ok(Self {
-                id,
                 client,
                 capture,
                 arrived,
@@ -135,9 +163,9 @@ impl Loopback {
     }
 
     /// Waits up to `limit` for sound and gives all there is to `take`, with the time when it was
-    /// played on the clock of [`now_us`]. Nothing comes while nothing plays. After an error the
-    /// device has to be opened again. It has a text only if that is not simply because the device or
-    /// its format changed.
+    /// played on the clock of [`now_us`]. Nothing comes while nothing plays. After an error it
+    /// has to be opened again. It has a text only if that is not simply because the device or its
+    /// format changed.
     pub fn read(
         &self,
         limit: Duration,
@@ -187,7 +215,7 @@ impl Loopback {
 
 impl Drop for Loopback {
     fn drop(&mut self) {
-        // SAFETY: no arguments. If the device is gone, there is nothing to stop.
+        // SAFETY: no arguments. If the sound service is gone, there is nothing to stop.
         let _ = unsafe { self.client.Stop() };
     }
 }

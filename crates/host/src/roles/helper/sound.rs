@@ -13,14 +13,14 @@ use wr_connect_protocol::sound::{CHANNELS, PACKET_US, PACKET_VALUES, Packet, RAT
 use wr_connect_sound::{Encoder, Samples};
 use wr_connect_update::Outcome;
 
-use super::loopback::{Devices, Loopback};
+use super::loopback::Loopback;
 use super::pulse::Pulse;
 use crate::link::messages::{HelperToMain, MainToHelper};
 use crate::video::now_us;
 
-/// How often to look which device is the default one, and to try again after a failure.
-const LOOK_EVERY: Duration = Duration::from_millis(500);
-/// How long to wait for the device, which has something every 10 ms while anything plays.
+/// How soon to try again after a failure.
+const AGAIN_AFTER: Duration = Duration::from_millis(500);
+/// How long to wait for Windows, which has something every 10 ms while anything plays.
 const WAIT: Duration = Duration::from_millis(20);
 /// Without anything from the device for this long, nothing plays.
 const NOTHING_FOR_US: u64 = 50_000;
@@ -71,7 +71,7 @@ impl Problem {
     }
 }
 
-/// Sends sound until an order ends it, and returns that. No device is no error.
+/// Sends sound until an order ends it, and returns that.
 fn capture(
     orders: &Receiver<MainToHelper>,
     kbps: u32,
@@ -80,9 +80,8 @@ fn capture(
     pulse: &Pulse,
 ) -> Outcome<Option<MainToHelper>> {
     let mut packer = Packer::new(kbps, now_us())?;
-    let devices = Devices::new()?;
-    let mut device: Option<Loopback> = None;
-    let mut look_at = Instant::now();
+    let mut playing: Option<Loopback> = None;
+    let mut open_at = Instant::now();
     loop {
         pulse.beat();
         match orders.try_recv() {
@@ -92,14 +91,16 @@ fn capture(
             Err(TryRecvError::Empty) => {}
         }
         let now = Instant::now();
-        if now >= look_at {
-            look_at = now + LOOK_EVERY;
-            if let Err(why) = devices.follow(&mut device) {
-                problem.say(why, tell);
+        if playing.is_none() && now >= open_at {
+            open_at = now + AGAIN_AFTER;
+            // This process plays nothing.
+            match Loopback::open(std::process::id()) {
+                Ok(open) => playing = Some(open),
+                Err(why) => problem.say(why, tell),
             }
         }
-        let read = match &device {
-            Some(device) => device.read(WAIT, |samples, at_us| {
+        let read = match &playing {
+            Some(playing) => playing.read(WAIT, |samples, at_us| {
                 packer.add(samples, at_us, now_us(), tell)
             }),
             None => {
@@ -108,7 +109,7 @@ fn capture(
             }
         };
         if let Err(why) = read {
-            device = None;
+            playing = None;
             if let Some(why) = why {
                 problem.say(why, tell);
             }
