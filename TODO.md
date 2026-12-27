@@ -32,6 +32,7 @@ Built for Windows and published in 0.1.6. The video was tried between two comput
   Also after it: minimize windows on a mostly still desktop with `--stats` on. In 0.1.6 that stuttered (delay up to 1.6 s) and a video did not. The rate no longer rises untested, which helped in simulations, but those never showed more than 0.4 s, so there may be another cause.
   `--overlay` shows the statistics on the picture: readable, no cost in smoothness, and says direct or relayed correctly.
   `--hardware-decoding`: right colours, and compare the delay and battery use. Software is the default, because it was 2 to 3 ms faster up to about 8 Mbps.
+  Client window: first start asks only for the address, since the key is saved. Size, place, focus and mouse pointer from menu to session and back, also after a lost one. Text at the laptop's scaling. Volume, *Take over*, *Cancel*. `--stats` in the usual terminal, where the prompt now returns at once. A shortcut with a wrong host shows a message.
   Hotkeys: immersive on, Alt+Tab, Alt+Shift+Tab, Alt+Esc, Alt+F4, Win alone and with Tab, D, E, R, V, arrows and Shift+S, Ctrl+Esc, Ctrl+Shift+Esc and Print Screen act only on the host; off, only on the client. Ctrl+Shift+I always toggles, no stuck key.
   Volume and mute act once, on the client. Play/pause, stop, next, previous act once: host with the mode on, client with it off.
   Clipboard, both ways: text with accents, emoji and lines, about 1 MB, and too much; pictures from Snipping Tool, a browser, Paint and Office; Excel cells stay text; a password is not sent; a large picture while typing.
@@ -60,7 +61,7 @@ Measure before and after each change.
 ### Client updates
 
 - Package the Windows client with its libraries and add it to the release command. Done when a release carries it; if any build fails, publish nothing. Signing stays on the laptop.
-- Update the client before connecting, at launch and on *Connect*, with no skip. Done when it restarts and continues the connection itself. after: Package the Windows client, Build the client window
+- Update the client before connecting, at launch and on *Connect*, with no skip. Done when it restarts and continues the connection itself. after: Package the Windows client
   Follow the client rules in §10.
 - Keep the client's previous version and restore it if the new one fails to start. Done when a broken build rolls back. after: Update the client
 - Handle version mismatches. after: Update the client
@@ -70,9 +71,7 @@ Measure before and after each change.
 
 ### Client window and menus
 
-- Build the client window with `egui` in the SDL3 window: saved host, *Connect*, one-time host key entry and Settings. Design approved on 2026-12-27.
-  Keep the key in a file only that user can read (made by hand today). Settings: only quality (Low 8, Balanced 20, High 40 Mbps), volume, clipboard sync, start in immersive mode, update status (§9).
-- Add a small session menu when immersive mode is off: Ctrl+Alt+Del, lock host, desktop or game mouse, statistics, mute, disconnect. `[design]` after: Build the client window
+- Add a small session menu when immersive mode is off: Ctrl+Alt+Del, lock host, desktop or game mouse, statistics, mute, disconnect. `[design]`
 - Make Ctrl+Alt+Del (`SendSAS`) and host lock work from the menu; the installer sets the policy that allows it and tells the owner. after: Add a small session menu
 - Add game mouse mode: relative motion with locked pointer, switched only from the menu, never automatically when the host cursor hides. after: Add a small session menu
 - Reconnect automatically after an unexpected disconnect, last frame dimmed, until cancelled. Done when it survives a host restart.
@@ -81,7 +80,7 @@ Measure before and after each change.
 
 Other people reach the owner's host. The owner's wish (2026-12-27): install WR-Connect, sign in to Tailscale, enter a key from the owner, connect, and nothing else. Fewer steps are better.
 
-- Connect a guest with one invite from the owner. `[design]` after: Package the Windows client, Build the client window
+- Connect a guest with one invite from the owner. `[design]` after: Package the Windows client
   The owner approved one invite and no account on 2026-12-27; the detailed design still needs a yes. Tailscale built into the client (`tsnet`, a Go library), so there is nothing else to install and no account. The invite holds the host's address, the shared host key, and a Tailscale key that works once and joins the guest's client as a tagged device that may reach only the host's port. Done when a PC without Tailscale goes from download to connected with only the invite.
   Try first: speed and delay next to the normal Tailscale program, UDP from Rust (its C library may lack it), size, licence, and a PC that already runs Tailscale. If it is too slow: fetch Tailscale's own installer, sign in, and accept a shared host.
   An invite is a secret: it expires, works for one computer, and is never logged.
