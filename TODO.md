@@ -2,7 +2,7 @@
 
 A personal remote desktop: Windows host, Windows and Ubuntu client, over Tailscale. Spec: [docs/PLAN.md](docs/PLAN.md), cited as `§`. Delete finished items.
 
-**Status:** remote control from a Windows client works. Stage 1 (0.1.6) waits for the owner's try-out.
+**Status:** remote control from a Windows client works. Stage 1 (0.1.6) and Stage 2 (not released yet) wait for the owner's try-out.
 
 **Tags:** `[design]` owner approves a choice first. `[alone]` nothing runs beside it. `after:` needs that item merged. `(?)` unclear, best guess given.
 
@@ -35,14 +35,12 @@ Built for Windows and published in 0.1.6. The video was tried between two comput
 
 ## Stage 2: Advanced systems
 
-### Advanced screenshot
-
-- Make Win+Shift+S in immersive mode screenshot the host and put it on the client's clipboard at full quality. Done when it pastes on the client as a picture and as a file.
-  Send the Snipping Tool's picture as PNG (§8); save it in the small-files temporary folder and put picture and file on the clipboard. Only Snipping Tool pictures count. Try the owner's usual programs.
+Built and merged after 0.1.6, not in a release yet. Never tried on two computers or with the real clipboard.
 
 - Owner try-out, then stop: files both ways, the long-paste question, screenshots.
   Files, both ways, Explorer to Explorer: one, several, a folder; Explorer stays usable. Cancel a large paste; disconnect and close the client during one: an error, no half file. Copy text and watch video during one. Disconnect after copying: paste goes away, normal copying still works.
   Small files, both ways: paste into the usual chat apps. Large ones: the question comes once per paste, in front, on the pasting computer. Cancel it for a folder copied in Explorer and pasted with Ctrl+V: no error box, no empty folders.
+  Screenshot: Win+Shift+S in immersive mode pastes on the client as a picture (Paint, Office, chat apps) and as a file (Explorer). If only as a picture, the host did not recognise the Snipping Tool: fix the program names in `crates/clipboard/src/windows/snip.rs`.
 
 ## Stage 3: Performance
 
