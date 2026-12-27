@@ -2,7 +2,7 @@
 
 A personal remote desktop: Windows host, Windows and Ubuntu client, over Tailscale. Spec: [docs/PLAN.md](docs/PLAN.md), cited as `§`. Delete finished items.
 
-**Status:** remote control from a Windows client works. Stage 1 (0.1.5) waits for the owner's try-out.
+**Status:** remote control from a Windows client works. Stage 1 (0.1.6) waits for the owner's try-out.
 
 **Tags:** `[design]` owner approves a choice first. `[alone]` nothing runs beside it. `after:` needs that item merged. `(?)` unclear, best guess given.
 
@@ -24,7 +24,7 @@ Standing rules, not tasks.
 
 ## Stage 1: Functionality
 
-Built for Windows and published in 0.1.5, but not yet tried between two computers. Keep OS-dependent code in its own files for Ubuntu.
+Built for Windows and published in 0.1.6. The video was tried between two computers; what is listed here was not. Keep OS-dependent code in its own files for Ubuntu.
 
 - Owner try-out, then stop.
   Sound: a video plays cleanly and in time for minutes; headphones unplugged or switched; laptop sleep and wake; host muted.
@@ -32,7 +32,6 @@ Built for Windows and published in 0.1.5, but not yet tried between two computer
   Volume and mute act once, on the client. Play/pause, stop, next, previous act once: host with the mode on, client with it off.
   Clipboard, both ways: text with accents, emoji and lines, about 1 MB, and too much; pictures from Snipping Tool, a browser, Paint and Office; Excel cells stay text; a password is not sent; a large picture while typing.
   Host: sound and clipboard start at sign-in, stop at sign-out, follow a user switch.
-  Bad Wi-Fi with 0.1.6 and `--stats`: the size stays put, and a pause does not drop the "at most" speed to 0.3 Mbps.
 
 ## Stage 2: Advanced systems
 
