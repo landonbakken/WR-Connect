@@ -74,3 +74,10 @@ features = [
 
 [workspace.lints.clippy]
 undocumented_unsafe_blocks = "warn"
+
+# Test builds keep only what shows the line of a crash. The rest made builds almost three times as large.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
