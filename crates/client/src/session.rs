@@ -1,4 +1,4 @@
-//! One connection from start to end: the window, and the threads that feed it.
+//! One connection from start to end, and the threads that feed the window.
 //!
 //! | Thread | Does |
 //! |---|---|
@@ -23,6 +23,7 @@ use crate::cursor::CursorSender;
 use crate::decode::{Decoder, Fallback};
 use crate::immersive::{MESSAGE_TIME, is_toggle, message};
 use crate::input::Controls;
+use crate::settings::Settings;
 use crate::sound;
 use crate::stats::{Report, Stats};
 use crate::tailscale::{self, Route};
@@ -42,13 +43,15 @@ const MOST_EVENTS: u32 = 1000;
 const KEYFRAMES_TRIED: u32 = 3;
 /// How often the statistics over the picture change.
 const OVERLAY_EVERY: Duration = Duration::from_secs(1);
+/// How large the window is when a session starts.
+pub const SESSION_SIZE: (u32, u32) = (1280, 720);
 const RELAYED: &str = "Tailscale is relaying, so it is slower";
 
 pub struct Options<'a> {
     /// Send no input at all, leave the clipboard alone, and never use immersive mode.
     pub view_only: bool,
-    /// Whether to start in immersive mode.
-    pub immersive: bool,
+    /// The host in them does not matter.
+    pub settings: Settings,
     /// Called when the user turns immersive mode on or off.
     pub immersive_changed: &'a mut dyn FnMut(bool),
     /// How often to report statistics, and to whom. There is a last report at the end.
@@ -72,8 +75,30 @@ pub enum End {
     Undecodable(String),
 }
 
-/// Shows the host in a window until either side ends it. Must be called on the main thread.
-pub fn run(sdl: &Sdl, connected: Connected, mut options: Options) -> Result<End, String> {
+impl End {
+    /// `None` if the user closed the window, who knows that.
+    pub fn in_words(&self) -> Option<String> {
+        Some(match self {
+            Self::Closed => return None,
+            Self::Lost(why) => format!("The connection to the host ended. {why}"),
+            Self::TakenOver => {
+                "Another computer took over the host, so this one was disconnected.".into()
+            }
+            Self::Undecodable(why) => format!(
+                "The host's screen cannot be shown, because its video cannot be decoded. {why}"
+            ),
+        })
+    }
+}
+
+/// Shows the host in the window until either side ends it, and then hides the window. Must be called
+/// on the main thread.
+pub fn run(
+    sdl: &Sdl,
+    window: &mut Window,
+    connected: Connected,
+    mut options: Options,
+) -> Result<End, String> {
     let Connected {
         client,
         video,
@@ -86,10 +111,15 @@ pub fn run(sdl: &Sdl, connected: Connected, mut options: Options) -> Result<End,
         false => "WR-Connect",
     };
     let waiting = format!("{title} - waiting for the first picture");
-    let (mut window, pictures) = Window::open(sdl, &waiting, 1280, 720)?;
+    let pictures = window.begin_session()?;
+    // Only the title would be wrong.
+    let _ = window.sdl_window().set_title(&waiting);
+    client.set_bitrate(options.settings.quality.kbps());
     let cursors = window.cursor_sender();
     let audio = sound::start(sdl);
-    let (copies, messages) = clipboard::start(&window, options.view_only, client.clips());
+    let volume = options.settings.volume;
+    let leave_clipboard = options.view_only || !options.settings.clipboard;
+    let (copies, messages) = clipboard::start(window, leave_clipboard, client.clips());
     let stats = &Stats::new(Instant::now());
     let (tell, ended) = mpsc::channel();
     let end = thread::scope(|scope| {
@@ -101,13 +131,13 @@ pub fn run(sdl: &Sdl, connected: Connected, mut options: Options) -> Result<End,
             }
         });
         if audio.is_some() {
-            scope.spawn(move || sound::play(sound));
+            scope.spawn(move || sound::play(sound, volume));
         }
         scope.spawn(move || read_events(events, &cursors, &copies, stats, &tell));
         let wanted = options.stats.is_some() || options.overlay;
         let routes = wanted.then(|| tailscale::watch(client.address().ip()));
         let news = (&ended, &messages, routes);
-        let end = show(&mut window, title, &client, news, stats, &mut options);
+        let end = show(window, title, &client, news, stats, &mut options);
         // What follows may take a while, and nothing handles keys then.
         window.let_go();
         if let Some((_, report)) = options.stats {
@@ -117,7 +147,6 @@ pub fn run(sdl: &Sdl, connected: Connected, mut options: Options) -> Result<End,
         drop(client);
         end
     });
-    drop(window);
     // The program may end after this, and a paste that is running must hear why it failed.
     let limit = Instant::now() + CLIPBOARD_ENDS;
     while messages
@@ -285,7 +314,7 @@ fn show(
     if !window.sdl_window().has_input_focus() {
         controls.focus(false, &mut queue);
     }
-    if options.immersive && !view_only {
+    if options.settings.immersive && !view_only {
         set_immersive(true, window, &mut controls, &mut queue)?;
     }
     let mut waiting = true;
@@ -366,7 +395,6 @@ fn show(
         now = Instant::now();
         if waiting && window.shown() > 0 {
             waiting = false;
-            // Only the title would be wrong.
             let _ = window.sdl_window().set_title(title);
         }
     };

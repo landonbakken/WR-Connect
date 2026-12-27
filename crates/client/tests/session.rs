@@ -11,8 +11,10 @@ use sdl3::keyboard::{Keycode, Mod, Scancode};
 use sdl3::mouse::{MouseButton, MouseState};
 use sdl3::sys::mouse::SDL_CursorVisible;
 use wr_connect_client::connect::connect;
-use wr_connect_client::session::{End, Options, run};
+use wr_connect_client::session::{End, Options, SESSION_SIZE, run};
+use wr_connect_client::settings::Settings;
 use wr_connect_client::stats::Report;
+use wr_connect_client::window::Window;
 use wr_connect_net::{Host, HostEvent, HostEvents};
 use wr_connect_protocol::messages::{Button, Cursor, Input, Key};
 
@@ -118,8 +120,20 @@ struct Outcome {
     hidden: bool,
 }
 
+/// The window is the same for all sessions, as in the program.
+struct On {
+    sdl: Sdl,
+    window: Window,
+}
+
 /// Runs a client against `script`.
-fn session(sdl: &Sdl, view_only: bool, script: impl FnOnce(Player) + Send + 'static) -> Outcome {
+fn session(on: &mut On, view_only: bool, script: impl FnOnce(Player) + Send + 'static) -> Outcome {
+    let On { sdl, window } = on;
+    window.show("Test", SESSION_SIZE);
+    // That it got the keyboard again, which the window to connect from would hear.
+    while window.has_events() {
+        window.wait(Duration::ZERO).unwrap();
+    }
     let (host, events) = Host::listen(ANY, key()).unwrap();
     let address = host.address();
     let (tell, shown) = mpsc::channel();
@@ -160,13 +174,16 @@ fn session(sdl: &Sdl, view_only: bool, script: impl FnOnce(Player) + Send + 'sta
     };
     let options = Options {
         view_only,
-        immersive: false,
+        settings: Settings {
+            immersive: false,
+            ..Settings::default()
+        },
         immersive_changed: &mut |_| {},
         stats: Some((Duration::from_millis(20), &mut report)),
         hardware_decoding: false,
         overlay: false,
     };
-    let end = run(sdl, connected, options).unwrap();
+    let end = run(sdl, window, connected, options).unwrap();
     script.join().unwrap();
     Outcome {
         end,
@@ -248,8 +265,8 @@ fn down(key: Key) -> Input {
     Input::Key { key, down: true }
 }
 
-fn pictures_and_input(sdl: &Sdl) {
-    let outcome = session(sdl, false, |mut player| {
+fn pictures_and_input(on: &mut On) {
+    let outcome = session(on, false, |mut player| {
         player.play(0..12);
         player.wait_shown(12);
 
@@ -296,8 +313,8 @@ fn pictures_and_input(sdl: &Sdl) {
     assert_eq!(outcome.last.skipped, 0);
 }
 
-fn a_damaged_frame(sdl: &Sdl) {
-    let outcome = session(sdl, false, |mut player| {
+fn a_damaged_frame(on: &mut On) {
+    let outcome = session(on, false, |mut player| {
         player.play(0..2);
         player.wait_shown(2);
         // Past the time in which the host ignores requests, so the first one gets through.
@@ -329,8 +346,8 @@ fn a_damaged_frame(sdl: &Sdl) {
     assert_eq!(outcome.last.skipped, 4);
 }
 
-fn no_typing_before_the_first_picture(sdl: &Sdl) {
-    session(sdl, false, |mut player| {
+fn no_typing_before_the_first_picture(on: &mut On) {
+    session(on, false, |mut player| {
         let heartbeat = |event| match event {
             HostEvent::Input(Input::Heartbeat { keys, .. }) => {
                 assert!(keys.is_empty());
@@ -360,8 +377,8 @@ fn no_typing_before_the_first_picture(sdl: &Sdl) {
     });
 }
 
-fn a_stalled_loop(sdl: &Sdl) {
-    session(sdl, false, |mut player| {
+fn a_stalled_loop(on: &mut On) {
+    session(on, false, |mut player| {
         player.play(0..1);
         player.wait_shown(1);
         player.push(press(Scancode::A));
@@ -388,8 +405,8 @@ fn a_stalled_loop(sdl: &Sdl) {
     });
 }
 
-fn video_that_cannot_be_decoded(sdl: &Sdl) {
-    let outcome = session(sdl, false, |mut player| {
+fn video_that_cannot_be_decoded(on: &mut On) {
+    let outcome = session(on, false, |mut player| {
         player.send_damaged_keyframes(3);
         player.wait_disconnected();
     });
@@ -399,7 +416,7 @@ fn video_that_cannot_be_decoded(sdl: &Sdl) {
     assert_eq!(why, "A video frame was damaged.");
 
     // With a picture to keep showing, it carries on.
-    let outcome = session(sdl, false, |mut player| {
+    let outcome = session(on, false, |mut player| {
         player.play(0..1);
         player.wait_shown(1);
         player.send_damaged_keyframes(4);
@@ -411,8 +428,8 @@ fn video_that_cannot_be_decoded(sdl: &Sdl) {
     assert_eq!(outcome.end, End::Closed);
 }
 
-fn view_only(sdl: &Sdl) {
-    let outcome = session(sdl, true, |mut player| {
+fn view_only(on: &mut On) {
+    let outcome = session(on, true, |mut player| {
         player.play(0..1);
         player.wait_shown(1);
         for event in [
@@ -436,8 +453,8 @@ fn view_only(sdl: &Sdl) {
     assert_eq!(outcome.end, End::Closed);
 }
 
-fn taken_over(sdl: &Sdl) {
-    let outcome = session(sdl, false, |mut player| {
+fn taken_over(on: &mut On) {
+    let outcome = session(on, false, |mut player| {
         player.play(0..1);
         let second = connect(&[player.host.address()], &key(), true).unwrap();
         // The first one is gone, and does not come back.
@@ -450,8 +467,8 @@ fn taken_over(sdl: &Sdl) {
     assert_eq!(outcome.end, End::TakenOver);
 }
 
-fn the_host_stops(sdl: &Sdl) {
-    let outcome = session(sdl, false, |mut player| {
+fn the_host_stops(on: &mut On) {
+    let outcome = session(on, false, |mut player| {
         player.play(0..3);
         player.wait_shown(3);
         // The cursor and the host's times arrive too.
@@ -475,12 +492,14 @@ fn sessions() {
     sdl3::hint::set("SDL_AUDIO_DRIVER", "dummy");
     sdl3::hint::set("SDL_RENDER_DRIVER", "software");
     let sdl = sdl3::init().unwrap();
-    pictures_and_input(&sdl);
-    no_typing_before_the_first_picture(&sdl);
-    a_stalled_loop(&sdl);
-    video_that_cannot_be_decoded(&sdl);
-    a_damaged_frame(&sdl);
-    view_only(&sdl);
-    taken_over(&sdl);
-    the_host_stops(&sdl);
+    let window = Window::open(&sdl, "Test", (480, 420)).unwrap();
+    let on = &mut On { sdl, window };
+    pictures_and_input(on);
+    no_typing_before_the_first_picture(on);
+    a_stalled_loop(on);
+    video_that_cannot_be_decoded(on);
+    a_damaged_frame(on);
+    view_only(on);
+    taken_over(on);
+    the_host_stops(on);
 }

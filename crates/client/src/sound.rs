@@ -13,6 +13,7 @@ use sdl3::sys::audio::{
     SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, SDL_AUDIO_F32, SDL_AudioSpec, SDL_AudioStream,
     SDL_DestroyAudioStream, SDL_GetAudioPlaybackDevices, SDL_OpenAudioDeviceStream,
     SDL_PutAudioStreamData, SDL_ResumeAudioStreamDevice, SDL_SetAudioStreamFrequencyRatio,
+    SDL_SetAudioStreamGain,
 };
 use sdl3::sys::stdinc::SDL_free;
 use sdl3::{AudioSubsystem, Sdl};
@@ -34,8 +35,9 @@ pub fn start(sdl: &Sdl) -> Option<AudioSubsystem> {
         .ok()
 }
 
-/// Plays until the connection is over. SDL's sound must be started, and stay so.
-pub fn play(mut sound: Sound) {
+/// Plays until the connection is over, at this volume in percent. SDL's sound must be started, and
+/// stay so.
+pub fn play(mut sound: Sound, volume: u8) {
     let mut output: Option<Output> = None;
     let mut said = String::new();
     let mut look_at = Instant::now();
@@ -44,7 +46,7 @@ pub fn play(mut sound: Sound) {
         let now = Instant::now();
         if now >= look_at {
             look_at = now + LOOK_EVERY;
-            if let Err(why) = follow(&mut output) {
+            if let Err(why) = follow(&mut output, volume) {
                 // Once, because it is tried again and again.
                 if why != said {
                     eprintln!("{why}");
@@ -60,7 +62,7 @@ pub fn play(mut sound: Sound) {
 
 /// Opens the default device if there is one and it is not open. SDL would pretend to play when the
 /// last one is gone.
-fn follow(output: &mut Option<Output>) -> Result<(), String> {
+fn follow(output: &mut Option<Output>, volume: u8) -> Result<(), String> {
     if !any_device() {
         *output = None;
         return Err(
@@ -70,7 +72,7 @@ fn follow(output: &mut Option<Output>) -> Result<(), String> {
         );
     }
     if output.is_none() {
-        *output = Some(Output::open().map_err(|why| {
+        *output = Some(Output::open(volume).map_err(|why| {
             format!("The host's sound cannot be played now. It is tried again. {why}")
         })?);
     }
@@ -92,7 +94,7 @@ struct Output {
 }
 
 impl Output {
-    fn open() -> Result<Self, String> {
+    fn open(volume: u8) -> Result<Self, String> {
         let buffer = Box::new(Mutex::new(Buffer::new()?));
         let spec = SDL_AudioSpec {
             format: SDL_AUDIO_F32,
@@ -111,7 +113,11 @@ impl Output {
         let output = Self { stream, buffer };
         // It starts paused.
         // SAFETY: the stream is alive.
-        match unsafe { SDL_ResumeAudioStreamDevice(stream) } {
+        let started = unsafe {
+            SDL_SetAudioStreamGain(stream, f32::from(volume) / 100.0)
+                && SDL_ResumeAudioStreamDevice(stream)
+        };
+        match started {
             true => Ok(output),
             false => Err(sdl3::get_error().to_string()),
         }

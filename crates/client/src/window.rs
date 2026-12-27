@@ -1,4 +1,5 @@
-//! The window that shows the pictures, with the host's cursor as its mouse cursor.
+//! The program's one window. In a session it shows the pictures, with the host's cursor as its
+//! mouse cursor.
 //!
 //! The decoding thread hands pictures over through a slot that holds only the newest one, so a
 //! slow window skips pictures and never falls behind. The window must be on the main thread.
@@ -13,7 +14,8 @@ use sdl3::pixels::{Color, PixelFormat};
 use sdl3::render::{BlendMode, FRect, WindowCanvas, create_renderer};
 use sdl3::surface::Surface;
 use sdl3::sys::{events, mouse, pixels, properties, rect, render, surface, video};
-use sdl3::{EventPump, Sdl};
+use sdl3::video::WindowPos;
+use sdl3::{EventPump, EventSubsystem, Sdl};
 use wr_connect_protocol::messages::Cursor;
 
 use crate::cursor::{self, CursorReceiver, CursorSender, HostCursor, Image, Shown, Sizes};
@@ -330,6 +332,7 @@ pub struct Window {
     pointer: Pointer,
     canvas: WindowCanvas,
     events: EventPump,
+    subsystem: EventSubsystem,
     pictures: PictureReceiver,
     held: OwnedPicture,
     /// The event that says a picture is waiting.
@@ -346,14 +349,8 @@ pub struct Window {
 }
 
 impl Window {
-    /// Opens a resizable window. Also returns the end that pictures are sent to, which may go
-    /// to another thread. Must be called on the main thread.
-    pub fn open(
-        sdl: &Sdl,
-        title: &str,
-        width: u32,
-        height: u32,
-    ) -> Result<(Self, PictureSender), String> {
+    /// Opens a resizable window. Must be called on the main thread.
+    pub fn open(sdl: &Sdl, title: &str, (width, height): (u32, u32)) -> Result<Self, String> {
         let failed = |what: &str, why: &dyn std::fmt::Display| format!("Could not {what}: {why}");
         let video = sdl.video().map_err(|e| failed("start the display", &e))?;
         let subsystem = sdl.event().map_err(|e| failed("start events", &e))?;
@@ -373,29 +370,15 @@ impl Window {
         unsafe { render::SDL_SetRenderVSync(canvas.raw(), 0) };
         let events = sdl.event_pump().map_err(|e| failed("start events", &e))?;
 
-        // What another thread calls to make `wait` look in the slots.
-        let waker = || {
-            let sender = subsystem.event_sender();
-            move || {
-                let event = Event::User {
-                    timestamp: 0,
-                    window_id: 0,
-                    type_: wake,
-                    code: 0,
-                    data1: ptr::null_mut(),
-                    data2: ptr::null_mut(),
-                };
-                sender.push_event(event).is_ok()
-            }
-        };
-        let (pictures_in, pictures) = slot(waker());
-        let (cursor_in, cursors) = cursor::slot(waker());
-        let window = Self {
+        // The next session makes others.
+        let (cursor_in, cursors) = cursor::slot(|| true);
+        Ok(Self {
             texture: None,
             pointer: Pointer::new(cursors, cursor_in),
             canvas,
             events,
-            pictures,
+            subsystem,
+            pictures: slot(|| true).1,
             held: OwnedPicture::default(),
             wake,
             shown: 0,
@@ -404,8 +387,60 @@ impl Window {
             media_keys: None,
             message: None,
             overlay: Vec::new(),
-        };
-        Ok((window, pictures_in))
+        })
+    }
+
+    /// What another thread calls to make `wait` return, and look in the slots.
+    pub fn waker(&self) -> impl Fn() -> bool + Send + use<> {
+        let (sender, wake) = (self.subsystem.event_sender(), self.wake);
+        move || {
+            let event = Event::User {
+                timestamp: 0,
+                window_id: 0,
+                type_: wake,
+                code: 0,
+                data1: ptr::null_mut(),
+                data2: ptr::null_mut(),
+            };
+            sender.push_event(event).is_ok()
+        }
+    }
+
+    /// Clears away everything that was shown. Returns the end that the pictures of the session are
+    /// sent to, which may go to another thread.
+    pub fn begin_session(&mut self) -> Result<PictureSender, String> {
+        let (pictures_in, pictures) = slot(self.waker());
+        let (cursor_in, cursors) = cursor::slot(self.waker());
+        let at = self.pointer.at;
+        self.pointer = Pointer::new(cursors, cursor_in);
+        self.pointer.at = at;
+        self.pictures = pictures;
+        self.held = OwnedPicture::default();
+        self.texture = None;
+        self.shown = 0;
+        self.message = None;
+        self.overlay.clear();
+        self.draw()?;
+        self.canvas.present();
+        Ok(pictures_in)
+    }
+
+    /// Makes it a visible, normal window again, in the middle of the display it is on.
+    pub fn show(&mut self, title: &str, (width, height): (u32, u32)) {
+        // It was not immersive, or `let_go` changed that already.
+        sdl3::hint::set("SDL_WINDOWS_CLOSE_ON_ALT_F4", "1");
+        let window = self.canvas.window_mut();
+        // If one of these fails, the window only looks different.
+        let _ = window.set_title(title);
+        let _ = window.set_fullscreen(false);
+        window.show();
+        window.restore();
+        window.sync();
+        let _ = window.set_size(width, height);
+        // SAFETY: the window is alive.
+        let display = unsafe { video::SDL_GetDisplayForWindow(window.raw()) };
+        let middle = WindowPos::Positioned((video::SDL_WINDOWPOS_CENTERED_MASK | display.0) as i32);
+        window.set_position(middle, middle);
     }
 
     /// Sleeps until something happens, for at most `timeout`. A new picture is shown, and the
@@ -656,8 +691,8 @@ impl Window {
             return Ok(());
         };
         let (width, height) = self.canvas.output_size()?;
-        // SAFETY: the window is alive. It gives 0 if it does not know.
-        let display = unsafe { video::SDL_GetWindowDisplayScale(self.canvas.window().raw()) };
+        // It is 0 if SDL does not know.
+        let display = self.canvas.window().display_scale();
         // Whole numbers keep the letters sharp. Lines are 10 apart, with a margin of 4.
         let box_width = longest as f32 * 8.0 + 8.0;
         let box_height = self.overlay.len() as f32 * 10.0 + 6.0;

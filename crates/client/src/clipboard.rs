@@ -57,16 +57,16 @@ impl Copies {
 /// Shares the clipboard until the connection is over. The other result is what to show the user. It
 /// closes once [`Copies`] is gone and the clipboard is done with.
 ///
-/// With `view_only` it is left alone in both directions: nothing goes to the host, and nobody who
-/// only watches wants to lose what they copied. The same goes for the dummy window of a test.
-pub fn start(window: &Window, view_only: bool, clips: Clips) -> (Copies, Receiver<&'static str>) {
+/// With `leave` it is left alone in both directions: nothing goes to the host, and nobody who only
+/// watches wants to lose what they copied. The same goes for the dummy window of a test.
+pub fn start(window: &Window, leave: bool, clips: Clips) -> (Copies, Receiver<&'static str>) {
     #[cfg(windows)]
-    if !view_only && window.is_real() {
+    if !leave && window.is_real() {
         return share(clips, wr_connect_clipboard::SystemClipboard::new);
     }
     // There is no code for the clipboard of other systems yet.
     #[cfg(not(windows))]
-    let _ = (window, view_only);
+    let _ = (window, leave);
     let orders = None;
     (Copies { clips, orders }, mpsc::channel().1)
 }

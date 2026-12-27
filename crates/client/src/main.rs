@@ -6,9 +6,10 @@ use std::time::Duration;
 
 use wr_connect_client::args::{self, Command, HELP, Wanted};
 use wr_connect_client::connect::{connect, default_key_file, explain, find, read_key, user_folder};
-use wr_connect_client::session::{self, End, Options};
+use wr_connect_client::session::{self, End, Options, SESSION_SIZE};
 use wr_connect_client::settings::{SETTINGS_FILE, Settings};
 use wr_connect_client::stats::Report;
+use wr_connect_client::window::Window;
 
 const STATS_EVERY: Duration = Duration::from_secs(5);
 
@@ -29,21 +30,20 @@ fn main() -> ExitCode {
         }
     };
     let (text, code) = match run(wanted) {
-        Ok(End::Closed) => return ExitCode::SUCCESS,
-        Ok(End::Lost(why)) => (format!("The connection to the host ended. {why}"), 3),
-        Ok(End::TakenOver) => (
-            "Another computer took over the host, so this one was disconnected.".into(),
-            4,
+        Ok(end) => (
+            end.in_words(),
+            match end {
+                End::Closed => 0,
+                End::Lost(_) => 3,
+                End::TakenOver => 4,
+                End::Undecodable(_) => 5,
+            },
         ),
-        Ok(End::Undecodable(why)) => (
-            format!(
-                "The host's screen cannot be shown, because its video cannot be decoded. {why}"
-            ),
-            5,
-        ),
-        Err(why) => (why, 1),
+        Err(why) => (Some(why), 1),
     };
-    eprintln!("{text}");
+    if let Some(text) = text {
+        eprintln!("{text}");
+    }
     ExitCode::from(code)
 }
 
@@ -61,7 +61,7 @@ fn run(wanted: Wanted) -> Result<End, String> {
     let mut print = |report: Report| eprintln!("{report}");
     let file = user_folder().map(|folder| folder.join(SETTINGS_FILE));
     let mut settings = file.as_deref().map(Settings::load).unwrap_or_default();
-    let immersive = settings.immersive;
+    let used = settings.clone();
     let mut remember = |on| {
         if let Some(file) = &file {
             settings.immersive = on;
@@ -72,11 +72,12 @@ fn run(wanted: Wanted) -> Result<End, String> {
     };
     let options = Options {
         view_only: wanted.view_only,
-        immersive,
+        settings: used,
         immersive_changed: &mut remember,
         stats: wanted.stats.then_some((STATS_EVERY, &mut print)),
         hardware_decoding: wanted.hardware_decoding,
         overlay: wanted.overlay,
     };
-    session::run(&sdl, connected, options)
+    let mut window = Window::open(&sdl, "WR-Connect", SESSION_SIZE)?;
+    session::run(&sdl, &mut window, connected, options)
 }
