@@ -30,6 +30,7 @@ Built for Windows and published in 0.1.6. The video was tried between two comput
   Sound: laptop sleep and wake. (Clean and in time for 3 minutes: passed. Headphones: skipped, the owner assumes it works.)
   After the next release: the host's volume and mute change nothing on the client, and sound goes on when the host's sound device changes.
   Also after it: minimize windows on a mostly still desktop with `--stats` on. In 0.1.6 that stuttered (delay up to 1.6 s) and a video did not. The rate no longer rises untested, which helped in simulations, but those never showed more than 0.4 s, so there may be another cause.
+  `--overlay` shows the statistics on the picture: readable, no cost in smoothness, and says direct or relayed correctly.
   Hotkeys: immersive on, Alt+Tab, Alt+Shift+Tab, Alt+Esc, Alt+F4, Win alone and with Tab, D, E, R, V, arrows and Shift+S, Ctrl+Esc, Ctrl+Shift+Esc and Print Screen act only on the host; off, only on the client. Ctrl+Shift+I always toggles, no stuck key.
   Volume and mute act once, on the client. Play/pause, stop, next, previous act once: host with the mode on, client with it off.
   Clipboard, both ways: text with accents, emoji and lines, about 1 MB, and too much; pictures from Snipping Tool, a browser, Paint and Office; Excel cells stay text; a password is not sent; a large picture while typing.
@@ -48,9 +49,8 @@ Built and merged after 0.1.6, not in a release yet. Never tried on two computers
 
 Measure before and after each change.
 
-- Add packet loss to `--stats` and show statistics over the picture (§6), via a client option until the session menu exists.
-- Add D3D11VA hardware decoding on Windows, falling back to software if it fails. after: Add packet loss
-- Improve smoothness where statistics show a problem. after: Add packet loss
+- Add D3D11VA hardware decoding on Windows, falling back to software if it fails.
+- Improve smoothness where statistics show a problem.
   Done when 1080p60 adds at most about 40 ms to round-trip time, is usable at 2% loss and recovers within 1 s of a dropout. Weak spots: first 5 s at 0.5 Mbps, 100 ms+ delay jumps, untried 720p and 540p, maybe a freeze while dragging the window.
 
 - Owner try-out, then stop.
