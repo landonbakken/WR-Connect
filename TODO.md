@@ -35,15 +35,6 @@ Built for Windows and published in 0.1.6. The video was tried between two comput
 
 ## Stage 2: Advanced systems
 
-### File clipboard
-
-Both directions (§8). By estimated transfer time: under 1 s sends on copy, 1 to 5 s on paste, over 5 s asks first.
-
-- Send copies under 1 second at once into the other computer's temporary folder and put those real files on its clipboard. Done when a small file pastes into the owner's chat apps, both ways.
-  Change that clipboard only after all files arrive, drop the transfer if something else is copied first, and offer virtual files if it runs much over. Only that user can read the folder. Delete after 7 days, never files still on the clipboard. Skip private-marked items.
-- Ask before a paste estimated over 5 seconds, once, on the pasting computer, before anything is sent.
-  Show "3 files, 850 MB, about 1 min 10 s. Paste?" with *Paste* and *Cancel*; Cancel leaves nothing behind. Use the speed measured in that direction (last transfer, else the connection's estimate).
-
 ### Advanced screenshot
 
 - Make Win+Shift+S in immersive mode screenshot the host and put it on the client's clipboard at full quality. Done when it pastes on the client as a picture and as a file.
@@ -51,6 +42,7 @@ Both directions (§8). By estimated transfer time: under 1 s sends on copy, 1 to
 
 - Owner try-out, then stop: files both ways, the long-paste question, screenshots.
   Files, both ways, Explorer to Explorer: one, several, a folder; Explorer stays usable. Cancel a large paste; disconnect and close the client during one: an error, no half file. Copy text and watch video during one. Disconnect after copying: paste goes away, normal copying still works.
+  Small files, both ways: paste into the usual chat apps. Large ones: the question comes once per paste, in front, on the pasting computer. Cancel it for a folder copied in Explorer and pasted with Ctrl+V: no error box, no empty folders.
 
 ## Stage 3: Performance
 
