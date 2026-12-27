@@ -9,7 +9,7 @@ exclude = ["proof"]
 
 [workspace.package]
 # The one version number shared by every program. Only plain "1.2.3" versions work.
-version = "0.1.5"
+version = "0.1.6"
 edition = "2024"
 publish = false
 
