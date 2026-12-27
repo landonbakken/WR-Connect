@@ -39,12 +39,9 @@ Built for Windows and published in 0.1.6. The video was tried between two comput
 
 Both directions (§8). By estimated transfer time: under 1 s sends on copy, 1 to 5 s on paste, over 5 s asks first.
 
-- Copy files and folders on one Windows computer and paste them into a folder on the other. Done when a file, several at once and a folder arrive where pasted.
-  Contents go on paste, straight to that place, with Windows' progress window and Cancel. Use virtual files (`CFSTR_FILEDESCRIPTORW`, `CFSTR_FILECONTENTS`), async so Explorer does not freeze.
-  Ask by number in the offer, never by path, and refuse unsafe names. A dropped connection fails the paste clearly and leaves no half file. Send small pieces at lowest priority.
-- Send copies under 1 second at once into the other computer's temporary folder and put those real files on its clipboard. Done when a small file pastes into the owner's chat apps, both ways. after: Copy files and folders
+- Send copies under 1 second at once into the other computer's temporary folder and put those real files on its clipboard. Done when a small file pastes into the owner's chat apps, both ways.
   Change that clipboard only after all files arrive, drop the transfer if something else is copied first, and offer virtual files if it runs much over. Only that user can read the folder. Delete after 7 days, never files still on the clipboard. Skip private-marked items.
-- Ask before a paste estimated over 5 seconds, once, on the pasting computer, before anything is sent. after: Copy files and folders
+- Ask before a paste estimated over 5 seconds, once, on the pasting computer, before anything is sent.
   Show "3 files, 850 MB, about 1 min 10 s. Paste?" with *Paste* and *Cancel*; Cancel leaves nothing behind. Use the speed measured in that direction (last transfer, else the connection's estimate).
 
 ### Advanced screenshot
@@ -53,6 +50,7 @@ Both directions (§8). By estimated transfer time: under 1 s sends on copy, 1 to
   Send the Snipping Tool's picture as PNG (§8); save it in the small-files temporary folder and put picture and file on the clipboard. Only Snipping Tool pictures count. Try the owner's usual programs.
 
 - Owner try-out, then stop: files both ways, the long-paste question, screenshots.
+  Files, both ways, Explorer to Explorer: one, several, a folder; Explorer stays usable. Cancel a large paste; disconnect and close the client during one: an error, no half file. Copy text and watch video during one. Disconnect after copying: paste goes away, normal copying still works.
 
 ## Stage 3: Performance
 
