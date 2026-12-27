@@ -6,7 +6,7 @@
 
 use super::link::Conditions;
 use super::ms;
-use super::simulation::{Second, run};
+use super::simulation::{Also, Second, run, run_with};
 
 /// Of some seconds together.
 #[derive(Debug)]
@@ -76,6 +76,23 @@ fn long_pauses_of_the_wifi() {
         let seconds = run(&[(0.0, pauses(mbps))], 40, 7);
         let kbps: Vec<_> = seconds[5..].iter().map(|s| s.target_kbps).collect();
         assert!(kbps.iter().all(|kbps| *kbps >= least), "{mbps}: {kbps:?}");
+    }
+}
+
+#[test]
+fn a_desktop_with_sudden_changes() {
+    // With a rate that also rose while a third of it was used, 2 Mbps gave 4.5 Mbps and 419 ms.
+    for (mbps, most_kbps) in [(2.0, 3_800), (20.0, 15_000)] {
+        let seconds = run_with(&[(0.0, Conditions::deep(mbps))], 30, 7, Also::Desktop);
+        let longest = seconds[4..].iter().flat_map(|s| &s.delays).max();
+        let kbps: Vec<_> = seconds[4..].iter().map(|s| s.target_kbps).collect();
+        assert!(*longest.unwrap() < 300, "{mbps}: {longest:?} {kbps:?}");
+        assert!(
+            kbps.iter().all(|kbps| *kbps <= most_kbps),
+            "{mbps}: {kbps:?}"
+        );
+        // A fast network is still found out.
+        assert!(mbps < 20.0 || kbps.last() > Some(&10_000), "{kbps:?}");
     }
 }
 

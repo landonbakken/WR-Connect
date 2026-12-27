@@ -138,12 +138,21 @@ pub struct Second {
     pub sound: Vec<u128>,
 }
 
-/// What there is besides video, the cursor and input.
+/// What there is besides video that uses all it may, the cursor and input.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Also {
     Nothing,
     Sound,
+    /// Instead of that video, a desktop: small changes, and now and then the whole picture.
+    Desktop,
 }
+
+/// A window is minimized: when, how often and how long everything changes.
+const CHANGES_FROM: Duration = Duration::from_secs(4);
+const CHANGES_EVERY: Duration = Duration::from_secs(4);
+const CHANGES_FOR: Duration = Duration::from_millis(500);
+/// The bytes of the desktop's other pictures: 1.4 Mbps.
+const SMALL: usize = 3_000;
 
 /// Connects under the first conditions, which change at the times given in seconds, and returns
 /// what happened in each second.
@@ -228,7 +237,7 @@ async fn play(
         }
     });
     let video_kbps = Arc::new(AtomicU32::new(START_KBPS));
-    if also != Also::Nothing {
+    if also == Also::Sound {
         let (told, video_kbps) = (told.clone(), video_kbps.clone());
         tokio::spawn(async move {
             let (mut every, mut kbps) = (interval(Duration::from_millis(10)), FULL_KBPS);
@@ -294,7 +303,14 @@ async fn play(
             let (new_size, keyframe, other) = picture(kbps, size);
             let is_keyframe = id == 0 || size != new_size;
             size = new_size;
-            let length = if is_keyframe { keyframe } else { other };
+            let time = start.elapsed();
+            let whole = time >= CHANGES_FROM
+                && time.as_millis() % CHANGES_EVERY.as_millis() < CHANGES_FOR.as_millis();
+            let length = match also {
+                _ if is_keyframe => keyframe,
+                Also::Desktop if !whole => other.min(SMALL),
+                _ => other,
+            };
             let at = (Duration::from_secs(1) * tick / 60).as_micros() as u64;
             let clients = told.clients.load(Relaxed);
             let _ = frames.send((clients, frame(id, is_keyframe, at, length)));

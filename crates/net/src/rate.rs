@@ -69,7 +69,9 @@ const RISE_FIRST: f64 = 1.0;
 const RISE_UNUSED: f64 = 0.05;
 /// It rises like that only while at least this part of it is used. What has not been tried is not
 /// known, so otherwise it only drifts back to what a connection starts with.
-const USED: f64 = 0.3;
+/// A still desktop uses little, and with a lower part here the first big change after it, such as a
+/// window that is minimized, was more than the network carries.
+const USED: f64 = 0.6;
 
 /// Losses are counted in windows of this length. If more than this part is lost in two of them in a
 /// row, the network throws away what it cannot carry.
