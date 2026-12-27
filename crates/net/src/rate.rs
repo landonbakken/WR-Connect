@@ -125,6 +125,8 @@ pub struct Rate {
     /// What was handed to QUIC, but not sent yet, without sound.
     waiting: u64,
     window: Window,
+    /// When the last packet arrived.
+    arrived_at: Instant,
     /// What arrived in the window before, in bits a second, and which part of it was lost.
     arrived: f64,
     lost: f64,
@@ -165,6 +167,8 @@ struct Late {
 struct Window {
     since: Instant,
     arrived: u64,
+    /// How long that took, without stalls.
+    busy: Duration,
     lost: u64,
 }
 
@@ -173,6 +177,7 @@ impl Window {
         Self {
             since,
             arrived: 0,
+            busy: Duration::ZERO,
             lost: 0,
         }
     }
@@ -198,6 +203,7 @@ impl Rate {
             in_flight: 0,
             waiting: 0,
             window: Window::new(now),
+            arrived_at: now,
             arrived: 0.0,
             lost: 0.0,
             ignore_losses_until: None,
@@ -281,6 +287,11 @@ impl Rate {
     pub fn packet_arrived(&mut self, now: Instant, sent: Instant, bytes: u64) {
         let trip = now.saturating_duration_since(sent);
         self.window.arrived += bytes;
+        let pause = now.saturating_duration_since(self.arrived_at);
+        if pause <= PAUSE {
+            self.window.busy += pause;
+        }
+        self.arrived_at = now;
         while self.alone.front().is_some_and(|alone| *alone < sent) {
             self.alone.pop_front();
         }
@@ -423,17 +434,27 @@ impl Rate {
     }
 
     fn end_window(&mut self, now: Instant, time: Duration) {
-        let Window { arrived, lost, .. } = std::mem::replace(&mut self.window, Window::new(now));
+        let Window {
+            arrived,
+            busy,
+            lost,
+            ..
+        } = std::mem::replace(&mut self.window, Window::new(now));
         self.arrived = speed(arrived, time);
         let before =
             std::mem::replace(&mut self.lost, lost as f64 / (arrived + lost).max(1) as f64);
-        // A few packets say nothing.
-        if lost + arrived < 20 * 1200 || self.lost < MOST_LOST || before < MOST_LOST {
+        // A few packets say nothing, and neither does a moment between stalls.
+        if lost + arrived < 20 * 1200
+            || busy < LATE_FOR
+            || self.lost < MOST_LOST
+            || before < MOST_LOST
+        {
             return;
         }
         if self.ignore_losses_until.is_none_or(|until| now >= until) {
             self.ignore_losses_until = Some(now + IGNORE_LOSSES);
-            self.full(now, self.arrived);
+            let carries = speed(arrived, busy);
+            self.full(now, carries);
         }
     }
 
