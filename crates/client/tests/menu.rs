@@ -1,0 +1,237 @@
+//! The menu in memory, with SDL's dummy drivers, which also have a clipboard of their own. Events go
+//! in SDL's own queue, and the settings and the key are in a folder of the test's own.
+
+use std::ffi::CString;
+use std::fs;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use sdl3::Sdl;
+use sdl3::event::{Event, EventSender};
+use sdl3::keyboard::{Keycode, Mod, Scancode};
+use sdl3::pixels::PixelFormat;
+use sdl3::sys::events::{
+    SDL_EVENT_RENDER_DEVICE_RESET, SDL_EVENT_TEXT_INPUT, SDL_Event, SDL_PushEvent,
+    SDL_TextInputEvent,
+};
+use wr_connect_client::connect::{KEY_FILE, read_key, save_key};
+use wr_connect_client::menu::{Menu, Screen, TITLE, Wish, run};
+use wr_connect_client::settings::{SETTINGS_FILE, Settings};
+use wr_connect_client::ui::Ui;
+use wr_connect_client::window::Window;
+use wr_connect_net::{Host, HostEvent, HostEvents};
+use wr_connect_protocol::handshake::HostKey;
+
+mod common;
+use common::{ANY, clip, frame, key};
+
+const LIMIT: Duration = Duration::from_secs(10);
+const PAUSE: Duration = Duration::from_millis(60);
+
+fn folder(name: &str) -> PathBuf {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = fs::remove_dir_all(&folder);
+    folder
+}
+
+/// Somebody at the keyboard, with a little time after each thing for the menu to draw.
+struct User(EventSender);
+
+/// They close the window at the end, also when the test fails.
+impl Drop for User {
+    fn drop(&mut self) {
+        let _ = self.0.push_event(Event::Quit { timestamp: 0 });
+    }
+}
+
+impl User {
+    fn push(&self, event: Event) {
+        self.0.push_event(event).unwrap();
+        thread::sleep(PAUSE);
+    }
+
+    fn press(&self, keycode: Keycode, keymod: Mod) {
+        self.push(Event::KeyDown {
+            timestamp: 0,
+            window_id: 0,
+            keycode: Some(keycode),
+            // The menu does not look at it, but SDL needs one.
+            scancode: Some(Scancode::A),
+            keymod,
+            repeat: false,
+            which: 0,
+            raw: 0,
+        });
+    }
+
+    fn write(&self, text: &str) {
+        // The crate cannot queue these. SDL does not copy the text, so it is never freed.
+        let mut event = SDL_Event {
+            text: SDL_TextInputEvent {
+                r#type: SDL_EVENT_TEXT_INPUT,
+                text: CString::new(text).unwrap().into_raw(),
+                ..Default::default()
+            },
+        };
+        // SAFETY: the event is complete, and SDL copies it.
+        assert!(unsafe { SDL_PushEvent(&mut event) });
+        thread::sleep(PAUSE);
+    }
+}
+
+/// Waits until a client is connected.
+fn connected(events: &mut HostEvents) {
+    let end = Instant::now() + LIMIT;
+    while !matches!(events.wait().expect("the host ended"), HostEvent::Connected) {
+        assert!(Instant::now() < end, "nobody connected");
+    }
+}
+
+/// egui's triangles arrive in the window with the right colours.
+fn the_painter_draws(sdl: &Sdl) {
+    let mut window = Window::open(sdl, TITLE, (300, 200)).unwrap();
+    let mut ui = Ui::new(&window);
+    let show = |ui: &mut egui::Ui| {
+        let square = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 100.0));
+        let painter = ui.painter();
+        painter.rect_filled(square, 0, egui::Color32::from_rgb(200, 100, 50));
+        // Lets through half of what is below: black. Not a rectangle, because SDL's software renderer
+        // draws those darker.
+        let half = egui::Color32::from_white_alpha(128);
+        painter.circle_filled(egui::pos2(150.0, 50.0), 40.0, half);
+        let font = egui::FontId::proportional(80.0);
+        let (at, white) = (egui::pos2(200.0, 0.0), egui::Color32::WHITE);
+        painter.text(at, egui::Align2::LEFT_TOP, "M", font, white);
+    };
+    ui.draw(&mut window, show).unwrap();
+    // The second time is after the graphics driver restarted.
+    for _ in 0..2 {
+        let pixels = window.read_back().unwrap();
+        let pixels = pixels.convert_format(PixelFormat::RGBA32).unwrap();
+        let pitch = pixels.pitch() as usize;
+        let near = |(x, y): (u32, u32), wanted: [u8; 3]| {
+            let start = y as usize * pitch + x as usize * 4;
+            let [r, g, b] = pixels.with_lock(|bytes| [0, 1, 2].map(|part| bytes[start + part]));
+            let off = |(is, wanted): (u8, u8)| is.abs_diff(wanted) <= 2;
+            [r, g, b].into_iter().zip(wanted).all(off)
+        };
+        assert!(near((50, 50), [200, 100, 50]));
+        assert!(near((150, 50), [128; 3]));
+        assert!(near((50, 150), [0; 3]));
+        let mut letter = (200..300).flat_map(|x| (0..100).map(move |y| (x, y)));
+        assert!(letter.any(|at| near(at, [255; 3])));
+        let mut reset = SDL_Event {
+            r#type: SDL_EVENT_RENDER_DEVICE_RESET.into(),
+        };
+        // SAFETY: SDL copies the event, which has nothing but its type.
+        assert!(unsafe { SDL_PushEvent(&mut reset) });
+        while window.has_events() {
+            window.wait(Duration::ZERO).unwrap();
+        }
+    }
+}
+
+/// The key in the wrong box, and with a mistake in the right one.
+fn no_error_repeats_a_key() {
+    let folder = folder("menu-errors");
+    let mut menu = Menu::new(Some(folder.clone()));
+    let typed = key().to_text();
+    let mistake = typed.replacen("07", "08", 1);
+    for (address, key) in [
+        (typed.as_str(), typed.as_str()),
+        ("my-pc", &mistake),
+        ("my-pc", &typed[..40]),
+        (&format!("my-pc {typed}"), &typed),
+    ] {
+        (menu.address, menu.key) = (address.into(), key.into());
+        menu.grant(Wish::Connect, || true);
+        assert!(matches!(menu.screen, Screen::Host), "it connected");
+        let why = menu.note().expect("it said nothing");
+        assert!(!why.contains("0707") && !why.contains("0807"), "{why}");
+    }
+    assert!(!folder.exists());
+}
+
+/// The host refuses the saved key and a typed one, and then the right one is pasted over some digits. The session is lost, and is begun again.
+fn from_the_menu_to_a_session_and_back(sdl: &Sdl) {
+    let folder = folder("menu");
+    save_key(&folder.join(KEY_FILE), &old_key()).unwrap();
+    let user = User(sdl.event().unwrap().event_sender());
+    let script: JoinHandle<()> = thread::spawn({
+        let folder = folder.clone();
+        move || play_user(user, &folder)
+    });
+    // With the dummy driver this is SDL's own, not the computer's.
+    let clipboard = sdl.video().unwrap().clipboard();
+    assert_eq!(sdl.video().unwrap().current_video_driver(), "dummy");
+    clipboard.set_clipboard_text(&key().to_text()).unwrap();
+    run(sdl, Some(&folder)).unwrap();
+    script.join().unwrap();
+}
+
+/// Good for another host.
+fn old_key() -> HostKey {
+    HostKey::from_random([9; 32])
+}
+
+/// Once the host has refused the key. The address is still there, so on to the key.
+fn change_host(user: &User) {
+    thread::sleep(Duration::from_millis(700));
+    user.press(Keycode::Tab, Mod::NOMOD);
+    user.press(Keycode::Return, Mod::NOMOD);
+    user.press(Keycode::Tab, Mod::NOMOD);
+}
+
+fn play_user(user: User, folder: &Path) {
+    let (host, mut events) = Host::listen(ANY, key()).unwrap();
+    let address: SocketAddr = host.address();
+    let (none, ctrl) = (Mod::NOMOD, Mod::LCTRLMOD);
+    let key_file = folder.join(KEY_FILE);
+    let settings_file = folder.join(SETTINGS_FILE);
+    // Until the window is open.
+    thread::sleep(Duration::from_millis(700));
+
+    // The saved key is wrong, and so is the first one that is typed.
+    user.write(&address.to_string());
+    user.press(Keycode::Return, none);
+    change_host(&user);
+    user.write(&HostKey::from_random([8; 32]).to_text());
+    user.press(Keycode::Return, none);
+    change_host(&user);
+    assert!(read_key(&key_file).unwrap().to_text() == old_key().to_text());
+    assert!(!settings_file.exists());
+
+    user.write("1234");
+    user.press(Keycode::V, ctrl);
+    user.press(Keycode::Return, none);
+    connected(&mut events);
+    host.send_frame(frame(0, true, 0, &clip()[0]));
+    thread::sleep(Duration::from_millis(500));
+    assert!(read_key(&key_file).unwrap().to_text() == key().to_text());
+    let saved = Settings::load(&settings_file);
+    assert_eq!(saved.host, Some(address.to_string()));
+
+    // The host stops, and starts again.
+    drop(host);
+    drop(events);
+    thread::sleep(Duration::from_millis(1500));
+    let (host, mut events) = Host::listen(address, key()).unwrap();
+    user.press(Keycode::Return, none);
+    connected(&mut events);
+    host.send_frame(frame(0, true, 0, &clip()[0]));
+    thread::sleep(Duration::from_millis(500));
+}
+
+// One test, because SDL must stay on the thread that started it.
+#[test]
+fn the_menu() {
+    sdl3::hint::set("SDL_VIDEO_DRIVER", "dummy");
+    sdl3::hint::set("SDL_AUDIO_DRIVER", "dummy");
+    sdl3::hint::set("SDL_RENDER_DRIVER", "software");
+    no_error_repeats_a_key();
+    let sdl = sdl3::init().unwrap();
+    the_painter_draws(&sdl);
+    from_the_menu_to_a_session_and_back(&sdl);
+}

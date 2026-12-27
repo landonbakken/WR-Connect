@@ -61,6 +61,8 @@ pub struct Options<'a> {
     pub hardware_decoding: bool,
     /// Whether to show statistics over the picture.
     pub overlay: bool,
+    /// Something to tell the user when it starts.
+    pub notice: Option<&'static str>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -320,8 +322,9 @@ fn show(
     let mut waiting = true;
     let mut reported = now;
     let mut overlaid = now;
-    // Said once each time the connection becomes relayed, when no other message is up.
-    let (mut relayed, mut notice) = (false, false);
+    // Said when no other message is up. That it is relayed is said once each time it becomes so.
+    let mut notice = options.notice;
+    let mut relayed = false;
     let end = 'session: loop {
         match ended.try_recv() {
             // Nobody is left to send a release to, or nothing was ever pressed.
@@ -349,12 +352,17 @@ fn show(
         if let Some(route) = routes.as_ref().and_then(|routes| routes.try_recv().ok()) {
             stats.route(route);
             let now_relayed = route == Some(Route::Relayed);
-            notice = now_relayed && (notice || !relayed);
+            if now_relayed && !relayed {
+                notice = Some(RELAYED);
+            } else if !now_relayed && notice == Some(RELAYED) {
+                notice = None;
+            }
             relayed = now_relayed;
         }
-        if notice && window.message_end().is_none() {
-            notice = false;
-            window.show_message(RELAYED, now + 2 * MESSAGE_TIME)?;
+        if window.message_end().is_none()
+            && let Some(text) = notice.take()
+        {
+            window.show_message(text, now + 2 * MESSAGE_TIME)?;
         }
 
         if let Ok(text) = messages.try_recv() {
@@ -421,7 +429,8 @@ fn set_immersive(
     window.show_message(message(on), Instant::now() + MESSAGE_TIME)
 }
 
-fn closes(event: &Event) -> bool {
+/// Whether the user closes the window.
+pub fn closes(event: &Event) -> bool {
     matches!(
         event,
         Event::Quit { .. }

@@ -1,0 +1,654 @@
+//! What the window shows while there is no session: where to connect to, how that goes, and the
+//! settings.
+//!
+//! The host and its key are saved only once the host has accepted the key.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::thread::{self, JoinHandle};
+
+use egui::{
+    Align, Button, Color32, CornerRadius, FontId, Id, Key, Layout, RichText, TextEdit, Vec2,
+};
+use sdl3::Sdl;
+use wr_connect_net::{Connected, NotConnected};
+use wr_connect_protocol::handshake::HostKey;
+
+use crate::args::{self, BadAddress, NOT_AN_ADDRESS};
+use crate::connect::{KEY_FILE, connect, find, read_key, save_key};
+use crate::session::{self, End, Options, SESSION_SIZE, closes};
+use crate::settings::{Quality, SETTINGS_FILE, Settings};
+use crate::ui::Ui;
+use crate::window::Window;
+
+pub const TITLE: &str = "WR-Connect";
+/// In points.
+pub const SIZE: (f32, f32) = (480.0, 420.0);
+/// The longest name there can be, with a port.
+const MAX_ADDRESS: usize = 260;
+/// Enough for a key with any spacing.
+const MAX_KEY: usize = 200;
+
+const IS_THE_KEY: &str = "That is the host key. Here goes only the host's name or IP address.";
+const NOT_SAVED: &str = "The host or its key could not be saved on this computer.";
+
+const BLUE: Color32 = Color32::from_rgb(37, 99, 235);
+const RED: Color32 = Color32::from_rgb(255, 120, 120);
+const GREY: Color32 = Color32::from_rgb(170, 175, 185);
+
+pub enum Screen {
+    /// The saved host, ready to connect.
+    Ready,
+    /// The boxes for the host and its key.
+    Host,
+    Connecting,
+    /// `wrong_key` if another key could help.
+    Failed {
+        why: String,
+        wrong_key: bool,
+    },
+    InUse,
+    Settings,
+}
+
+/// What the user asked for on a screen.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Wish {
+    /// With what is saved or typed.
+    Connect,
+    /// The same host again.
+    Again,
+    TakeOver,
+    /// Away from this screen.
+    Back,
+    ChangeHost,
+    Settings,
+}
+
+/// Where to connect to.
+struct Target {
+    /// As it is saved.
+    host: String,
+    address: (String, u16),
+    key: Arc<HostKey>,
+    /// The key was typed, and the host has not accepted it yet.
+    new_key: bool,
+}
+
+/// Finds the host and connects on a thread of its own, which wakes the window at the end.
+struct Attempt {
+    result: Receiver<Result<Connected, NotConnected>>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for Attempt {
+    fn drop(&mut self) {
+        // A connection that still comes is closed at once.
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+}
+
+pub struct Menu {
+    /// `None` if this user has none. Then nothing is remembered.
+    folder: Option<PathBuf>,
+    settings: Settings,
+    key_is_saved: bool,
+    pub screen: Screen,
+    /// The user asked for the boxes, though there is a saved host or key.
+    changing: bool,
+    /// The two boxes. The key's is emptied once the host has accepted it.
+    pub address: String,
+    pub key: String,
+    /// What is wrong on this screen.
+    note: Option<String>,
+    target: Option<Target>,
+    attempt: Option<Attempt>,
+    /// The attempt before may still be connected for a moment, so the next one waits for it.
+    thread: Option<JoinHandle<()>>,
+    /// The screen was not drawn yet, so nothing has the keyboard.
+    entered: bool,
+}
+
+impl Menu {
+    /// `folder` is where the settings and the key are.
+    pub fn new(folder: Option<PathBuf>) -> Self {
+        let file = folder.as_ref().map(|folder| folder.join(SETTINGS_FILE));
+        let settings = file.as_deref().map(Settings::load).unwrap_or_default();
+        let mut menu = Self {
+            address: settings.host.clone().unwrap_or_default(),
+            folder,
+            settings,
+            key_is_saved: false,
+            screen: Screen::Host,
+            changing: false,
+            key: String::new(),
+            note: None,
+            target: None,
+            attempt: None,
+            thread: None,
+            entered: true,
+        };
+        menu.go_home();
+        menu
+    }
+
+    /// What is wrong on this screen, if anything.
+    pub fn note(&self) -> Option<&str> {
+        self.note.as_deref()
+    }
+
+    fn file(&self, name: &str) -> Option<PathBuf> {
+        self.folder.as_ref().map(|folder| folder.join(name))
+    }
+
+    fn go(&mut self, screen: Screen) {
+        self.screen = screen;
+        self.note = None;
+        self.entered = true;
+    }
+
+    fn go_home(&mut self) {
+        self.key_is_saved = self.file(KEY_FILE).is_some_and(|file| file.exists());
+        self.go(match self.is_ready() && !self.changing {
+            true => Screen::Ready,
+            false => Screen::Host,
+        });
+    }
+
+    fn is_ready(&self) -> bool {
+        self.settings.host.is_some() && self.key_is_saved
+    }
+
+    /// Does what the user asked for. `wake` is called when the result of connecting is there.
+    pub fn grant(&mut self, wish: Wish, wake: impl Fn() -> bool + Send + 'static) {
+        match wish {
+            Wish::Connect => match self.typed() {
+                Ok(target) => {
+                    self.target = Some(target);
+                    self.connect(false, wake);
+                }
+                Err(why) => {
+                    self.note = Some(why);
+                    self.entered = true;
+                }
+            },
+            Wish::Again => self.connect(false, wake),
+            Wish::TakeOver => self.connect(true, wake),
+            Wish::ChangeHost => {
+                self.changing = true;
+                self.key.clear();
+                self.go_home();
+            }
+            Wish::Settings => self.go(Screen::Settings),
+            Wish::Back => {
+                self.attempt = None;
+                if matches!(self.screen, Screen::Host) {
+                    self.changing = false;
+                    self.key.clear();
+                    self.address = self.settings.host.clone().unwrap_or_default();
+                }
+                self.go_home();
+            }
+        }
+    }
+
+    /// Where the screen says to connect to. No error repeats what was typed.
+    fn typed(&mut self) -> Result<Target, String> {
+        let ready = matches!(self.screen, Screen::Ready);
+        let host = match &self.settings.host {
+            Some(host) if ready => host.clone(),
+            _ => self.address.trim().to_owned(),
+        };
+        let address = match args::address(&host) {
+            Ok(address) => address,
+            Err(BadAddress::IsKey) => {
+                // This box shows what is in it.
+                self.address.clear();
+                return Err(IS_THE_KEY.into());
+            }
+            Err(BadAddress::Wrong) => return Err(NOT_AN_ADDRESS.into()),
+        };
+        let new_key = !ready && !self.key.trim().is_empty();
+        let key = match self.file(KEY_FILE) {
+            Some(file) if !new_key && self.key_is_saved => read_key(&file).inspect_err(|_| {
+                // Ask for another one.
+                self.changing = true;
+                self.address.clone_from(&host);
+                self.screen = Screen::Host;
+            })?,
+            _ => self.key.parse()?,
+        };
+        Ok(Target {
+            host,
+            address,
+            key: Arc::new(key),
+            new_key,
+        })
+    }
+
+    fn connect(&mut self, take_over: bool, wake: impl Fn() -> bool + Send + 'static) {
+        let Some(target) = &self.target else {
+            return self.go_home();
+        };
+        let ((name, port), key) = (target.address.clone(), target.key.clone());
+        let (tell, result) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let stop = cancelled.clone();
+        let before = self.thread.take();
+        // This also cancels one that still runs.
+        self.attempt = Some(Attempt { result, cancelled });
+        self.thread = Some(thread::spawn(move || {
+            if let Some(before) = before {
+                // An error means that it is over too.
+                let _ = before.join();
+            }
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let addresses = find(&name, port);
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let result = connect(&addresses, &key, take_over);
+            // If nobody wants it any more, this says goodbye to the host.
+            if tell.send(result).is_ok() {
+                wake();
+            }
+        }));
+        self.go(Screen::Connecting);
+    }
+
+    /// The connection, once there is one. If there is none, the screen says why.
+    fn connected(&mut self) -> Option<Connected> {
+        let result = match self.attempt.as_ref()?.result.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => {
+                Err(NotConnected::Failed("Connecting stopped working.".into()))
+            }
+        };
+        self.attempt = None;
+        match result {
+            Ok(connected) => return Some(connected),
+            Err(NotConnected::InUse) => self.go(Screen::InUse),
+            Err(why) => self.go(Screen::Failed {
+                wrong_key: matches!(why, NotConnected::Refused(_)),
+                why: why.to_string(),
+            }),
+        }
+        None
+    }
+
+    /// The host has accepted the key.
+    fn remember(&mut self) -> Result<(), String> {
+        self.key.clear();
+        self.changing = false;
+        let (Some(folder), Some(target)) = (&self.folder, &mut self.target) else {
+            return Ok(());
+        };
+        self.address.clone_from(&target.host);
+        if target.new_key {
+            save_key(&folder.join(KEY_FILE), &target.key)?;
+            target.new_key = false;
+        }
+        if self.settings.host.as_ref() != Some(&target.host) {
+            self.settings.host = Some(target.host.clone());
+            self.settings.save(&folder.join(SETTINGS_FILE))?;
+        }
+        Ok(())
+    }
+
+    /// Draws the screen, and says what the user asked for.
+    pub fn show(&mut self, ui: &mut egui::Ui) -> Option<Wish> {
+        style(ui);
+        let mut wish = None;
+        let margin = egui::Frame::central_panel(ui.style()).inner_margin(28);
+        egui::CentralPanel::default().frame(margin).show(ui, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                wish = match &self.screen {
+                    Screen::Ready => self.ready(ui),
+                    Screen::Host => self.boxes(ui),
+                    Screen::Connecting => self.connecting(ui),
+                    Screen::Failed { why, wrong_key } => failed(ui, why, *wrong_key, self.entered),
+                    Screen::InUse => in_use(ui),
+                    Screen::Settings => self.change_settings(ui),
+                };
+            });
+        });
+        self.entered = false;
+        wish
+    }
+
+    fn ready(&self, ui: &mut egui::Ui) -> Option<Wish> {
+        let mut wish = None;
+        ui.vertical_centered(|ui| {
+            ui.add_space(50.0);
+            name(ui, self.settings.host.as_deref().unwrap_or_default());
+            ui.add_space(22.0);
+            if main_button(ui, "Connect", self.entered) {
+                wish = Some(Wish::Connect);
+            }
+            ui.add_space(8.0);
+            problem(ui, self.note.as_deref());
+        });
+        ui.add_space(30.0);
+        pair(ui, |ui| {
+            if ui.button("Settings").clicked() {
+                wish = Some(Wish::Settings);
+            }
+            if ui.button("Change host").clicked() {
+                wish = Some(Wish::ChangeHost);
+            }
+        });
+        wish
+    }
+
+    fn boxes(&mut self, ui: &mut egui::Ui) -> Option<Wish> {
+        // A hand-made key file is enough for the first start.
+        let asks_key = self.changing || !self.key_is_saved;
+        heading(ui, "Connect to a computer");
+        // Nobody can see what is in the key's box to select it, so pasting replaces all of it.
+        let pasted = |input: &egui::InputState| {
+            let mut events = input.events.iter();
+            events.any(|event| matches!(event, egui::Event::Paste(_)))
+        };
+        if ui.memory(|memory| memory.has_focus(Id::unique(KEY_FILE))) && ui.input(pasted) {
+            self.key.clear();
+        }
+        let mut entered = false;
+        let mut text_box = |ui: &mut egui::Ui, text: &mut String, label: &str, key: bool| {
+            let label = ui.label(label);
+            let max = if key { MAX_KEY } else { MAX_ADDRESS };
+            let text_box = TextEdit::singleline(text)
+                .id(Id::unique(if key { KEY_FILE } else { "address" }))
+                .password(key)
+                .char_limit(max)
+                .margin(Vec2::new(10.0, 8.0))
+                .desired_width(f32::INFINITY);
+            let shown = ui.add(text_box).labelled_by(label.id);
+            entered |= shown.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
+            shown
+        };
+        let mut first = text_box(ui, &mut self.address, "Host address", false);
+        ui.add_space(8.0);
+        if asks_key {
+            let key = text_box(ui, &mut self.key, "Host key", true);
+            if self.note.is_some() && args::address(self.address.trim()).is_ok() {
+                first = key;
+            }
+        }
+        if self.key_is_saved {
+            let text = match asks_key {
+                true => "Leave the key empty to use the one saved on this computer.",
+                false => "The key saved on this computer will be used.",
+            };
+            ui.label(RichText::new(text).color(GREY));
+        }
+        if self.entered {
+            first.request_focus();
+        }
+        ui.add_space(14.0);
+        let mut wish = None;
+        ui.vertical_centered(|ui| {
+            if main_button(ui, "Connect", false) || entered {
+                wish = Some(Wish::Connect);
+            }
+            ui.add_space(6.0);
+            problem(ui, self.note.as_deref());
+            if self.is_ready() && (ui.button("Back").clicked() || escape(ui)) {
+                wish = Some(Wish::Back);
+            }
+        });
+        wish
+    }
+
+    fn connecting(&self, ui: &mut egui::Ui) -> Option<Wish> {
+        let mut wish = None;
+        ui.vertical_centered(|ui| {
+            ui.add_space(70.0);
+            let host = self.target.as_ref().map_or("", |target| &target.host);
+            name(ui, &format!("Connecting to {host}..."));
+            ui.add_space(30.0);
+            if ui.button("Cancel").clicked() || escape(ui) {
+                wish = Some(Wish::Back);
+            }
+        });
+        wish
+    }
+
+    fn change_settings(&mut self, ui: &mut egui::Ui) -> Option<Wish> {
+        heading(ui, "Settings");
+        let before = self.settings.clone();
+        ui.label("Quality");
+        ui.columns(Quality::ALL.len(), |columns| {
+            for (ui, quality) in columns.iter_mut().zip(Quality::ALL) {
+                let chosen = self.settings.quality == quality;
+                let text = RichText::new(quality.name());
+                let mut button = Button::new(if chosen {
+                    text.color(Color32::WHITE)
+                } else {
+                    text
+                });
+                if chosen {
+                    button = button.fill(BLUE);
+                }
+                let size = Vec2::new(ui.available_width(), 34.0);
+                if ui.add_sized(size, button).clicked() {
+                    self.settings.quality = quality;
+                }
+            }
+        });
+        ui.add_space(8.0);
+        let label = ui.label("Volume");
+        let volume = ui.scope(|ui| {
+            // Leaves room for the number, which would be higher than the slider.
+            ui.spacing_mut().slider_width = ui.available_width() - 70.0;
+            ui.spacing_mut().button_padding.y = 0.0;
+            let volume = egui::Slider::new(&mut self.settings.volume, 0..=100);
+            ui.add(volume).labelled_by(label.id)
+        });
+        let volume = volume.inner;
+        ui.add_space(8.0);
+        ui.checkbox(&mut self.settings.clipboard, "Share the clipboard");
+        ui.checkbox(&mut self.settings.immersive, "Start in immersive mode");
+        ui.add_space(6.0);
+        let text = "Changes are used from the next connection.";
+        ui.label(RichText::new(text).color(GREY));
+
+        // Not at every step of a drag.
+        let changed = self.settings != before && !volume.dragged();
+        if (changed || volume.drag_stopped())
+            && let Some(file) = self.file(SETTINGS_FILE)
+        {
+            self.note = self.settings.save(&file).err();
+        }
+        problem(ui, self.note.as_deref());
+        ui.add_space(8.0);
+        let mut wish = None;
+        ui.horizontal(|ui| {
+            if ui.button("Back").clicked() || escape(ui) {
+                wish = Some(Wish::Back);
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let version = concat!("Version ", env!("CARGO_PKG_VERSION"));
+                ui.label(RichText::new(version).color(GREY));
+            });
+        });
+        wish
+    }
+}
+
+fn failed(ui: &mut egui::Ui, why: &str, wrong_key: bool, entered: bool) -> Option<Wish> {
+    let mut wish = None;
+    ui.vertical_centered(|ui| {
+        ui.add_space(40.0);
+        problem(ui, Some(why));
+        ui.add_space(20.0);
+        if main_button(ui, "Try again", entered) {
+            wish = Some(Wish::Again);
+        }
+        ui.add_space(12.0);
+        if wrong_key && ui.button("Change host").clicked() {
+            wish = Some(Wish::ChangeHost);
+        }
+        if !wrong_key && ui.button("Back").clicked() || escape(ui) {
+            wish = Some(Wish::Back);
+        }
+    });
+    wish
+}
+
+/// Nothing has the keyboard at first, so that no key that is still held takes over.
+fn in_use(ui: &mut egui::Ui) -> Option<Wish> {
+    let mut wish = None;
+    ui.vertical_centered(|ui| {
+        ui.add_space(50.0);
+        ui.label("Another computer is connected to the host, or was a few seconds ago.");
+        ui.add_space(24.0);
+        let size = Vec2::new(200.0, 44.0);
+        if ui.add_sized(size, Button::new("Take over")).clicked() {
+            wish = Some(Wish::TakeOver);
+        }
+        ui.add_space(12.0);
+        if ui.button("Cancel").clicked() || escape(ui) {
+            wish = Some(Wish::Back);
+        }
+    });
+    wish
+}
+
+fn style(ui: &mut egui::Ui) {
+    let style = ui.style_mut();
+    for font in style.text_styles.values_mut() {
+        *font = FontId::proportional(16.0);
+    }
+    style.spacing.item_spacing = Vec2::new(10.0, 8.0);
+    style.spacing.button_padding = Vec2::new(16.0, 7.0);
+    style.spacing.icon_width = 20.0;
+    style.interaction.selectable_labels = false;
+    style.visuals.override_text_color = Some(Color32::from_gray(235));
+    style.visuals.selection.bg_fill = BLUE;
+    let widgets = &mut style.visuals.widgets;
+    for widget in [
+        &mut widgets.noninteractive,
+        &mut widgets.inactive,
+        &mut widgets.hovered,
+        &mut widgets.active,
+    ] {
+        widget.corner_radius = CornerRadius::same(6);
+    }
+}
+
+fn heading(ui: &mut egui::Ui, text: &str) {
+    ui.label(RichText::new(text).size(22.0));
+    ui.add_space(10.0);
+}
+
+/// Large, and cut off rather than wider than the window.
+fn name(ui: &mut egui::Ui, text: &str) {
+    ui.add(egui::Label::new(RichText::new(text).size(22.0)).truncate());
+}
+
+fn problem(ui: &mut egui::Ui, why: Option<&str>) {
+    if let Some(why) = why {
+        ui.label(RichText::new(why).color(RED));
+    }
+}
+
+/// The one that most people want. Enter presses it, unless something else has the keyboard.
+fn main_button(ui: &mut egui::Ui, text: &str, focus: bool) -> bool {
+    let text = RichText::new(text).size(20.0).color(Color32::WHITE);
+    let button = ui.add_sized(Vec2::new(240.0, 52.0), Button::new(text).fill(BLUE));
+    if focus {
+        button.request_focus();
+    }
+    let nothing = ui.memory(|memory| memory.focused().is_none());
+    button.clicked() || nothing && ui.input(|input| input.key_pressed(Key::Enter))
+}
+
+/// Two small buttons beside each other in the middle.
+fn pair(ui: &mut egui::Ui, buttons: impl FnOnce(&mut egui::Ui)) {
+    ui.horizontal(|ui| {
+        ui.add_space((ui.available_width() - 230.0).max(0.0) / 2.0);
+        buttons(ui);
+    });
+}
+
+fn escape(ui: &egui::Ui) -> bool {
+    ui.input(|input| input.key_pressed(Key::Escape))
+}
+
+/// Shows the menu and the sessions that it starts, until the user closes the window. `folder` is
+/// where this user's settings and key are.
+pub fn run(sdl: &Sdl, folder: Option<&Path>) -> Result<(), String> {
+    let mut window = Window::open(sdl, TITLE, (SIZE.0 as u32, SIZE.1 as u32))?;
+    let mut menu = Menu::new(folder.map(Path::to_owned));
+    loop {
+        let Some(connected) = choose(&mut window, &mut menu)? else {
+            return Ok(());
+        };
+        let saved = menu.remember().inspect_err(|why| eprintln!("{why}"));
+        let file = menu.file(SETTINGS_FILE);
+        let mut now = menu.settings.clone();
+        let options = Options {
+            view_only: false,
+            settings: menu.settings.clone(),
+            immersive_changed: &mut |on| {
+                now.immersive = on;
+                if let Some(file) = &file
+                    && let Err(why) = now.save(file)
+                {
+                    eprintln!("{why}");
+                }
+            },
+            stats: None,
+            hardware_decoding: false,
+            overlay: false,
+            notice: saved.err().map(|_| NOT_SAVED),
+        };
+        window.show(TITLE, SESSION_SIZE);
+        let end = session::run(sdl, &mut window, connected, options);
+        menu.settings = now;
+        let why = match end {
+            Ok(End::Closed) => return Ok(()),
+            Ok(end) => end.in_words().unwrap_or_default(),
+            Err(why) => why,
+        };
+        menu.go(Screen::Failed {
+            why,
+            wrong_key: false,
+        });
+    }
+}
+
+/// Shows the menu until there is a connection, or `None` if the user closed the window. Everything
+/// that egui remembers of what was typed goes with it.
+fn choose(window: &mut Window, menu: &mut Menu) -> Result<Option<Connected>, String> {
+    let units = window.units_per_point();
+    let size = ((SIZE.0 * units) as u32, (SIZE.1 * units) as u32);
+    window.show(TITLE, size);
+    let mut ui = Ui::new(window);
+    loop {
+        if let Some(connected) = menu.connected() {
+            return Ok(Some(connected));
+        }
+        if menu.entered {
+            ui.redraw();
+        }
+        let rest = ui.rest();
+        if rest.is_zero() {
+            let mut wish = None;
+            ui.draw(window, |ui| wish = menu.show(ui).or(wish))?;
+            if let Some(wish) = wish {
+                menu.grant(wish, window.waker());
+            }
+        } else if let Some(event) = window.wait(rest)? {
+            if closes(&event) {
+                return Ok(None);
+            }
+            ui.event(&event, window);
+        }
+    }
+}

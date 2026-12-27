@@ -33,7 +33,7 @@ fn text(output: &Output) -> String {
 #[test]
 fn exit_codes_and_what_is_printed() {
     assert_eq!(run(&["--help"]).status.code(), Some(0));
-    assert_eq!(run(&[]).status.code(), Some(2));
+    assert_eq!(run(&["--unknown"]).status.code(), Some(2));
     let missing = run(&["127.0.0.1", "--key", "no-such-file"]);
     assert_eq!(missing.status.code(), Some(1));
     assert!(text(&missing).contains("There is no host key"));

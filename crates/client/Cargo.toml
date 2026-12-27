@@ -17,6 +17,8 @@ test = false
 [dependencies]
 # Exact, because its interface changes between small versions.
 sdl3 = "=0.24.0"
+# Without "persistence", so that nothing typed is ever saved.
+egui = { version = "0.38.1", default-features = false, features = ["default_fonts"] }
 serde_json.workspace = true
 wr-connect-clipboard = { path = "../clipboard" }
 wr-connect-net = { path = "../net" }

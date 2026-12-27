@@ -1,0 +1,99 @@
+//! Draws every screen of the menu in memory, and saves them as PNG files in the folder that is
+//! named. Nothing is shown on the display, and the user's own settings and key are not read.
+
+use std::ffi::CString;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use sdl3::sys::surface::SDL_SavePNG;
+use wr_connect_client::connect::{NOT_FOUND, save_key};
+use wr_connect_client::menu::{Menu, SIZE, Screen, TITLE, Wish};
+use wr_connect_client::session::End;
+use wr_connect_client::ui::Ui;
+use wr_connect_client::window::Window;
+use wr_connect_net::NotConnected;
+use wr_connect_protocol::handshake::{HostKey, Refused};
+
+fn main() -> Result<(), String> {
+    let to = PathBuf::from(std::env::args_os().nth(1).ok_or("Name a folder.")?);
+    let user = to.join("made-up-user");
+    fs::create_dir_all(&user).map_err(|e| e.to_string())?;
+    sdl3::hint::set("SDL_VIDEO_DRIVER", "dummy");
+    sdl3::hint::set("SDL_RENDER_DRIVER", "software");
+    let sdl = sdl3::init().map_err(|e| e.to_string())?;
+    let mut window = Window::open(&sdl, TITLE, (480, 420))?;
+    let key = HostKey::from_random([7; 32]);
+
+    for scale in [1.0, 2.0] {
+        window.pretend_scale(scale);
+        window.show(TITLE, ((SIZE.0 * scale) as u32, (SIZE.1 * scale) as u32));
+        let mut save = |name: &str, menu: &mut Menu| {
+            let name = format!("{name}-{}.png", scale * 100.0);
+            picture(&mut window, menu, &to.join(name))
+        };
+        let _ = fs::remove_file(user.join("client.txt"));
+        let _ = fs::remove_file(user.join("host.key"));
+
+        let mut first = Menu::new(Some(user.clone()));
+        save("first-start", &mut first)?;
+        first.address = "my-pc".into();
+        first.key = key.to_text().replacen('0', "1", 1);
+        first.grant(Wish::Connect, || true);
+        save("first-start-bad-key", &mut first)?;
+
+        save_key(&user.join("host.key"), &key)?;
+        save(
+            "first-start-with-key-file",
+            &mut Menu::new(Some(user.clone())),
+        )?;
+
+        fs::write(user.join("client.txt"), "host=127.0.0.1:9").map_err(|e| e.to_string())?;
+        let mut menu = Menu::new(Some(user.clone()));
+        save("ready", &mut menu)?;
+        menu.grant(Wish::Connect, || true);
+        save("connecting", &mut menu)?;
+        menu.grant(Wish::Back, || true);
+        menu.grant(Wish::ChangeHost, || true);
+        save("change-host", &mut menu)?;
+        menu.grant(Wish::Settings, || true);
+        save("settings", &mut menu)?;
+        menu.screen = Screen::InUse;
+        save("in-use", &mut menu)?;
+
+        let address = ([192, 0, 2, 1], 47850).into();
+        let failures = [
+            ("not-found", NOT_FOUND.into()),
+            ("no-answer", NotConnected::Unreachable(address).to_string()),
+            ("wrong-key", Refused::WrongKey.to_string()),
+            (
+                "lost",
+                End::Lost("The other computer ended the connection.".into())
+                    .in_words()
+                    .unwrap_or_default(),
+            ),
+        ];
+        for (name, why) in failures {
+            let wrong_key = name == "wrong-key";
+            menu.screen = Screen::Failed { why, wrong_key };
+            save(name, &mut menu)?;
+        }
+    }
+    fs::remove_dir_all(user).map_err(|e| e.to_string())
+}
+
+fn picture(window: &mut Window, menu: &mut Menu, file: &Path) -> Result<(), String> {
+    let mut ui = Ui::new(window);
+    // What has the keyboard shows only in the second one.
+    for _ in 0..3 {
+        ui.draw(window, |ui| {
+            menu.show(ui);
+        })?;
+    }
+    let file = CString::new(file.to_string_lossy().as_ref()).map_err(|e| e.to_string())?;
+    let pixels = window.read_back()?;
+    // SAFETY: the picture and the name are alive during the call.
+    match unsafe { SDL_SavePNG(pixels.raw(), file.as_ptr()) } {
+        true => Ok(()),
+        false => Err(format!("Could not save a picture: {}", sdl3::get_error())),
+    }
+}

@@ -182,6 +182,7 @@ fn session(on: &mut On, view_only: bool, script: impl FnOnce(Player) + Send + 's
         stats: Some((Duration::from_millis(20), &mut report)),
         hardware_decoding: false,
         overlay: false,
+        notice: None,
     };
     let end = run(sdl, window, connected, options).unwrap();
     script.join().unwrap();

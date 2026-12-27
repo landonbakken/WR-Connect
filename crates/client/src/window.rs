@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use sdl3::event::{Event, WindowEvent};
+use sdl3::keyboard::TextInputOptions;
 use sdl3::mouse as mouse_util;
 use sdl3::pixels::{Color, PixelFormat};
 use sdl3::render::{BlendMode, FRect, WindowCanvas, create_renderer};
@@ -23,6 +24,7 @@ use crate::letterbox::Letterbox;
 #[cfg(windows)]
 use crate::media_keys::MediaKeys;
 use crate::picture::Picture;
+use crate::ui::Painter;
 
 /// A picture that owns its planes, without gaps between rows.
 #[derive(Default)]
@@ -329,6 +331,7 @@ impl Drop for Pointer {
 pub struct Window {
     // Before `canvas`, so they are dropped before the renderer and the video system.
     texture: Option<Texture>,
+    painter: Painter,
     pointer: Pointer,
     canvas: WindowCanvas,
     events: EventPump,
@@ -346,6 +349,8 @@ pub struct Window {
     message: Option<(&'static str, Instant)>,
     /// Lines of statistics over the top left of the picture. Empty for none.
     overlay: Vec<String>,
+    /// Instead of the display's, for tests.
+    scale: Option<f32>,
 }
 
 impl Window {
@@ -374,6 +379,7 @@ impl Window {
         let (cursor_in, cursors) = cursor::slot(|| true);
         Ok(Self {
             texture: None,
+            painter: Painter::default(),
             pointer: Pointer::new(cursors, cursor_in),
             canvas,
             events,
@@ -387,6 +393,7 @@ impl Window {
             media_keys: None,
             message: None,
             overlay: Vec::new(),
+            scale: None,
         })
     }
 
@@ -420,12 +427,71 @@ impl Window {
         self.shown = 0;
         self.message = None;
         self.overlay.clear();
+        self.painter = Painter::default();
+        self.type_text(None);
         self.draw()?;
         self.canvas.present();
         Ok(pictures_in)
     }
 
-    /// Makes it a visible, normal window again, in the middle of the display it is on.
+    /// How many pixels a point is, by the display's scaling. egui measures in points.
+    pub fn scale(&self) -> f32 {
+        // SDL gives 0 if it does not know.
+        let display = self.canvas.window().display_scale();
+        let display = if display > 0.0 { display } else { 1.0 };
+        self.scale.unwrap_or(display)
+    }
+
+    /// Draws egui's part as if the display had this scaling, for tests.
+    pub fn pretend_scale(&mut self, scale: f32) {
+        self.scale = Some(scale);
+    }
+
+    /// The same in the units that the window's size and the mouse are in. On Windows those are
+    /// pixels, on other systems they can be points.
+    pub fn units_per_point(&self) -> f32 {
+        let density = self.canvas.window().pixel_density();
+        let density = if density > 0.0 { density } else { 1.0 };
+        self.scale() / density
+    }
+
+    pub fn has_focus(&self) -> bool {
+        self.canvas.window().has_input_focus()
+    }
+
+    /// Draws this over everything else from now on.
+    pub fn paint(
+        &mut self,
+        textures: egui::TexturesDelta,
+        shapes: Vec<egui::ClippedPrimitive>,
+        scale: f32,
+    ) -> Result<(), String> {
+        self.painter.set(textures, shapes, scale);
+        self.draw()?;
+        self.canvas.present();
+        Ok(())
+    }
+
+    /// Starts or stops the events for typed text.
+    pub fn type_text(&self, options: Option<TextInputOptions>) {
+        let window = self.canvas.window();
+        let input = window.subsystem().text_input();
+        match options {
+            // If it fails, the box stays empty and can be pasted into.
+            Some(options) => drop(input.start_with_options(window, options)),
+            None => input.stop(window),
+        }
+    }
+
+    /// Puts text on this computer's clipboard.
+    pub fn copy(&self, text: &str) {
+        let clipboard = self.canvas.window().subsystem().clipboard();
+        // SDL's text ends at a zero, which no box can hold.
+        let _ = clipboard.set_clipboard_text(&text.replace('\0', ""));
+    }
+
+    /// Makes it a visible, normal window again, in the middle of the display it is on. What was typed
+    /// or clicked while nobody handled the window's events is dropped.
     pub fn show(&mut self, title: &str, (width, height): (u32, u32)) {
         // It was not immersive, or `let_go` changed that already.
         sdl3::hint::set("SDL_WINDOWS_CLOSE_ON_ALT_F4", "1");
@@ -441,6 +507,13 @@ impl Window {
         let display = unsafe { video::SDL_GetDisplayForWindow(window.raw()) };
         let middle = WindowPos::Positioned((video::SDL_WINDOWPOS_CENTERED_MASK | display.0) as i32);
         window.set_position(middle, middle);
+        // SAFETY: it only removes events from SDL's queue, on the thread that pumps it.
+        unsafe {
+            events::SDL_FlushEvents(
+                events::SDL_EVENT_KEY_DOWN.into(),
+                events::SDL_EVENT_MOUSE_WHEEL.into(),
+            );
+        }
     }
 
     /// Sleeps until something happens, for at most `timeout`. A new picture is shown, and the
@@ -543,6 +616,7 @@ impl Window {
             // The graphics driver restarted and the textures are gone.
             Event::RenderDeviceReset { .. } | Event::RenderTargetsReset { .. } => {
                 self.texture = None;
+                self.painter.reset();
                 self.upload()?;
                 self.draw()?;
                 self.canvas.present();
@@ -681,7 +755,8 @@ impl Window {
         self.draw_picture()?;
         self.draw_overlay()
             .and_then(|()| self.draw_message())
-            .map_err(|e| format!("Could not draw the text: {e}"))
+            .map_err(|e| format!("Could not draw the text: {e}"))?;
+        self.painter.draw(&self.canvas)
     }
 
     /// White on a dark box, at the top left. Sized by the display's scaling, not the picture's.
