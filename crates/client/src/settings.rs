@@ -99,6 +99,13 @@ impl Settings {
         }
     }
 
+    /// Changes only this. The rest may have changed since it was loaded last.
+    pub fn save_immersive(path: &Path, on: bool) -> Result<(), String> {
+        let mut settings = Self::load(path);
+        settings.immersive = on;
+        settings.save(path)
+    }
+
     /// Replaces the file as a whole, so that it is never half written.
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let on = |on| if on { "on" } else { "off" };

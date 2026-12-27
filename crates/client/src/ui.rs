@@ -62,6 +62,11 @@ impl Ui {
         &self.context
     }
 
+    /// Whether there are events that no screen has seen yet.
+    pub fn has_events(&self) -> bool {
+        !self.events.is_empty()
+    }
+
     /// Asks for a new picture soon.
     pub fn redraw(&mut self) {
         let now = Instant::now();

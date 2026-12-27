@@ -113,7 +113,7 @@ pub fn run(
         false => "WR-Connect",
     };
     let waiting = format!("{title} - waiting for the first picture");
-    let pictures = window.begin_session()?;
+    let pictures = window.clear()?;
     // Only the title would be wrong.
     let _ = window.sdl_window().set_title(&waiting);
     client.set_bitrate(options.settings.quality.kbps());
@@ -155,6 +155,8 @@ pub fn run(
         .recv_timeout(limit.saturating_duration_since(Instant::now()))
         .is_ok()
     {}
+    // The menu must not show the last picture, or hide the mouse because the host did.
+    window.clear()?;
     end
 }
 

@@ -8,8 +8,9 @@ use windows::Win32::System::Console::{
 };
 
 /// Prints to the terminal that this program was started from, if there is one. Output that goes to
-/// a file or another program stays as it is. Call it before anything is printed.
-pub fn attach() {
+/// a file or another program stays as it is. Call it before anything is printed. False if errors go
+/// nowhere.
+pub fn attach() -> bool {
     // SAFETY: these only look at and change which console and handles this process has.
     unsafe {
         // Windows puts the console in place of these, also of a file.
@@ -21,7 +22,7 @@ pub fn attach() {
             )
         });
         if AttachConsole(ATTACH_PARENT_PROCESS).is_err() {
-            return;
+            return before[1].1.is_some();
         }
         for (which, open) in before {
             if let Some(open) = open {
@@ -29,5 +30,6 @@ pub fn attach() {
                 let _ = SetStdHandle(which, open);
             }
         }
+        true
     }
 }

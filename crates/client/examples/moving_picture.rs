@@ -59,7 +59,7 @@ fn cursors() -> [Vec<Cursor>; 4] {
 fn main() -> Result<(), String> {
     let sdl = sdl3::init().map_err(|e| e.to_string())?;
     let mut window = Window::open(&sdl, "WR-Connect moving picture", (1280, 720))?;
-    let mut sender = window.begin_session()?;
+    let mut sender = window.clear()?;
     let end = Instant::now() + Duration::from_secs(5);
     let cursor_sender = window.cursor_sender();
 

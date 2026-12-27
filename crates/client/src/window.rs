@@ -413,9 +413,9 @@ impl Window {
         }
     }
 
-    /// Clears away everything that was shown. Returns the end that the pictures of the session are
-    /// sent to, which may go to another thread.
-    pub fn begin_session(&mut self) -> Result<PictureSender, String> {
+    /// Clears away everything that was shown, also the host's cursor. Returns the end that the
+    /// pictures of a session are sent to, which may go to another thread.
+    pub fn clear(&mut self) -> Result<PictureSender, String> {
         let (pictures_in, pictures) = slot(self.waker());
         let (cursor_in, cursors) = cursor::slot(self.waker());
         let at = self.pointer.at;
@@ -534,10 +534,11 @@ impl Window {
         self.events.pump_events();
         // SAFETY: it only looks in SDL's queue, on the thread that pumps it.
         unsafe {
+            // Between these two are only SDL's own marks, which `wait` never returns.
             events::SDL_HasEvents(
                 events::SDL_EVENT_FIRST.into(),
-                events::SDL_EVENT_LAST.into(),
-            )
+                u32::from(events::SDL_EVENT_POLL_SENTINEL) - 1,
+            ) || events::SDL_HasEvents(events::SDL_EVENT_USER.into(), events::SDL_EVENT_LAST.into())
         }
     }
 

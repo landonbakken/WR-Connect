@@ -19,7 +19,9 @@ const STATS_EVERY: Duration = Duration::from_secs(5);
 
 fn main() -> ExitCode {
     #[cfg(windows)]
-    wr_connect_client::console::attach();
+    let heard = wr_connect_client::console::attach();
+    #[cfg(not(windows))]
+    let heard = true;
     let wanted = match args::parse(std::env::args_os().skip(1)) {
         Ok(Command::Connect(wanted)) => wanted,
         Ok(Command::Help) => {
@@ -30,15 +32,13 @@ fn main() -> ExitCode {
             return match open_menu() {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(why) => {
-                    eprintln!("{why}");
-                    // Nobody may see what is printed. An error means that this cannot be shown either.
-                    let _ = show_simple_message_box(MessageBoxFlag::ERROR, TITLE, &why, None);
+                    say(heard, &why);
                     ExitCode::from(1)
                 }
             };
         }
         Err(why) => {
-            eprintln!("{why}\n\n{HELP}");
+            say(heard, &format!("{why}\n\n{HELP}"));
             return ExitCode::from(2);
         }
     };
@@ -55,9 +55,19 @@ fn main() -> ExitCode {
         Err(why) => (Some(why), 1),
     };
     if let Some(text) = text {
-        eprintln!("{text}");
+        say(heard, &text);
     }
     ExitCode::from(code)
+}
+
+/// Prints it, or shows it if nobody would see that.
+fn say(heard: bool, text: &str) {
+    if heard {
+        eprintln!("{text}");
+    } else {
+        // An error means that it cannot be shown either.
+        let _ = show_simple_message_box(MessageBoxFlag::ERROR, TITLE, text, None);
+    }
 }
 
 fn open_menu() -> Result<(), String> {
@@ -81,19 +91,17 @@ fn run(wanted: Wanted) -> Result<End, String> {
     let sdl = start_sdl()?;
     let mut print = |report: Report| eprintln!("{report}");
     let file = user_folder().map(|folder| folder.join(SETTINGS_FILE));
-    let mut settings = file.as_deref().map(Settings::load).unwrap_or_default();
-    let used = settings.clone();
+    let settings = file.as_deref().map(Settings::load).unwrap_or_default();
     let mut remember = |on| {
-        if let Some(file) = &file {
-            settings.immersive = on;
-            if let Err(why) = settings.save(file) {
-                eprintln!("{why}");
-            }
+        if let Some(file) = &file
+            && let Err(why) = Settings::save_immersive(file, on)
+        {
+            eprintln!("{why}");
         }
     };
     let options = Options {
         view_only: wanted.view_only,
-        settings: used,
+        settings,
         immersive_changed: &mut remember,
         stats: wanted.stats.then_some((STATS_EVERY, &mut print)),
         hardware_decoding: wanted.hardware_decoding,

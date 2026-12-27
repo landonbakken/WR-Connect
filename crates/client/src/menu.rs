@@ -3,12 +3,15 @@
 //!
 //! The host and its key are saved only once the host has accepted the key.
 
+use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
+use egui::text_edit::TextEditState;
 use egui::{
     Align, Button, Color32, CornerRadius, FontId, Id, Key, Layout, RichText, TextEdit, Vec2,
 };
@@ -30,6 +33,12 @@ pub const SIZE: (f32, f32) = (480.0, 420.0);
 const MAX_ADDRESS: usize = 260;
 /// Enough for a key with any spacing.
 const MAX_KEY: usize = 200;
+
+/// The longest that closing the window waits for connecting to stop.
+const HANG_UP: Duration = Duration::from_secs(1);
+/// What egui knows the boxes by.
+const ADDRESS_BOX: &str = "address";
+const KEY_BOX: &str = "key";
 
 const IS_THE_KEY: &str = "That is the host key. Here goes only the host's name or IP address.";
 const NOT_SAVED: &str = "The host or its key could not be saved on this computer.";
@@ -107,6 +116,8 @@ pub struct Menu {
     attempt: Option<Attempt>,
     /// The attempt before may still be connected for a moment, so the next one waits for it.
     thread: Option<JoinHandle<()>>,
+    /// A box was emptied, and egui must not bring back what was in it.
+    forget: bool,
     /// The screen was not drawn yet, so nothing has the keyboard.
     entered: bool,
 }
@@ -128,6 +139,7 @@ impl Menu {
             target: None,
             attempt: None,
             thread: None,
+            forget: false,
             entered: true,
         };
         menu.go_home();
@@ -179,6 +191,7 @@ impl Menu {
             Wish::ChangeHost => {
                 self.changing = true;
                 self.key.clear();
+                self.forget = true;
                 self.go_home();
             }
             Wish::Settings => self.go(Screen::Settings),
@@ -187,6 +200,7 @@ impl Menu {
                 if matches!(self.screen, Screen::Host) {
                     self.changing = false;
                     self.key.clear();
+                    self.forget = true;
                     self.address = self.settings.host.clone().unwrap_or_default();
                 }
                 self.go_home();
@@ -206,6 +220,7 @@ impl Menu {
             Err(BadAddress::IsKey) => {
                 // This box shows what is in it.
                 self.address.clear();
+                self.forget = true;
                 return Err(IS_THE_KEY.into());
             }
             Err(BadAddress::Wrong) => return Err(NOT_AN_ADDRESS.into()),
@@ -260,6 +275,21 @@ impl Menu {
         self.go(Screen::Connecting);
     }
 
+    /// The program ends. A connection that is just being made is closed, or the host would think for a
+    /// while that somebody is there.
+    fn hang_up(&mut self) {
+        self.attempt = None;
+        let limit = Instant::now() + HANG_UP;
+        while self
+            .thread
+            .as_ref()
+            .is_some_and(|thread| !thread.is_finished())
+            && Instant::now() < limit
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     /// The connection, once there is one. If there is none, the screen says why.
     fn connected(&mut self) -> Option<Connected> {
         let result = match self.attempt.as_ref()?.result.try_recv() {
@@ -303,6 +333,13 @@ impl Menu {
     /// Draws the screen, and says what the user asked for.
     pub fn show(&mut self, ui: &mut egui::Ui) -> Option<Wish> {
         style(ui);
+        if mem::take(&mut self.forget) {
+            ui.data_mut(|data| {
+                for id in [ADDRESS_BOX, KEY_BOX] {
+                    data.remove::<TextEditState>(Id::unique(id));
+                }
+            });
+        }
         let mut wish = None;
         let margin = egui::Frame::central_panel(ui.style()).inner_margin(28);
         egui::CentralPanel::default().frame(margin).show(ui, |ui| {
@@ -354,7 +391,7 @@ impl Menu {
             let mut events = input.events.iter();
             events.any(|event| matches!(event, egui::Event::Paste(_)))
         };
-        if ui.memory(|memory| memory.has_focus(Id::unique(KEY_FILE))) && ui.input(pasted) {
+        if ui.memory(|memory| memory.has_focus(Id::unique(KEY_BOX))) && ui.input(pasted) {
             self.key.clear();
         }
         let mut entered = false;
@@ -362,7 +399,7 @@ impl Menu {
             let label = ui.label(label);
             let max = if key { MAX_KEY } else { MAX_ADDRESS };
             let text_box = TextEdit::singleline(text)
-                .id(Id::unique(if key { KEY_FILE } else { "address" }))
+                .id(Id::unique(if key { KEY_BOX } else { ADDRESS_BOX }))
                 .password(key)
                 .char_limit(max)
                 .margin(Vec2::new(10.0, 8.0))
@@ -375,6 +412,10 @@ impl Menu {
         ui.add_space(8.0);
         if asks_key {
             let key = text_box(ui, &mut self.key, "Host key", true);
+            // No undo here. The state that egui keeps shares its history with this copy.
+            if let Some(mut state) = TextEditState::load(ui.ctx(), key.id) {
+                state.clear_undoer();
+            }
             if self.note.is_some() && args::address(self.address.trim()).is_ok() {
                 first = key;
             }
@@ -591,14 +632,14 @@ pub fn run(sdl: &Sdl, folder: Option<&Path>) -> Result<(), String> {
         };
         let saved = menu.remember().inspect_err(|why| eprintln!("{why}"));
         let file = menu.file(SETTINGS_FILE);
-        let mut now = menu.settings.clone();
+        let mut immersive = menu.settings.immersive;
         let options = Options {
             view_only: false,
             settings: menu.settings.clone(),
             immersive_changed: &mut |on| {
-                now.immersive = on;
+                immersive = on;
                 if let Some(file) = &file
-                    && let Err(why) = now.save(file)
+                    && let Err(why) = Settings::save_immersive(file, on)
                 {
                     eprintln!("{why}");
                 }
@@ -610,7 +651,7 @@ pub fn run(sdl: &Sdl, folder: Option<&Path>) -> Result<(), String> {
         };
         window.show(TITLE, SESSION_SIZE);
         let end = session::run(sdl, &mut window, connected, options);
-        menu.settings = now;
+        menu.settings.immersive = immersive;
         let why = match end {
             Ok(End::Closed) => return Ok(()),
             Ok(end) => end.in_words().unwrap_or_default(),
@@ -631,7 +672,11 @@ fn choose(window: &mut Window, menu: &mut Menu) -> Result<Option<Connected>, Str
     window.show(TITLE, size);
     let mut ui = Ui::new(window);
     loop {
-        if let Some(connected) = menu.connected() {
+        // What the user did before goes first, so that cancelling and closing always win.
+        if !window.has_events()
+            && !ui.has_events()
+            && let Some(connected) = menu.connected()
+        {
             return Ok(Some(connected));
         }
         if menu.entered {
@@ -646,6 +691,8 @@ fn choose(window: &mut Window, menu: &mut Menu) -> Result<Option<Connected>, Str
             }
         } else if let Some(event) = window.wait(rest)? {
             if closes(&event) {
+                window.let_go();
+                menu.hang_up();
                 return Ok(None);
             }
             ui.event(&event, window);

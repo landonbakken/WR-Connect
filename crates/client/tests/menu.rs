@@ -53,17 +53,7 @@ impl User {
     }
 
     fn press(&self, keycode: Keycode, keymod: Mod) {
-        self.push(Event::KeyDown {
-            timestamp: 0,
-            window_id: 0,
-            keycode: Some(keycode),
-            // The menu does not look at it, but SDL needs one.
-            scancode: Some(Scancode::A),
-            keymod,
-            repeat: false,
-            which: 0,
-            raw: 0,
-        });
+        self.push(key_down(keycode, keymod));
     }
 
     fn write(&self, text: &str) {
@@ -78,6 +68,20 @@ impl User {
         // SAFETY: the event is complete, and SDL copies it.
         assert!(unsafe { SDL_PushEvent(&mut event) });
         thread::sleep(PAUSE);
+    }
+}
+
+fn key_down(keycode: Keycode, keymod: Mod) -> Event {
+    Event::KeyDown {
+        timestamp: 0,
+        window_id: 0,
+        keycode: Some(keycode),
+        // The menu does not look at it, but SDL needs one.
+        scancode: Some(Scancode::A),
+        keymod,
+        repeat: false,
+        which: 0,
+        raw: 0,
     }
 }
 
@@ -152,6 +156,44 @@ fn no_error_repeats_a_key() {
         assert!(!why.contains("0707") && !why.contains("0807"), "{why}");
     }
     assert!(!folder.exists());
+}
+
+/// Ctrl+Z does not show a key that was typed in the wrong box, and does nothing in the key's box.
+fn a_key_does_not_come_back(sdl: &Sdl) {
+    let window = &mut Window::open(sdl, TITLE, (480, 420)).unwrap();
+    let mut ui = Ui::new(window);
+    let mut menu = Menu::new(None);
+    let mut handle = |menu: &mut Menu, events: Vec<Event>| {
+        events.iter().for_each(|event| ui.event(event, window));
+        // egui makes a point to go back to once nothing has changed for a second.
+        for pause in [0, 1100, 0] {
+            thread::sleep(Duration::from_millis(pause));
+            let show = |ui: &mut egui::Ui| {
+                menu.show(ui);
+            };
+            ui.draw(window, show).unwrap();
+        }
+    };
+    let write = |text: &str| Event::TextInput {
+        timestamp: 0,
+        window_id: 0,
+        text: text.into(),
+    };
+    let undo = || key_down(Keycode::Z, Mod::LCTRLMOD);
+
+    handle(&mut menu, vec![]);
+    handle(&mut menu, vec![write(&key().to_text())]);
+    assert!(menu.address == key().to_text());
+    menu.grant(Wish::Connect, || true);
+    handle(&mut menu, vec![]);
+    handle(&mut menu, vec![undo()]);
+    assert!(menu.address.is_empty(), "the key came back");
+
+    handle(&mut menu, vec![key_down(Keycode::Tab, Mod::NOMOD)]);
+    handle(&mut menu, vec![write("12")]);
+    handle(&mut menu, vec![write("34")]);
+    handle(&mut menu, vec![undo()]);
+    assert_eq!(menu.key, "1234");
 }
 
 /// The host refuses the saved key and a typed one, and then the right one is pasted over some digits. The session is lost, and is begun again.
@@ -233,5 +275,6 @@ fn the_menu() {
     no_error_repeats_a_key();
     let sdl = sdl3::init().unwrap();
     the_painter_draws(&sdl);
+    a_key_does_not_come_back(&sdl);
     from_the_menu_to_a_session_and_back(&sdl);
 }

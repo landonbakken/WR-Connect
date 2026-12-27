@@ -185,6 +185,9 @@ fn session(on: &mut On, view_only: bool, script: impl FnOnce(Player) + Send + 's
         notice: None,
     };
     let end = run(sdl, window, connected, options).unwrap();
+    // Nothing of the host stays in the window.
+    // SAFETY: it only reads SDL's state, on its thread.
+    assert!(unsafe { SDL_CursorVisible() } && window.letterbox().is_none());
     script.join().unwrap();
     Outcome {
         end,
