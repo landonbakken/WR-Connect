@@ -77,6 +77,17 @@ Measure before and after each change.
 - Add game mouse mode: relative motion with locked pointer, switched only from the menu, never automatically when the host cursor hides. after: Add a small session menu
 - Reconnect automatically after an unexpected disconnect, last frame dimmed, until cancelled. Done when it survives a host restart.
 
+### Guests
+
+Other people reach the owner's host. The owner's wish (2026-12-27): install WR-Connect, sign in to Tailscale, enter a key from the owner, connect, and nothing else. Fewer steps are better.
+
+- Connect a guest with one invite from the owner. `[design]` after: Package the Windows client, Build the client window
+  Best guess, not approved yet: Tailscale built into the client (`tsnet`, a Go library), so there is nothing else to install and no account. The invite holds the host's address, a key for this guest only, and a Tailscale key that works once and joins the guest's client as a tagged device that may reach only the host's port. Done when a PC without Tailscale goes from download to connected with only the invite.
+  Try first: speed and delay next to the normal Tailscale program, UDP from Rust (its C library may lack it), size, licence, and a PC that already runs Tailscale. If it is too slow: fetch Tailscale's own installer, sign in, and accept a shared host.
+  An invite is a secret: it expires, works for one computer, and is never logged.
+- Give each guest a key of their own that the owner can take back without changing the others, and show who is connected. `[design]`
+  Today the host key gives full control of the PC, admin windows included. Decide what a guest may do (watch only, no clipboard or files, only while the owner allows it).
+
 ### Host comfort
 
 - Keep the host awake, display on, while a client is connected.
@@ -101,11 +112,8 @@ Until the restart test passes, WR-Connect must not be the owner's only way in.
   Design: `crates/update/src/contract.rs`. Until then these need an installer run.
 - Give the owner a short summary of the host's security design and finish gaps: validate every message between roles; any dead role, service included, returns within 10 s. `[design]`
 - Finish following login, lock and UAC screens, sign-in, sign-out and user switching. after: Give the owner a short summary
-- Extend the host installer and the client to set up Tailscale, so that other people need no guide. `[design]`
-  Asked for by the owner on 2026-12-27. Done when a new PC goes from download to connected with only our windows and Tailscale's sign-in page.
-  Best guess: if it is missing, ask, then fetch Tailscale's own installer from their site and check its signature. Open the browser for sign-in and wait. On the host turn on *Run unattended* and explain key expiry. The client lists the account's computers that run a host, instead of asking for an address. Never handle the Tailscale password or store an auth key. First check their terms for fetching or bundling the installer.
-  Later, if wanted: build Tailscale into the client (`tsnet`), which needs no install but may be slower.
-- Write the owner's host setup guide. Done when it covers every host risk in §13 and keeping another way in. after: Extend the host installer and the client
+- Extend the host installer to check Tailscale: *Run unattended* is on, and say how to disable key expiry.
+- Write the owner's host setup guide. Done when it covers every host risk in §13 and keeping another way in. after: Extend the host installer
 
 ### Heavy tests
 
