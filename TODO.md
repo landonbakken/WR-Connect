@@ -82,7 +82,7 @@ Measure before and after each change.
 Other people reach the owner's host. The owner's wish (2026-12-27): install WR-Connect, sign in to Tailscale, enter a key from the owner, connect, and nothing else. Fewer steps are better.
 
 - Connect a guest with one invite from the owner. `[design]` after: Package the Windows client, Build the client window
-  Best guess, not approved yet: Tailscale built into the client (`tsnet`, a Go library), so there is nothing else to install and no account. The invite holds the host's address, a key for this guest only, and a Tailscale key that works once and joins the guest's client as a tagged device that may reach only the host's port. Done when a PC without Tailscale goes from download to connected with only the invite.
+  The owner approved one invite and no account on 2026-12-27; the detailed design still needs a yes. Tailscale built into the client (`tsnet`, a Go library), so there is nothing else to install and no account. The invite holds the host's address, a key for this guest only, and a Tailscale key that works once and joins the guest's client as a tagged device that may reach only the host's port. Done when a PC without Tailscale goes from download to connected with only the invite.
   Try first: speed and delay next to the normal Tailscale program, UDP from Rust (its C library may lack it), size, licence, and a PC that already runs Tailscale. If it is too slow: fetch Tailscale's own installer, sign in, and accept a shared host.
   An invite is a secret: it expires, works for one computer, and is never logged.
 - Give each guest a key of their own that the owner can take back without changing the others, and show who is connected. `[design]`
