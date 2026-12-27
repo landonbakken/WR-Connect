@@ -40,7 +40,7 @@ pub struct Entry {
     pub modified_ms: Option<u64>,
 }
 
-/// Every folder comes before what is in it.
+/// Every folder comes before what is in it, and no two paths are the same, also if case does not count.
 #[derive(PartialEq, Eq, Serialize, Deserialize)]
 pub struct Offer {
     /// A new one for everything that is copied, also after a restart.
@@ -53,10 +53,12 @@ impl Message for Offer {
 
     fn check(&self) -> Result<(), Error> {
         let mut folders = HashSet::new();
+        let mut paths = HashSet::new();
         let mut good = (1..=MAX_ENTRIES).contains(&self.entries.len());
         for entry in &self.entries {
             good = good
                 && is_safe(&entry.path)
+                && paths.insert(entry.path.to_lowercase())
                 && entry.size <= if entry.folder { 0 } else { MAX_SIZE }
                 && entry.modified_ms.is_none_or(|time| time <= MAX_TIME_MS)
                 && entry

@@ -6,7 +6,7 @@
 //! | video | waits for frames and decodes them |
 //! | sound | waits for sound, which a thread of SDL takes and plays |
 //! | events | waits for the cursor, the host's statistics, what is copied and the end |
-//! | clipboard | shares what is copied, and may go on a little after the end |
+//! | clipboard | shares what is copied, and ends soon after the connection |
 
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
@@ -32,6 +32,8 @@ const BUSY: Duration = Duration::from_millis(300);
 const WAITED: Duration = Duration::from_millis(1);
 /// The longest that closing waits for the last input to be sent.
 const LAST_INPUT: Duration = Duration::from_millis(300);
+/// The longest that closing waits for the clipboard, which another program can hold up.
+const CLIPBOARD_ENDS: Duration = Duration::from_secs(1);
 /// The most events taken before the heartbeat gets its turn again.
 const MOST_EVENTS: u32 = 1000;
 /// This many keyframes that fail in a row say that the next one will not work either.
@@ -80,7 +82,7 @@ pub fn run(sdl: &Sdl, connected: Connected, mut options: Options) -> Result<End,
     let (copies, messages) = clipboard::start(&window, options.view_only, client.clips());
     let stats = &Stats::new(Instant::now());
     let (tell, ended) = mpsc::channel();
-    thread::scope(|scope| {
+    let end = thread::scope(|scope| {
         let failed = tell.clone();
         scope.spawn(move || {
             if let Err(why) = decode_frames(video, decoder, pictures, stats) {
@@ -102,7 +104,15 @@ pub fn run(sdl: &Sdl, connected: Connected, mut options: Options) -> Result<End,
         // Says goodbye, which also ends the threads.
         drop(client);
         end
-    })
+    });
+    drop(window);
+    // The program may end after this, and a paste that is running must hear why it failed.
+    let limit = Instant::now() + CLIPBOARD_ENDS;
+    while messages
+        .recv_timeout(limit.saturating_duration_since(Instant::now()))
+        .is_ok()
+    {}
+    end
 }
 
 /// Decodes until the connection is over. After a frame that cannot be decoded, or when the

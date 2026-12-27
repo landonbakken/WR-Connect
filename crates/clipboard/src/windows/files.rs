@@ -21,7 +21,7 @@ use windows::Win32::Foundation::{
     E_POINTER, ERROR_BUSY, ERROR_CONNECTION_ABORTED, ERROR_FILE_INVALID, ERROR_FILE_NOT_FOUND,
     ERROR_INVALID_DATA, ERROR_READ_FAULT, ERROR_SEM_TIMEOUT, FILETIME, HANDLE, HGLOBAL,
     OLE_E_ADVISENOTSUPPORTED, S_FALSE, S_OK, STG_E_ACCESSDENIED, STG_E_INVALIDFUNCTION,
-    WIN32_ERROR,
+    STG_E_MEDIUMFULL, WIN32_ERROR,
 };
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
 use windows::Win32::System::Com::Marshal::CoMarshalInterThreadInterfaceInStream;
@@ -404,10 +404,13 @@ impl IStream_Impl for Stream_Impl {
             // SAFETY: the block has this many bytes.
             let result =
                 unsafe { other.Write(block.as_ptr().cast(), count as u32, Some(&raw mut taken)) };
+            done += u64::from(taken);
             if let Err(why) = result.ok() {
                 break Err(why);
             }
-            done += count as u64;
+            if taken as usize != count {
+                break Err(STG_E_MEDIUMFULL.into());
+            }
         };
         // SAFETY: COM promises that they are valid, if they are there at all.
         unsafe {

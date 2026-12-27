@@ -3,10 +3,15 @@
 mod common;
 
 use std::fs;
+use std::thread;
+use std::time::{Duration, Instant};
 
-use common::{Pair, folder, large};
+use common::{Pair, Pretend, folder, large};
 use wr_connect_clipboard::files::{Remote, Trouble};
-use wr_connect_protocol::files::Why;
+use wr_connect_clipboard::{Exchange, Say};
+use wr_connect_protocol::clipboard::Clip;
+use wr_connect_protocol::files::{Offer, Transfer, Why};
+use wr_connect_protocol::framing::decode;
 
 fn read(remote: &Remote, number: usize) -> Result<Vec<u8>, Trouble> {
     let mut file = remote.open(number).unwrap();
@@ -51,7 +56,7 @@ fn files_and_folders_arrive() {
     assert_eq!(found, all);
 
     // Once something else is copied, they cannot be pasted any more.
-    pair.copy(&[]);
+    pair.here.copy(&[]);
     pair.wait(|| !pair.can_paste());
     let one = pair.offer(&[from.join("small.txt")]);
     assert!(read(&one, 0).unwrap() == b"small");
@@ -92,6 +97,66 @@ fn a_lost_connection_ends_the_paste() {
     let rest = &mut vec![0; large().len()];
     assert_eq!(file.read(rest), Err(Trouble::Lost));
     assert_eq!(read(&remote, 0), Err(Trouble::Lost));
+}
+
+/// The threads that read for the stopped ones may still be at work then.
+#[test]
+fn a_number_can_be_used_again_after_a_stop() {
+    let from = folder("again").join("large");
+    fs::write(&from, large()).unwrap();
+    let mut clipboard = Pretend::default();
+    let mut exchange = Exchange::new(&mut clipboard);
+    clipboard.copy(&[from]);
+    exchange.look(&mut clipboard, &mut |_| {});
+    let done = exchange.job().unwrap().run();
+    exchange.done(done, &mut |_| {});
+    let next = |exchange: &mut Exchange| {
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            let mut sent = None;
+            exchange.next(0, &mut |say| {
+                if let Say::Send { clip, .. } = say {
+                    sent = Some(clip);
+                }
+            });
+            if let Some(clip) = sent {
+                return clip;
+            }
+            assert!(Instant::now() < end, "nothing more came");
+            thread::sleep(Duration::from_millis(1));
+        }
+    };
+    assert!(matches!(next(&mut exchange), Clip::Begin { .. }));
+    let Clip::Piece(offer) = next(&mut exchange) else {
+        panic!("no offer");
+    };
+    let offer = decode::<Offer>(&offer).unwrap().id;
+    let tell =
+        |exchange: &mut Exchange, transfer| exchange.heard(Clip::File(transfer), &mut |_| {});
+    let ask = || Transfer::Ask {
+        id: 1,
+        offer,
+        file: 0,
+        from: 0,
+    };
+    for _ in 0..5 {
+        tell(&mut exchange, ask());
+        tell(&mut exchange, Transfer::Stop { id: 1 });
+    }
+    tell(&mut exchange, ask());
+    let mut got: Vec<u8> = Vec::new();
+    loop {
+        match next(&mut exchange) {
+            Clip::File(Transfer::Data { id: 1, bytes }) => {
+                got.extend(&bytes);
+                let bytes = bytes.len() as u32;
+                tell(&mut exchange, Transfer::More { id: 1, bytes });
+            }
+            Clip::File(Transfer::Done { id: 1 }) => break,
+            _ => panic!("something else came"),
+        }
+    }
+    assert!(got == large());
 }
 
 /// It could lead to files that nobody meant to copy.

@@ -1,7 +1,7 @@
 //! Joins this computer's clipboard to the connection.
 //!
 //! The clipboard has a thread of its own, because another program that hangs can hold up whoever
-//! uses it. For the same reason nothing waits for that thread, also not at the end.
+//! uses it. For the same reason nothing waits long for that thread, also not at the end.
 
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
@@ -19,8 +19,8 @@ pub const PICTURE_TOO_LARGE_HERE: &str =
     "The copied picture is too large to send to the host (20 MB or 67 megapixels at most).";
 pub const PICTURE_TOO_LARGE_THERE: &str =
     "The picture copied on the host is too large to send (20 MB or 67 megapixels at most).";
-pub const FILES_NOT_SENT_HERE: &str = "The copied files cannot be sent to the host (at most 10,000, all readable and with usual names).";
-pub const FILES_NOT_SENT_THERE: &str = "The files copied on the host cannot be sent (at most 10,000, all readable and with usual names).";
+pub const FILES_NOT_SENT_HERE: &str = "The copied files cannot be sent to the host (at most 10,000, all readable, with usual names and no two the same).";
+pub const FILES_NOT_SENT_THERE: &str = "The files copied on the host cannot be sent (at most 10,000, all readable, with usual names and no two the same).";
 
 /// For the thread that hears what the host sends.
 pub struct Copies {
@@ -47,7 +47,8 @@ impl Copies {
     }
 }
 
-/// Shares the clipboard until the connection is over. The other result is what to show the user.
+/// Shares the clipboard until the connection is over. The other result is what to show the user. It
+/// closes once [`Copies`] is gone and the clipboard is done with.
 ///
 /// With `view_only` it is left alone in both directions: nothing goes to the host, and nobody who
 /// only watches wants to lose what they copied. The same goes for the dummy window of a test.

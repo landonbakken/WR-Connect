@@ -75,6 +75,8 @@ fn names_that_are_unsafe_are_refused() {
     assert_eq!(check(vec![entry("b/a", false)]), Err(Error::OutOfRange));
     let entries = vec![entry("b", false), entry("b/a", false)];
     assert_eq!(check(entries), Err(Error::OutOfRange));
+    let same = vec![entry("Ä", true), entry("ä", false)];
+    assert_eq!(check(same), Err(Error::OutOfRange));
 }
 
 #[test]

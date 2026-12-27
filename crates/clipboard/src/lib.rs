@@ -60,6 +60,8 @@ pub use self::windows::{SystemClipboard, data_object};
 pub const LOOK_EVERY: Duration = Duration::from_millis(100);
 /// How often to try while other programs use the clipboard, which takes two seconds.
 pub const TRIES: u32 = 20;
+/// At the very end, how long programs that paste files here have to hear that it failed.
+const LAST_WAIT: Duration = Duration::from_millis(500);
 
 /// What is on the clipboard. No `Debug`, because it holds what somebody copied.
 pub enum Found {
@@ -183,6 +185,7 @@ pub fn run(
                 steps.recv_timeout(look_at.saturating_duration_since(now))
             }
         };
+        let is_last = matches!(step, Ok(Step::NoMore) | Err(RecvTimeoutError::Disconnected));
         let order = match step {
             Ok(Step::Told(order)) => order,
             Ok(Step::Files) => {
@@ -197,7 +200,11 @@ pub fn run(
         match (order, &mut exchange) {
             (order @ (Order::Begin | Order::End), _) => {
                 if let Some((exchange, _)) = exchange.take() {
-                    exchange.end(clipboard);
+                    exchange.end(clipboard, if is_last { LAST_WAIT } else { Duration::ZERO });
+                }
+                // The channel never closes by itself, because `wake` belongs to it.
+                if is_last {
+                    return;
                 }
                 let wake = wake.clone();
                 let wake = Box::new(move || {
@@ -320,6 +327,8 @@ pub struct Exchange {
     /// Ready, but not on the clipboard yet.
     arrived: Option<Content>,
     files: Files,
+    /// The last message was about files, so the next piece of something else goes first.
+    file_went: bool,
     /// Files of the other side are on the clipboard here.
     theirs: bool,
     /// They cannot be pasted any more.
@@ -383,17 +392,20 @@ impl Exchange {
             last_job: 0,
             arrived: None,
             files: Files::new(wake),
+            file_went: false,
             theirs: false,
             outdated: false,
         }
     }
 
     /// The connection is over. Files that are being pasted fail at once.
-    pub fn end(self, clipboard: &mut impl Clipboard) {
-        drop(self.files);
+    pub fn end(mut self, clipboard: &mut impl Clipboard, limit: Duration) {
+        self.arrived = None;
+        self.files.close();
         if self.theirs {
             clipboard.clear(self.seen);
         }
+        self.files.end(limit);
     }
 
     /// Call it every [`LOOK_EVERY`].
@@ -586,10 +598,19 @@ impl Exchange {
         let Some(id) = self.permit else {
             return;
         };
+        // In turns with something long, or a paste would wait for all of a picture.
+        let begun = matches!(self.outgoing, Some(Outgoing::Bytes { sent: Some(_), .. }));
+        if begun
+            && !std::mem::take(&mut self.file_went)
+            && let Some(transfer) = self.files.next()
+        {
+            (self.file_went, self.permit) = (true, None);
+            let clip = Clip::File(transfer);
+            return tell(Say::Send { id, clip });
+        }
         let (clip, is_last) = match &mut self.outgoing {
             // Only after anything else, which the other side remembers once it is all there.
             None if std::mem::take(&mut self.changed) => (Clip::Changed, true),
-            // What was copied last goes before a long paste of something older.
             None => match self.files.next() {
                 Some(transfer) => (Clip::File(transfer), true),
                 None => return,

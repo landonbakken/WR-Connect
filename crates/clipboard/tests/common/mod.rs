@@ -24,6 +24,15 @@ struct State {
 #[derive(Clone, Default)]
 pub struct Pretend(Arc<Mutex<State>>);
 
+impl Pretend {
+    /// Copies nothing if there are no paths.
+    pub fn copy(&self, paths: &[PathBuf]) {
+        let mut state = self.0.lock().unwrap();
+        state.copied = paths.to_vec();
+        state.number += 1;
+    }
+}
+
 impl Clipboard for Pretend {
     fn number(&mut self) -> u32 {
         self.0.lock().unwrap().number
@@ -95,17 +104,10 @@ impl Pair {
         }
     }
 
-    /// Copies nothing if there are no paths.
-    pub fn copy(&self, paths: &[PathBuf]) {
-        let mut state = self.here.0.lock().unwrap();
-        state.copied = paths.to_vec();
-        state.number += 1;
-    }
-
     /// Copies these and waits until they can be pasted on the other side.
     pub fn offer(&self, paths: &[PathBuf]) -> Remote {
         self.there.0.lock().unwrap().pasted = None;
-        self.copy(paths);
+        self.here.copy(paths);
         let mut remote = None;
         self.wait(|| {
             remote = self.there.0.lock().unwrap().pasted.clone();

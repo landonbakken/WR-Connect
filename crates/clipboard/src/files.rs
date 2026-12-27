@@ -129,8 +129,9 @@ struct State {
     offers: Vec<Given>,
     is_current: bool,
     last_offer: u64,
-    /// How many threads read files.
+    /// How many threads read files, and the serial of the newest.
     readers: usize,
+    last_serial: u64,
     sending: VecDeque<Sending>,
     taking: Vec<Taking>,
     last_id: u32,
@@ -146,7 +147,10 @@ struct Given {
 
 /// A file that goes to the other computer.
 struct Sending {
+    /// From the other computer, which can use it again after a stop.
     id: u32,
+    /// Our own, by which the thread that reads the file knows it.
+    serial: u64,
     offer: u64,
     /// How much may still be sent, with what is in `bytes`.
     allowed: usize,
@@ -177,6 +181,11 @@ impl Shared {
 impl State {
     fn sending(&mut self, id: u32) -> Option<&mut Sending> {
         self.sending.iter_mut().find(|sending| sending.id == id)
+    }
+
+    fn read_by(&mut self, serial: u64) -> Option<&mut Sending> {
+        let mut sending = self.sending.iter_mut();
+        sending.find(|sending| sending.serial == serial)
     }
 
     fn taking(&mut self, id: u32) -> Option<&mut Taking> {
@@ -259,7 +268,7 @@ impl Files {
         }
         let mut bytes = vec![0; sending.bytes.len().min(MAX_PIECE_LEN)];
         take(&mut sending.bytes, &mut bytes);
-        sending.allowed -= bytes.len();
+        sending.allowed = sending.allowed.saturating_sub(bytes.len());
         state.sending.push_back(sending);
         Some(Transfer::Data { id, bytes })
     }
@@ -338,21 +347,24 @@ impl Files {
         let source = source.clone();
         given.used = Some(Instant::now());
         let shared = self.0.clone();
+        let serial = state.last_serial + 1;
         thread::Builder::new()
             .spawn(move || {
-                let end = send(&shared, id, &source, from);
-                let mut state = shared.lock();
-                state.readers -= 1;
-                if let Some(sending) = state.sending(id) {
-                    sending.end = Some(end);
-                }
-                drop(state);
-                (shared.wake)();
+                // If this panics, the file was not read to its end.
+                let end = Err(Why::Unreadable);
+                let mut reader = Reader {
+                    shared,
+                    serial,
+                    end,
+                };
+                reader.end = send(&reader.shared, serial, &source, from);
             })
             .map_err(|_| Why::Busy)?;
+        state.last_serial = serial;
         state.readers += 1;
         state.sending.push_back(Sending {
             id,
+            serial,
             offer,
             allowed: WINDOW as usize,
             bytes: VecDeque::new(),
@@ -362,8 +374,37 @@ impl Files {
     }
 }
 
-impl Drop for Files {
+/// A thread that reads a file. It says how that ended when it is dropped.
+struct Reader {
+    shared: Arc<Shared>,
+    serial: u64,
+    end: Result<(), Why>,
+}
+
+impl Drop for Reader {
     fn drop(&mut self) {
+        let mut state = self.shared.lock();
+        state.readers = state.readers.saturating_sub(1);
+        if let Some(sending) = state.read_by(self.serial) {
+            sending.end = Some(self.end);
+        }
+        drop(state);
+        (self.shared.wake)();
+    }
+}
+
+impl Files {
+    /// Ends all transfers, and waits until no program here holds any of the files, but not longer than
+    /// `limit`. Before this program ends, that lets a paste hear why it failed.
+    pub fn end(self, limit: Duration) {
+        self.close();
+        let end = Instant::now() + limit;
+        while Arc::strong_count(&self.0) > 1 && Instant::now() < end {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    pub fn close(&self) {
         let mut state = self.0.lock();
         state.over = true;
         state.offers.clear();
@@ -374,6 +415,12 @@ impl Drop for Files {
         }
         drop(state);
         self.0.news.notify_all();
+    }
+}
+
+impl Drop for Files {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
@@ -389,7 +436,7 @@ fn take(bytes: &mut VecDeque<u8>, room: &mut [u8]) -> usize {
 }
 
 /// Reads one file as fast as the other side takes it, until all is ready or it was stopped.
-fn send(shared: &Shared, id: u32, source: &Source, from: u64) -> Result<(), Why> {
+fn send(shared: &Shared, serial: u64, source: &Source, from: u64) -> Result<(), Why> {
     let cannot = |error: std::io::Error| match error.kind() {
         ErrorKind::NotFound | ErrorKind::NotADirectory => Why::Changed,
         _ => Why::Unreadable,
@@ -409,10 +456,10 @@ fn send(shared: &Shared, id: u32, source: &Source, from: u64) -> Result<(), Why>
         let room = {
             let mut state = shared.lock();
             loop {
-                let Some(sending) = state.sending(id) else {
+                let Some(sending) = state.read_by(serial) else {
                     return Ok(());
                 };
-                let room = sending.allowed - sending.bytes.len();
+                let room = sending.allowed.saturating_sub(sending.bytes.len());
                 if room > 0 {
                     break room;
                 }
@@ -426,7 +473,7 @@ fn send(shared: &Shared, id: u32, source: &Source, from: u64) -> Result<(), Why>
             return Err(Why::Changed);
         }
         left -= count as u64;
-        if let Some(sending) = shared.lock().sending(id) {
+        if let Some(sending) = shared.lock().read_by(serial) {
             sending.bytes.extend(&block[..count]);
         }
         (shared.wake)();
@@ -507,7 +554,11 @@ impl RemoteFile {
             None => *self.id.insert(self.ask(left)?),
         };
         let is_last = most as u64 == left;
-        self.wait(id, &mut room[..most], is_last)?;
+        if let Err(trouble) = self.wait(id, &mut room[..most], is_last) {
+            // Some of it may be in `room` already, so another try has to ask for it again.
+            self.stop();
+            return Err(trouble);
+        }
         self.at += most as u64;
         if is_last {
             // Makes room for the next one, also if whoever reads keeps this one.
