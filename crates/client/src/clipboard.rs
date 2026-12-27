@@ -85,11 +85,11 @@ pub fn share<C: Clipboard>(
             Say::Taken => return sender.taken(),
             Say::Problem(why) => return eprintln!("{why}"),
             Say::TooLargeHere(Kind::Text) => TOO_LARGE_HERE,
-            Say::TooLargeHere(Kind::Image) => PICTURE_TOO_LARGE_HERE,
+            Say::TooLargeHere(Kind::Image | Kind::Screenshot) => PICTURE_TOO_LARGE_HERE,
             Say::TooLargeHere(Kind::Files) => FILES_NOT_SENT_HERE,
             Say::TooLargeThere(Kind::Files) => FILES_NOT_SENT_THERE,
             Say::TooLargeThere(Kind::Text) => TOO_LARGE_THERE,
-            Say::TooLargeThere(Kind::Image) => PICTURE_TOO_LARGE_THERE,
+            Say::TooLargeThere(Kind::Image | Kind::Screenshot) => PICTURE_TOO_LARGE_THERE,
         };
         // An error means that the window is closing.
         let _ = show.send(text);

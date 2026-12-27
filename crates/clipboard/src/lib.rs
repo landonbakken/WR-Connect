@@ -28,6 +28,9 @@
 //! What has text is text, also if there is a picture of it: programs for documents and tables add
 //! one to whatever is copied there.
 //!
+//! A picture of the host's Snipping Tool is a screenshot. The client saves it too and puts picture and
+//! file on its clipboard.
+//!
 //! # Files
 //!
 //! Only their names and sizes are sent when they are copied, and [`files`] sends the rest when they are
@@ -46,6 +49,7 @@ mod speed;
 #[cfg(windows)]
 mod windows;
 
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::thread;
@@ -83,6 +87,8 @@ pub enum Found {
     /// Never empty, and not longer than [`MAX_TEXT_LEN`].
     Text(String),
     Picture(Raw),
+    /// One that was taken of the screen.
+    Screenshot(Raw),
     /// Files and folders.
     Files(Vec<PathBuf>),
     TooLarge(Kind),
@@ -96,6 +102,8 @@ pub enum Found {
 pub enum Content {
     Text(String),
     Picture(Picture),
+    /// The same, and as a real file.
+    Screenshot(Picture, Saved),
     Files(Remote),
     /// The same as real files.
     Saved(Saved),
@@ -122,6 +130,10 @@ pub trait Clipboard {
     }
     /// Where real files are saved. `None` if they never are.
     fn folder(&mut self) -> Option<Folder> {
+        None
+    }
+    /// What names the file of a screenshot that arrives. `None` if it stays a picture only.
+    fn screenshot_name(&mut self) -> Option<fn() -> String> {
         None
     }
     /// The real files that are there now, also with our mark.
@@ -290,7 +302,9 @@ impl Worker {
             let (tell, done) = mpsc::channel();
             self.0 = Some((job.id, done));
             // An error of either shows as a channel that is closed.
-            let _ = thread::Builder::new().spawn(move || tell.send(job.run()));
+            let _ = thread::Builder::new().spawn(move || {
+                let _ = tell.send(job.run());
+            });
         }
     }
 }
@@ -302,9 +316,11 @@ pub struct Job {
 }
 
 enum Work {
-    Read(Raw),
+    /// Of this kind.
+    Read(Raw, Kind),
     List(Vec<PathBuf>),
-    Open(Vec<u8>),
+    /// A picture from the other computer, and where to save it, if it is a screenshot.
+    Open(Vec<u8>, Option<(Folder, fn() -> String)>),
 }
 
 /// What became of a [`Job`].
@@ -315,21 +331,32 @@ pub struct Done {
 
 enum Made {
     /// The PNG to send.
-    Read(Vec<u8>, Hash),
+    Read(Vec<u8>, Hash, Kind),
     /// `None` if they cannot be sent.
     Listed(Option<Listing>),
-    Opened(Picture),
+    Opened(Picture, Option<Saved>),
 }
 
 impl Job {
     pub fn run(self) -> Done {
         let made = match self.work {
-            Work::Read(raw) => raw.read().map(|(png, hash)| Made::Read(png, hash)),
+            Work::Read(raw, kind) => raw.read().map(|(png, hash)| Made::Read(png, hash, kind)),
             Work::List(paths) => Ok(Made::Listed(Listing::read(paths).ok())),
-            Work::Open(png) => Picture::open(png).map(Made::Opened),
+            Work::Open(png, to) => Picture::open(png).map(|picture| {
+                // Without a file, it is still a picture.
+                let saved = to.and_then(|(folder, name)| save(&folder, &name(), &picture.png));
+                Made::Opened(picture, saved)
+            }),
         };
         Done { id: self.id, made }
     }
+}
+
+/// A picture as a file, in a folder of its own.
+fn save(folder: &Folder, name: &str, bytes: &[u8]) -> Option<Saved> {
+    let mut saved = folder.start([bytes.len() as u64]).ok()?;
+    saved.add_file(name).ok()?.write_all(bytes).ok()?;
+    Some(saved)
 }
 
 impl Done {
@@ -371,6 +398,7 @@ pub struct Exchange {
     arrived: Option<Content>,
     files: Files,
     folder: Option<Folder>,
+    screenshot_name: Option<fn() -> String>,
     fetching: Option<Fetching>,
     /// The last message was about files, so the next piece of something else goes first.
     file_went: bool,
@@ -447,6 +475,10 @@ struct Arriving {
     bytes: Vec<u8>,
 }
 
+fn is_picture(kind: Kind) -> bool {
+    matches!(kind, Kind::Image | Kind::Screenshot)
+}
+
 /// Of real files, by where they are.
 fn hash_paths(paths: &[PathBuf]) -> Hash {
     let mut hash = Sha256::new();
@@ -493,6 +525,7 @@ impl Exchange {
             arrived: None,
             files: Files::new(wake),
             folder: clipboard.folder(),
+            screenshot_name: clipboard.screenshot_name(),
             fetching: None,
             file_went: false,
             theirs: false,
@@ -546,7 +579,7 @@ impl Exchange {
             match clipboard.write(arrived, self.seen) {
                 Ok(number) => {
                     let theirs = matches!(arrived, Content::Files(_));
-                    if let Content::Saved(saved) = arrived {
+                    if let Content::Saved(saved) | Content::Screenshot(_, saved) = arrived {
                         saved.keep();
                         delete_surplus(clipboard);
                     }
@@ -590,7 +623,12 @@ impl Exchange {
                 let hash = hash(&text);
                 self.copied_bytes(Kind::Text, text.into_bytes(), hash, tell);
             }
-            Found::Picture(raw) => self.reading = Some(self.waiting(Work::Read(raw))),
+            Found::Picture(raw) => {
+                self.reading = Some(self.waiting(Work::Read(raw, Kind::Image)));
+            }
+            Found::Screenshot(raw) => {
+                self.reading = Some(self.waiting(Work::Read(raw, Kind::Screenshot)));
+            }
             // Another program has put back what came from there.
             Found::Files(paths) if self.came_from_there(&hash_paths(&paths)) => {}
             Found::Files(paths) => self.reading = Some(self.waiting(Work::List(paths))),
@@ -685,15 +723,23 @@ impl Exchange {
         // Otherwise something newer has taken its place.
         if self.reading.take_if(|reading| reading.id == id).is_some() {
             match made {
-                Ok(Made::Read(png, hash)) => self.copied_bytes(Kind::Image, png, hash, tell),
+                Ok(Made::Read(png, hash, kind)) => self.copied_bytes(kind, png, hash, tell),
                 Ok(Made::Listed(listing)) => self.copied_files(listing, tell),
                 Err(Bad::TooLarge) => self.copied_too_much(Kind::Image, tell),
-                Ok(Made::Opened(_)) | Err(Bad::Unreadable) => self.copied_nothing(tell),
+                Ok(Made::Opened(..)) | Err(Bad::Unreadable) => self.copied_nothing(tell),
             }
         } else if self.opening.take_if(|opening| opening.id == id).is_some() {
-            if let Ok(Made::Opened(picture)) = made {
-                let hashes = picture.hashes.clone();
-                self.arrived(Content::Picture(picture), hashes);
+            if let Ok(Made::Opened(picture, saved)) = made {
+                let mut hashes = picture.hashes.clone();
+                let content = match saved {
+                    Some(saved) => {
+                        // A program may put back only the file.
+                        hashes.push(hash_paths(&saved.paths()));
+                        Content::Screenshot(picture, saved)
+                    }
+                    None => Content::Picture(picture),
+                };
+                self.arrived(content, hashes);
             } else {
                 self.replaced.clear();
                 tell(Say::Problem(NOT_OPENED));
@@ -751,7 +797,7 @@ impl Exchange {
                 let piece = bytes[*sent..end].to_vec();
                 *sent = end;
                 let is_last = end == bytes.len();
-                if is_last && *kind == Kind::Image && !self.interrupted {
+                if is_last && is_picture(*kind) && !self.interrupted {
                     self.sent = Some(*hash);
                 }
                 (Clip::Piece(piece), is_last)
@@ -783,11 +829,8 @@ impl Exchange {
                 // The other side ignores the rest of a picture now, and one that is not on its way
                 // yet would only change places with the new one.
                 self.reading = None;
-                let is_picture = |old: &mut Outgoing| {
-                    let kind = Kind::Image;
-                    matches!(old, Outgoing::Bytes { kind: old, .. } if *old == kind)
-                };
-                self.outgoing.take_if(is_picture);
+                let has_picture = |old: &mut Outgoing| matches!(old, Outgoing::Bytes { kind, .. } if is_picture(*kind));
+                self.outgoing.take_if(has_picture);
             }
             Clip::Piece(piece) => self.piece(&piece, tell),
             Clip::File(transfer) => {
@@ -829,7 +872,11 @@ impl Exchange {
         match arriving.kind {
             _ if arriving.bytes.len() > arriving.length => self.replaced.clear(),
             Kind::Text => self.text(arriving.bytes),
-            Kind::Image => self.opening = Some(self.waiting(Work::Open(arriving.bytes))),
+            Kind::Image => self.opening = Some(self.waiting(Work::Open(arriving.bytes, None))),
+            Kind::Screenshot => {
+                let to = self.folder.clone().zip(self.screenshot_name);
+                self.opening = Some(self.waiting(Work::Open(arriving.bytes, to)));
+            }
             Kind::Files => match decode::<Offer>(&arriving.bytes) {
                 Ok(offer) => {
                     let remote = self.files.remote(offer);

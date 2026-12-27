@@ -25,5 +25,5 @@ pub fn run(orders: Receiver<Order>, mut say: Say, pulse: Pulse) {
         true => pulse.beat(),
         false => pulse.rest(),
     };
-    exchange(orders, &mut SystemClipboard::new(), tell, works);
+    exchange(orders, &mut SystemClipboard::of_host(), tell, works);
 }

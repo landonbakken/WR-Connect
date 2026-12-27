@@ -78,7 +78,9 @@ impl Clipboard for Pretend {
         Ok(match content {
             Content::Text(text) => self.put(text, true),
             Content::Picture(picture) => self.put_picture(&picture.png, true),
-            Content::Files(_) | Content::Saved(_) => panic!("no files were copied"),
+            Content::Files(_) | Content::Saved(_) | Content::Screenshot(..) => {
+                panic!("no files were copied")
+            }
         })
     }
 }

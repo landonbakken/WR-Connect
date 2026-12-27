@@ -23,6 +23,8 @@ pub enum Kind {
     Text,
     /// A PNG file.
     Image,
+    /// The same of a picture that was taken of the screen, which the client also saves as a file.
+    Screenshot,
     /// An [`Offer`](crate::files::Offer) as postcard, without what is in the files.
     Files,
 }
@@ -32,7 +34,7 @@ impl Kind {
     pub fn most(self) -> usize {
         match self {
             Self::Text => MAX_TEXT_LEN,
-            Self::Image => MAX_IMAGE_LEN,
+            Self::Image | Self::Screenshot => MAX_IMAGE_LEN,
             Self::Files => MAX_OFFER_LEN,
         }
     }

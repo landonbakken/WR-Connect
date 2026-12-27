@@ -5,6 +5,7 @@
 mod files;
 mod folders;
 mod question;
+mod snip;
 
 use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -33,7 +34,7 @@ use wr_connect_protocol::files::MAX_ENTRIES;
 
 use self::files::Ole;
 use crate::picture::Raw;
-use crate::saved::Folder;
+use crate::saved::{Folder, Saved};
 use crate::{Busy, Clipboard, Content, Found, from_utf16};
 
 pub use self::files::data_object;
@@ -64,6 +65,9 @@ pub struct SystemClipboard {
     allowed: [u32; 2],
     /// Puts files there, once there have been any.
     ole: Option<Ole>,
+    /// Pictures of the Snipping Tool here are screenshots for the other computer, and none become
+    /// files here.
+    host: bool,
 }
 
 impl SystemClipboard {
@@ -83,6 +87,15 @@ impl SystemClipboard {
                 format(w!("CanUploadToCloudClipboard")),
             ],
             ole: None,
+            host: false,
+        }
+    }
+
+    /// The host's, whose screenshots the client gets as picture and file.
+    pub fn of_host() -> Self {
+        Self {
+            host: true,
+            ..Self::new()
         }
     }
 
@@ -95,6 +108,11 @@ impl SystemClipboard {
                         bytes.iter().take(4).all(|byte| *byte == 0)
                     }).unwrap_or(true)
             })
+    }
+
+    fn write_files(&self, open: &Open, saved: &Saved) -> Result<(), Error> {
+        open.write(FILES, &list(&saved.paths()))
+            .and_then(|()| open.write(self.effect, &[DROPEFFECT_COPY.0]))
     }
 
     fn picture(&self, open: &Open) -> Found {
@@ -294,8 +312,18 @@ impl Clipboard for SystemClipboard {
         } else {
             let text = has(TEXT).then(|| open.read(TEXT, from_utf16));
             match text.flatten().unwrap_or(Found::Nothing) {
-                Found::Nothing if has(FILES) => open.files(),
-                Found::Nothing => self.picture(&open),
+                Found::Nothing => {
+                    // Its picture goes, also if it has put the file that it saved there too.
+                    let is_snip = self.host && snip::owns_clipboard();
+                    match has(FILES) && !is_snip {
+                        true => open.files(),
+                        false => match self.picture(&open) {
+                            Found::Picture(raw) if is_snip => Found::Screenshot(raw),
+                            Found::Nothing if has(FILES) => open.files(),
+                            picture => picture,
+                        },
+                    }
+                }
                 text => text,
             }
         };
@@ -330,11 +358,12 @@ impl Clipboard for SystemClipboard {
                 Content::Picture(picture) => open
                     .write(self.png, &picture.png)
                     .and_then(|()| open.write(DIB, &picture.dib)),
-                Content::Saved(saved) => {
-                    let effect = [DROPEFFECT_COPY.0];
-                    open.write(FILES, &list(&saved.paths()))
-                        .and_then(|()| open.write(self.effect, &effect))
-                }
+                // The picture first, for programs that take either.
+                Content::Screenshot(picture, saved) => open
+                    .write(self.png, &picture.png)
+                    .and_then(|()| open.write(DIB, &picture.dib))
+                    .and_then(|()| self.write_files(&open, saved)),
+                Content::Saved(saved) => self.write_files(&open, saved),
                 Content::Files(_) => Ok(()),
             })
             .map_err(|_| Busy)?;
@@ -348,6 +377,10 @@ impl Clipboard for SystemClipboard {
 
     fn folder(&mut self) -> Option<Folder> {
         folders::local().map(|local| Folder::new(&local))
+    }
+
+    fn screenshot_name(&mut self) -> Option<fn() -> String> {
+        (!self.host).then_some(snip::file_name)
     }
 
     fn files(&mut self) -> Result<Vec<PathBuf>, Busy> {
