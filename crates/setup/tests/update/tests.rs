@@ -9,17 +9,26 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 use wr_connect_keeper::update::{Download, Fetch, Release};
-use wr_connect_setup::install::{By, current, install, new_file, refused, trial};
+use wr_connect_setup::install::{By, current, install, new_file, refused, trial, tried};
 use wr_connect_setup::starter::{BACK_STEPS, start};
-use wr_connect_setup::update::{Found, Installed, LIMITS, Limits, Ready, Step, look, verified};
+use wr_connect_setup::update::{
+    Found, Installed, LIMITS, Limits, Ready, Step, look, update, verified,
+};
 use wr_connect_setup::windows_parts::remove_entry;
-use wr_connect_update::client::{MAX_TRIES, START_WITHIN, Trial};
+use wr_connect_update::client::{MAX_CUT_OFF, MAX_TRIES, START_WITHIN, Trial};
 use wr_connect_update::layout::ClientLayout;
 use wr_connect_update::manifest::{CLIENT_PACKAGE, MANIFEST_FORMAT, Manifest, Package, sha256};
 use wr_connect_update::source::CLIENT_SETUP_FILE;
 use wr_connect_update::{Outcome, PRODUCT, Version};
 
-const TESTS: [(&str, fn()); 14] = [
+const TESTS: [(&str, fn()); 18] = [
+    ("one_power_cut_is_not_enough", one_power_cut_is_not_enough),
+    (
+        "a_setup_that_dies_is_left_out",
+        a_setup_that_dies_is_left_out,
+    ),
+    ("a_setup_that_panics_goes_on", a_setup_that_panics_goes_on),
+    ("the_trial_ends_after_looking", the_trial_ends_after_looking),
     ("an_update_goes_on_by_itself", an_update_goes_on_by_itself),
     ("a_broken_version_goes_back", a_broken_version_goes_back),
     ("any_failure_to_start_counts", any_failure_to_start_counts),
@@ -204,6 +213,23 @@ impl Pc {
         }
     }
 
+    fn wait_until(&self, done: impl Fn() -> bool) {
+        let end = Instant::now() + Duration::from_secs(60);
+        while !done() {
+            assert!(Instant::now() < end, "{:?}", self.log());
+            sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Until neither the setup program nor a client runs. Windows lets nobody write to those.
+    fn wait_until_closed(&self) {
+        let programs = [self.update_exe(), self.client_exe(version(1))];
+        self.wait_until(|| {
+            let mut programs = programs.iter().filter(|exe| exe.exists());
+            programs.all(|exe| File::options().write(true).open(exe).is_ok())
+        });
+    }
+
     fn installed(&self, number: u32) -> Installed {
         let exe = self.client_exe(version(number));
         Installed::at(self.layout.clone(), version(number), &exe).unwrap()
@@ -382,6 +408,97 @@ fn a_broken_version_goes_back() {
     assert_eq!(current(&pc), Some(version(3)));
 }
 
+/// Each time no client comes back, so this must end.
+fn a_setup_that_dies_is_left_out() {
+    let pc = Pc::new();
+    pc.publish(2, "good");
+    let dies = pc.root.join("setup-dies");
+    fs::write(&dies, "").unwrap();
+    for times in 1..=MAX_CUT_OFF {
+        pc.click(&["my-pc"]);
+        pc.wait_until(|| tried(&pc).is_some_and(|tried| tried.times == times));
+        pc.wait_until_closed();
+    }
+    // From now on it says so, and the client goes on.
+    pc.click(&["my-pc"]);
+    pc.wait_until(|| pc.log().iter().any(|line| line.starts_with("error")));
+    let log = pc.log();
+    assert!(log[2].contains("2.0.0 was cut off 2 times"), "{log:?}");
+    pc.wait_until_closed();
+
+    // The one after it is tried again, and the file goes.
+    fs::remove_file(&dies).unwrap();
+    pc.publish(3, "good");
+    pc.click(&["my-pc"]);
+    pc.wait_for("works 3.0.0 --updated my-pc");
+    assert!(tried(&pc).is_none());
+}
+
+fn one_power_cut_is_not_enough() {
+    let pc = Pc::new();
+    fs::write(pc.tried_file(), "2.0.0 1").unwrap();
+    pc.publish(2, "good");
+    // An install that only fails leaves no file either.
+    let blocked = pc.new_version_folder(version(2));
+    fs::create_dir(&blocked).unwrap();
+    fs::write(blocked.join("not ours.txt"), "").unwrap();
+    pc.click(&["my-pc"]);
+    pc.wait_for("works 1.0.0 --updated my-pc");
+    assert!(tried(&pc).is_none());
+    fs::remove_file(blocked.join("not ours.txt")).unwrap();
+    pc.click(&["my-pc"]);
+    pc.wait_for("works 2.0.0 --updated my-pc");
+}
+
+fn a_setup_that_panics_goes_on() {
+    let pc = Pc::new();
+    fs::write(pc.tried_file(), "2.0.0 1").unwrap();
+    let told = Mutex::new(Vec::new());
+    let words = ["--updated".into(), "my-pc".into()];
+    let tell = |text: &str| told.lock().unwrap().push(text.to_owned());
+    update(&pc, &words, || panic!("made up, not a failed test"), tell).unwrap();
+    pc.wait_for("works 1.0.0 --updated my-pc");
+    assert!(told.into_inner().unwrap()[0].contains("did not work"));
+    assert!(tried(&pc).is_none());
+}
+
+/// A version that crashes while it looks for an update could never be replaced by one.
+fn the_trial_ends_after_looking() {
+    let pc = Pc::new();
+    pc.publish(2, "crash looking");
+    pc.click(&["my-pc"]);
+    let log = pc.wait_for("works 1.0.0 --updated my-pc");
+    let tries = log.iter().filter(|line| line.starts_with("start 2.0.0"));
+    assert_eq!(tries.count() as u32, MAX_TRIES);
+    assert_eq!(refused(&pc), Some(version(2)));
+
+    // Closed meanwhile is no failure, and it is still on trial.
+    let pc = Pc::new();
+    pc.install(2, "closed looking");
+    for _ in 0..=MAX_TRIES {
+        assert_eq!(pc.start(), (Ok(()), vec![]));
+    }
+    assert_eq!(trial(&pc).unwrap().tries, 0);
+
+    // It ends without an answer too, and before a download, which the starter does not wait for.
+    let pc = Pc::new();
+    let limits = Limits {
+        silence: Duration::from_secs(8),
+        ..QUICK
+    };
+    for silent in [Download::Manifest, Server::new(2).package()] {
+        fs::write(pc.trial_file(), "1.0.0 0.0.0 1").unwrap();
+        let server: Arc<dyn Fetch> = Server::with(2, |server| server.silent = Some(silent));
+        let installed = pc.installed(1);
+        let start = Instant::now();
+        std::thread::scope(|scope| {
+            scope.spawn(|| look(&installed, &server, verify, &limits, &|_| {}).map(drop));
+            pc.wait_until(|| !installed.on_trial());
+            assert!(start.elapsed() < Duration::from_secs(3));
+        });
+    }
+}
+
 fn any_failure_to_start_counts() {
     assert_eq!(START_WITHIN, Duration::from_secs(60));
     for mode in ["garbage", "hang"] {
@@ -558,7 +675,7 @@ fn a_silent_server() {
     // Later it is a failed download, which the user is told about.
     let server = Server::with(2, |server| server.silent = Some(server.package()));
     let why = failed(pc.look(&server, &QUICK));
-    assert!(why.contains("does not answer"), "{why}");
+    assert!(why.contains("did not answer"), "{why}");
     pc.unchanged();
 }
 

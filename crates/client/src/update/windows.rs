@@ -16,8 +16,9 @@ impl Updates for Installed {
         self.on_trial()
     }
 
-    fn started(&self) {
-        self.started();
+    fn prove(&self) {
+        let web: Arc<dyn Fetch> = Arc::new(Web);
+        self.prove(&web, verified, &LIMITS);
     }
 
     fn look(&self, show: &dyn Fn(Progress)) -> Found {
@@ -30,10 +31,7 @@ impl Updates for Installed {
         };
         match look(self, &web, verified, &LIMITS, &show) {
             Ok(update::Found::Nothing) => Found::Nothing,
-            Ok(update::Found::NoAnswer(why)) => {
-                eprintln!("{why}");
-                Found::Nothing
-            }
+            Ok(update::Found::NoAnswer(why)) => Found::NoAnswer(why),
             Ok(update::Found::Ready(ready)) => {
                 Found::Ready(Box::new(move |words| ready.start(words)))
             }

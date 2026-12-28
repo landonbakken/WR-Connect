@@ -152,6 +152,7 @@ pub const CONTENTS_FILE: &str = "contents.txt";
 ///   current.txt                              one version number and nothing else
 ///   trial.txt                                only until a new version has started, see [`crate::client`]
 ///   refused.txt                              the last version that did not start
+///   tried.txt                                only while an update is installed, or if that was cut off
 ///   update\                                  only while an update is downloaded and installed
 ///   setup.lock                               only while something is installed or removed
 ///   versions\0.1.7\wr-connect-client.exe     with its libraries and the licences
@@ -193,6 +194,10 @@ impl ClientLayout {
 
     pub fn refused_file(&self) -> PathBuf {
         self.program_folder.join("refused.txt")
+    }
+
+    pub fn tried_file(&self) -> PathBuf {
+        self.program_folder.join("tried.txt")
     }
 
     /// Has only a downloaded setup program in it, which is started there.

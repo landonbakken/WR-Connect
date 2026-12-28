@@ -8,15 +8,32 @@
 //! newer after going back, and all of this must stay as it is:
 //!
 //! - The names `WR-Connect.exe`, `current.txt`, `trial.txt`, `refused.txt`, `setup.lock` and
-//!   `versions\<version>\wr-connect-client.exe`, and what is in the three texts.
+//!   `versions\<version>\wr-connect-client.exe`, and what is in the three texts, each at most 100
+//!   bytes. Who installs or removes something has `setup.lock` open alone meanwhile.
 //! - The starter starts the version in `current.txt`, with all words that it got. Only
 //!   `--uninstall` as the first word is for the starter itself.
 //! - While `trial.txt` names the current version, that version is on trial. The client deletes the
-//!   file once its window was drawn, at most [`START_WITHIN`] after its start. If it ends before
+//!   file once its window was drawn and it could look for an update, whatever came of that, at most
+//!   [`START_WITHIN`] after its start. If it ends before
 //!   that with another exit code than 0, or takes longer, that start failed. After [`MAX_TRIES`] the
 //!   starter goes back.
-//! - The starter also uninstalls. It finds a version's files by `contents.txt`, but knows the other
-//!   names itself, also those in the data folder. A name added later stays behind.
+//! - The starter also uninstalls, and deletes only what it knows. A name added later stays behind,
+//!   and so does the folder that it is in:
+//!   - Folders in `versions` that are named after a version, also with `.new` or `.old` after it.
+//!     In each, the files that `contents.txt` lists: one `<SHA-256>  <name>` on each line, with two
+//!     spaces, plain names without a path (`is_plain` in the setup's `package.rs`), and at most
+//!     64 KiB in all. A client is open while Windows lets nobody write to its
+//!     `wr-connect-client.exe`.
+//!   - `current.txt`, `trial.txt`, `refused.txt` and `tried.txt`, each also with `.new` after it,
+//!     and `WR-Connect.exe.new`.
+//!   - `update\WR-Connect-Setup.exe`, also with `.new` after it.
+//!   - If the user wants that, in `%LOCALAPPDATA%\WR-Connect`: `client.txt`, `client.new`,
+//!     `host.key`, `host.new-key` and the folder `Copied`.
+//!   - The shortcut `WR-Connect.lnk` in the user's Start menu, if it starts this starter, and the
+//!     entry `WR-Connect` in Windows' list of apps for this user, which starts it with
+//!     `--uninstall`.
+//! - The old client writes `tried.txt` before it starts the new setup program, and that deletes it
+//!   once it is done, also if installing failed.
 //! - The old client starts the new setup program with [`UPDATE_WORD`] and then the words for the
 //!   client, which begin with [`UPDATED_WORD`]. The setup program gives those to the starter. The new
 //!   client reads what the old one wrote, or the other way round after going back, so
@@ -51,6 +68,36 @@ pub const UPDATED_WORD: &str = "--updated";
 pub const CONNECT_WORD: &str = "--menu-connect";
 /// Ask for the key of the host that follows, because it was typed and is not saved.
 pub const ASK_KEY_WORD: &str = "--menu-ask-key";
+
+/// How often the setup program of a version may end without a word before that version is left out.
+/// Not once, because a power cut or signing out also does that, and is not the version's fault.
+pub const MAX_CUT_OFF: u32 = 2;
+
+/// What is in `tried.txt`: the version and the number, with a space between them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tried {
+    pub version: Version,
+    /// Counted before each start of its setup program.
+    pub times: u32,
+}
+
+impl fmt::Display for Tried {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{} {}", self.version, self.times)
+    }
+}
+
+impl FromStr for Tried {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        let (version, times) = text.split_once(' ').ok_or("a part is missing")?;
+        Ok(Self {
+            version: version.parse()?,
+            times: times.parse().map_err(|_| "the number is wrong")?,
+        })
+    }
+}
 
 /// How often a version on trial is started. More than once, because a virus scanner or a power cut
 /// can stop a good one.

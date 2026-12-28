@@ -11,7 +11,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use wr_connect_update::client::Trial;
+use wr_connect_update::client::{Trial, Tried};
 use wr_connect_update::layout::{CLIENT_FILE, CONTENTS_FILE, ClientLayout, STARTER_FILE};
 use wr_connect_update::manifest::sha256;
 use wr_connect_update::{Outcome, PRODUCT, Version};
@@ -168,6 +168,11 @@ pub fn trial(layout: &ClientLayout) -> Option<Trial> {
 /// `None` also if it is damaged. Then the version may be tried once more.
 pub fn refused(layout: &ClientLayout) -> Option<Version> {
     read(&layout.refused_file())
+}
+
+/// The version whose setup program was started and did not say that it was done.
+pub fn tried(layout: &ClientLayout) -> Option<Tried> {
+    read(&layout.tried_file())
 }
 
 fn read<T: std::str::FromStr>(file: &Path) -> Option<T> {

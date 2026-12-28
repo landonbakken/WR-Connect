@@ -43,23 +43,22 @@ fn main() -> ExitCode {
         }
         Err(why) => {
             // That is not this version's fault.
-            if let Some(updates) = &updates {
-                updates.started();
-            }
+            update::report(updates.as_ref());
             say(heard, &format!("{why}\n\n{HELP}"));
+            finish(updates.as_ref());
             return ExitCode::from(2);
         }
     };
+    let mut notice = None;
     if let Some(updates) = &updates {
         match update_first(updates, &wanted, &words) {
-            Ok(Next::GoOn(None)) => {}
-            Ok(Next::GoOn(Some(_))) if heard => {}
-            Ok(Next::GoOn(Some(why))) => say(heard, &why),
+            Ok(Next::GoOn(trouble)) => notice = trouble.map(|trouble| trouble.what),
             Ok(Next::End) => return ExitCode::SUCCESS,
             Err(why) => return cannot_show(heard, Some(updates), &why),
         }
     }
-    let (text, code) = match run(wanted) {
+    update::report(updates.as_ref());
+    let (text, code) = match run(wanted, notice) {
         Ok(end) => (
             end.in_words(),
             match end {
@@ -74,7 +73,18 @@ fn main() -> ExitCode {
     if let Some(text) = text {
         say(heard, &text);
     }
+    finish(updates.as_ref());
     ExitCode::from(code)
+}
+
+/// Before ending with an exit code of its own, which the starter takes for a failure while this
+/// version is on trial.
+fn finish(updates: Option<&Arc<dyn Updates>>) {
+    if let Some(updates) = updates
+        && updates.on_trial()
+    {
+        updates.prove();
+    }
 }
 
 /// Prints it, or shows it if nobody would see that.
@@ -115,7 +125,6 @@ fn update_first(
     let mut ui = Ui::new(&window);
     if wanted.updated {
         ui.draw(&mut window, |ui| menu::updating(ui, None))?;
-        updates.started();
         return Ok(Next::GoOn(None));
     }
     let words: Vec<_> = [UPDATED_WORD.into()]
@@ -129,7 +138,7 @@ fn start_sdl() -> Result<Sdl, String> {
     sdl3::init().map_err(|e| format!("Could not start the display: {e}"))
 }
 
-fn run(wanted: Wanted) -> Result<End, String> {
+fn run(wanted: Wanted, notice: Option<&'static str>) -> Result<End, String> {
     let key = read_key(&match wanted.key_file {
         Some(file) => file,
         None => default_key_file()?,
@@ -157,7 +166,7 @@ fn run(wanted: Wanted) -> Result<End, String> {
         stats: wanted.stats.then_some((STATS_EVERY, &mut print)),
         hardware_decoding: wanted.hardware_decoding,
         overlay: wanted.overlay,
-        notice: None,
+        notice,
     };
     let mut window = Window::open(&sdl, TITLE, SESSION_SIZE)?;
     session::run(&sdl, &mut window, connected, options)

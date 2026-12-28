@@ -228,6 +228,14 @@ pub fn ask(question: &str) -> Option<bool> {
     }
 }
 
+struct Done<'a>(&'a AtomicBool);
+
+impl Drop for Done<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 /// Shows a small window with this text while `work` runs, so that nobody starts it a second time.
 pub fn while_showing<T>(text: &str, work: impl FnOnce() -> T) -> T {
     let text = HSTRING::from(text);
@@ -235,9 +243,9 @@ pub fn while_showing<T>(text: &str, work: impl FnOnce() -> T) -> T {
     std::thread::scope(|scope| {
         // The window belongs to a thread of its own, which keeps it alive for Windows.
         scope.spawn(|| show_until(&text, &done));
-        let result = work();
-        done.store(true, Ordering::Release);
-        result
+        // Also if `work` panics, or the window would stay for ever.
+        let _done = Done(&done);
+        work()
     })
 }
 

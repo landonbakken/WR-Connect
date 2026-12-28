@@ -113,6 +113,8 @@ It updates itself, when it starts and at **Connect**: it shows the progress, clo
 
 If a new version does not start after 3 tries, WR-Connect says so and uses the one before again. It leaves that version out and takes the next one. To try the same version again, close WR-Connect and run its `WR-Connect-Setup.exe`. That is also the only way to replace `WR-Connect.exe` itself, which starts the others.
 
+If it could not look for an update or install one, it says so and connects with the version that is there. If installing a version is cut off twice, it leaves that version out too. **If WR-Connect no longer updates itself, run the newest `WR-Connect-Setup.exe` by hand:** that repairs it, and keeps the settings and the host key.
+
 To remove it, use **Settings** > **Apps** > **Installed apps**. It keeps the settings and the host key unless you answer **Yes**.
 
 ## 4. Restart and login-screen test

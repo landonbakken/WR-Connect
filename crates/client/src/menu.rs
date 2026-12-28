@@ -48,7 +48,6 @@ const IS_THE_KEY: &str = "That is the host key. Here goes only the host's name o
 const NOT_SAVED: &str = "The host or its key could not be saved on this computer.";
 
 const TYPE_AGAIN: &str = "WR-Connect started again. Type the host key once more.";
-const NOT_UPDATED: &str = "WR-Connect could not be updated.";
 
 const BLUE: Color32 = Color32::from_rgb(37, 99, 235);
 const RED: Color32 = Color32::from_rgb(255, 120, 120);
@@ -756,13 +755,15 @@ fn choose(
     let size = ((SIZE.0 * units) as u32, (SIZE.1 * units) as u32);
     window.show(TITLE, size);
     let mut ui = Ui::new(window);
+    // A key that is typed again must not be lost once more to an update that keeps failing.
+    let mut look = !matches!(begin, Begin::AskKey(_));
     match begin {
         Begin::Fresh => {
             if let Some(updates) = updates {
                 let words = [UPDATED_WORD.into()];
                 match update::run(window, &mut ui, updates, &words)? {
-                    Next::GoOn(failed) => {
-                        menu.note = failed.map(|why| format!("{NOT_UPDATED} {why}"));
+                    Next::GoOn(trouble) => {
+                        menu.note = trouble.map(|it| format!("{} {}", it.what, it.why));
                     }
                     Next::End => return Ok(None),
                 }
@@ -803,8 +804,12 @@ fn choose(
                 if wish == Some(Wish::Connect) && !menu.aim() {
                     continue;
                 }
-                match update::run(window, &mut ui, updates, &menu.words())? {
-                    Next::GoOn(failed) => *updated = failed.map_or(Ok(()), |_| Err(NOT_UPDATED)),
+                let next = match mem::replace(&mut look, true) {
+                    true => update::run(window, &mut ui, updates, &menu.words())?,
+                    false => Next::GoOn(None),
+                };
+                match next {
+                    Next::GoOn(trouble) => *updated = trouble.map_or(Ok(()), |it| Err(it.what)),
                     Next::End => {
                         window.let_go();
                         menu.hang_up();

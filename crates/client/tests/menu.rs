@@ -23,7 +23,7 @@ use wr_connect_client::connect::{KEY_FILE, read_key, save_key};
 use wr_connect_client::menu::{Menu, Screen, TITLE, Wish, run};
 use wr_connect_client::settings::{SETTINGS_FILE, Settings};
 use wr_connect_client::ui::Ui;
-use wr_connect_client::update::{Found, Progress, Updates};
+use wr_connect_client::update::{self, Found, Next, Progress, Updates};
 use wr_connect_client::window::Window;
 use wr_connect_net::{Host, HostEvent, HostEvents};
 use wr_connect_protocol::handshake::HostKey;
@@ -274,8 +274,9 @@ fn play_user(user: User, folder: &Path) {
 #[derive(Default)]
 struct Fake {
     at: u32,
+    no_answer: bool,
     looks: AtomicU32,
-    started: AtomicU32,
+    proofs: AtomicU32,
     words: Arc<Mutex<Vec<OsString>>>,
 }
 
@@ -284,15 +285,18 @@ impl Updates for Fake {
         false
     }
 
-    fn started(&self) {
-        self.started.fetch_add(1, Ordering::Relaxed);
+    fn prove(&self) {
+        self.proofs.fetch_add(1, Ordering::Relaxed);
     }
 
     fn look(&self, show: &dyn Fn(Progress)) -> Found {
         show(Some(("9.0.0".parse().unwrap(), 50)));
         thread::sleep(PAUSE);
         if self.looks.fetch_add(1, Ordering::Relaxed) + 1 != self.at {
-            return Found::Nothing;
+            return match self.no_answer {
+                true => Found::NoAnswer("GitHub did not answer in time.".into()),
+                false => Found::Nothing,
+            };
         }
         let words = self.words.clone();
         Found::Ready(Box::new(move |given| {
@@ -302,10 +306,43 @@ impl Updates for Fake {
     }
 }
 
+/// The user is told why there is no update, and no answer sounds different from a bad one.
+fn trouble_has_plain_words(sdl: &Sdl) {
+    struct Bad;
+    impl Updates for Bad {
+        fn on_trial(&self) -> bool {
+            false
+        }
+        fn prove(&self) {}
+        fn look(&self, _: &dyn Fn(Progress)) -> Found {
+            Found::Failed("The release is not signed.".into())
+        }
+    }
+    let silent = Fake {
+        no_answer: true,
+        ..Default::default()
+    };
+    let cases: [(Arc<dyn Updates>, &str, &str); 2] = [
+        (Arc::new(silent), "could not look", "did not answer"),
+        (Arc::new(Bad), "could not be updated", "not signed"),
+    ];
+    let mut window = Window::open(sdl, TITLE, (480, 420)).unwrap();
+    for (updates, what, why) in cases {
+        let mut ui = Ui::new(&window);
+        match update::run(&mut window, &mut ui, &updates, &[]).unwrap() {
+            Next::GoOn(Some(trouble)) => {
+                assert!(trouble.what.contains(what) && trouble.why.contains(why));
+            }
+            _ => panic!("no trouble"),
+        }
+    }
+}
+
 /// Runs the client until it is updated while somebody does `script`. Returns how the new one begins.
 fn updated(sdl: &Sdl, folder: &Path, at: u32, script: impl FnOnce(&User) + Send) -> Begin {
     let fake = Arc::new(Fake {
         at,
+        no_answer: true,
         ..Default::default()
     });
     let user = User(sdl.event().unwrap().event_sender());
@@ -320,7 +357,8 @@ fn updated(sdl: &Sdl, folder: &Path, at: u32, script: impl FnOnce(&User) + Send)
         script.join().unwrap();
     });
     assert_eq!(fake.looks.load(Ordering::Relaxed), at);
-    assert!(fake.started.load(Ordering::Relaxed) > 0);
+    // At launch, looking is the proof.
+    assert!(at == 1 || fake.proofs.load(Ordering::Relaxed) > 0);
     let words = fake.words.lock().unwrap().clone();
     assert!(!format!("{words:?}").contains(&key().to_text()[..8]));
     match args::parse(words) {
@@ -348,6 +386,28 @@ fn an_update_goes_on_by_itself(sdl: &Sdl) {
     menu.resume(address.clone(), true);
     assert!(menu.address == address && menu.note().unwrap().contains("once more"));
 
+    // It then connects without looking, which could fail again and ask for the key for ever. Only
+    // the next time it looks.
+    let user = User(sdl.event().unwrap().event_sender());
+    let fake = Arc::new(Fake {
+        at: 1,
+        ..Default::default()
+    });
+    let script = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(900));
+        user.write(&HostKey::from_random([8; 32]).to_text());
+        user.press(Keycode::Return, Mod::NOMOD);
+        // The host refuses that key. The button then is to try again.
+        thread::sleep(Duration::from_millis(1200));
+        user.press(Keycode::Return, Mod::NOMOD);
+        std::mem::forget(user);
+    });
+    run(sdl, Some(&folder), Some(fake.clone()), begin).unwrap();
+    script.join().unwrap();
+    assert_eq!(fake.looks.load(Ordering::Relaxed), 1);
+    let words = format!("{:?}", fake.words.lock().unwrap());
+    assert!(words.contains("--menu-ask-key"), "{words}");
+
     save_key(&folder.join(KEY_FILE), &key()).unwrap();
     let begin = updated(sdl, &folder, 2, |user| {
         user.write(&address);
@@ -367,7 +427,7 @@ fn an_update_goes_on_by_itself(sdl: &Sdl) {
     run(sdl, Some(&folder), Some(fake.clone()), begin).unwrap();
     script.join().unwrap();
     assert_eq!(fake.looks.load(Ordering::Relaxed), 0);
-    assert!(fake.started.load(Ordering::Relaxed) > 0);
+    assert!(fake.proofs.load(Ordering::Relaxed) > 0);
     let saved = Settings::load(&folder.join(SETTINGS_FILE));
     assert_eq!(saved.host, Some(address));
 }
@@ -383,5 +443,6 @@ fn the_menu() {
     the_painter_draws(&sdl);
     a_key_does_not_come_back(&sdl);
     from_the_menu_to_a_session_and_back(&sdl);
+    trouble_has_plain_words(&sdl);
     an_update_goes_on_by_itself(&sdl);
 }

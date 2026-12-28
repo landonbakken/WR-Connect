@@ -71,16 +71,23 @@ static ROOT: LazyLock<Option<PathBuf>> = LazyLock::new(|| {
 });
 
 /// The published files, which the test put in a folder.
-struct Folder(PathBuf);
+struct Folder {
+    folder: PathBuf,
+    /// Ends the program with this code in place of answering.
+    exit: Option<i32>,
+}
 
 impl Fetch for Folder {
     fn fetch(&self, what: &Download, out: &mut dyn Write) -> Outcome<()> {
+        if let Some(code) = self.exit {
+            exit(code);
+        }
         let name = match what {
             Download::Manifest => "manifest",
             Download::Signature => "signature",
             Download::Package { .. } => "package",
         };
-        let mut file = File::open(self.0.join(name)).map_err(|e| e.to_string())?;
+        let mut file = File::open(self.folder.join(name)).map_err(|e| e.to_string())?;
         std::io::copy(&mut file, out).map_err(|e| e.to_string())?;
         Ok(())
     }
@@ -115,6 +122,10 @@ pub fn play() -> bool {
             let bytes = program();
             let version = std::str::from_utf8(&bytes[bytes.len() - 5..]).unwrap();
             let version = version.parse().unwrap();
+            // As if a virus scanner had ended it.
+            if root.join("setup-dies").exists() {
+                exit(9);
+            }
             let work = || install(&places(root), version, &files(root, version), By::Update);
             update(&layout, &words[1..], work, tell)
         }
@@ -134,8 +145,11 @@ fn client(root: &Path, exe: &Path, layout: ClientLayout, words: &[OsString]) -> 
     let shown: Vec<_> = words.iter().map(|word| word.to_string_lossy()).collect();
     let shown = format!("{version} {}", shown.join(" "));
     log(root, &format!("start {shown}"));
+    let mut looking = None;
     match fs::read_to_string(folder.join(MODE_FILE)).unwrap().as_str() {
         "good" => {}
+        "crash looking" => looking = Some(3),
+        "closed looking" => looking = Some(0),
         "crash" => exit(3),
         "closed" => exit(0),
         "hang" => {
@@ -145,12 +159,19 @@ fn client(root: &Path, exe: &Path, layout: ClientLayout, words: &[OsString]) -> 
         other => panic!("unknown mode {other}"),
     }
     let installed = Installed::at(layout, version, exe).ok_or("It is not installed.")?;
-    installed.started();
+    let server = root.join("server");
+    let to_look = server.exists() && words.first().is_none_or(|word| word != UPDATED_WORD);
+    let fetch: Arc<dyn Fetch> = Arc::new(Folder {
+        folder: server,
+        exit: looking,
+    });
+    if !to_look {
+        installed.prove(&fetch, verify, &LIMITS);
+    }
     log(root, &format!("works {shown}"));
-    if words.first().is_some_and(|word| word == UPDATED_WORD) {
+    if !to_look {
         return Ok(());
     }
-    let fetch: Arc<dyn Fetch> = Arc::new(Folder(root.join("server")));
     match look(&installed, &fetch, verify, &LIMITS, &|_| {})? {
         Found::Nothing => log(root, "nothing newer"),
         Found::NoAnswer(why) => log(root, &format!("no answer {why}")),

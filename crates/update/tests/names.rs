@@ -1,5 +1,7 @@
 use std::path::Path;
-use wr_connect_update::client::{ASK_KEY_WORD, CONNECT_WORD, Trial, UPDATE_WORD, UPDATED_WORD};
+use wr_connect_update::client::{
+    ASK_KEY_WORD, CONNECT_WORD, Trial, Tried, UPDATE_WORD, UPDATED_WORD,
+};
 use wr_connect_update::layout::{ClientLayout, Layout, SERVICE_NAME};
 use wr_connect_update::source::{MANIFEST_FILE, latest_url, package_url};
 use wr_connect_update::{VERSION, Version, title};
@@ -61,6 +63,9 @@ fn client_folders() {
     assert_eq!(layout.current_file(), ours.join("current.txt"));
     assert_eq!(layout.trial_file(), ours.join("trial.txt"));
     assert_eq!(layout.refused_file(), ours.join("refused.txt"));
+    assert_eq!(layout.tried_file(), ours.join("tried.txt"));
+    let setup = ours.join("update").join("WR-Connect-Setup.exe");
+    assert_eq!(layout.update_exe(), setup);
 }
 
 #[test]
@@ -78,6 +83,16 @@ fn a_trial_is_two_versions_and_a_number() {
         "0.1.8  0.1.7 2",
     ] {
         assert!(bad.parse::<Trial>().is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn a_cut_off_setup_is_a_version_and_a_number() {
+    let tried: Tried = "0.1.8 2".parse().unwrap();
+    assert_eq!((tried.version.patch, tried.times), (8, 2));
+    assert_eq!(tried.to_string(), "0.1.8 2");
+    for bad in ["", "0.1.8", "0.1.8 x", "0.1.8 1 2", "x 1"] {
+        assert!(bad.parse::<Tried>().is_err(), "{bad}");
     }
 }
 

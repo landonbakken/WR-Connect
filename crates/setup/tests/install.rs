@@ -175,6 +175,7 @@ fn installs_updates_and_uninstalls() {
     assert_eq!(trial(layout).unwrap().to_string(), "4.0.0 3.0.0 0");
     assert_eq!(fs::read(layout.starter_exe()).unwrap(), b"starter 3");
     fs::write(layout.refused_file(), "5.0.0").unwrap();
+    fs::write(layout.tried_file(), "5.0.0 1").unwrap();
     fs::create_dir(layout.update_folder()).unwrap();
     fs::write(layout.update_exe(), "").unwrap();
 

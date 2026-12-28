@@ -35,6 +35,8 @@ pub fn uninstall(places: &Places, with_data: bool) -> Outcome<()> {
             new_file(&layout.trial_file()),
             layout.refused_file(),
             new_file(&layout.refused_file()),
+            layout.tried_file(),
+            new_file(&layout.tried_file()),
             new_file(&layout.starter_exe()),
         ] {
             remove_file_if_there(&file)?;
