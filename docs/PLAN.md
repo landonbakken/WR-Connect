@@ -26,7 +26,7 @@ Two small programs that let the owner control one main Windows PC from their oth
 
 **Dropped:** forward error correction.
 
-**Postponed until the owner asks:** asking a second client whether to take over, the host tray icon, fuzz tests.
+**Postponed until the owner asks:** the host tray icon, fuzz tests.
 
 ## 2. Rules for the agent
 
@@ -63,7 +63,7 @@ Roles talk only to main, over private pipes with process IDs checked. Main valid
 - Both sides prove it with a side-labelled HMAC over exported TLS keying material, never sending it. This also authenticates the host. Slow repeated failures.
 - The client proves first. Until then: one stream, nothing else, closed after 5 seconds. No input, video or clipboard before the check.
 - No pairing codes or client certificates. *Make new key* (tray, later; administrator approval) disconnects and shuts out all clients. The key gives complete control of the PC.
-- **One client at a time.** A second is refused unless it passes `--take-over`, which disconnects the first with a message.
+- **One client at a time.** A second is told who is connected and may take over, and the first is then told by whom. The names are the Windows user names, only to be shown.
 
 ## 5. Protocol
 

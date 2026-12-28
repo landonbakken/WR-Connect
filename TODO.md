@@ -72,8 +72,8 @@ Other people reach the owner's host. The owner's wish (2026-12-27): install WR-C
 - Try an invite for real, after the access rules below and a release. Done when a PC without Tailscale goes from download to connected with only the invite.
   The client was tested only with a stand-in for the guest program, and that only with a made-up tailnet. Also try: *Cancel* at Windows' firewall question (first), over 15 Mbps, other networks, sleep, *Invite someone* with the names on Tailscale's page, and that a copied invite does not get into the clipboard history. Update and uninstall with the guest program, once keeping the settings and once not. Windows may ask its firewall question again after each update, because the program's folder changes.
 - Owner, together with Claude and while near the host: change Tailscale's access rules so that guests reach only the host's port, and decide whether the host may reach the owner's other devices. Before the first guest.
-- Decide what happens when a second person connects while someone is on the host, and show who is connected. `[design]`
-  The host is a PC that several people share. All use the one host key and may do everything: no guest keys, limits or roles (owner, 2026-12-27). Removing one person means a new key for all. The client window will offer *Take over* or *Cancel* to anyone with the key (approved).
+- Try with two people: the second sees who is connected, and after *Take over* the first sees who did. Then decide whether the host's own screen should show it too.
+  The host is a PC that several people share. All use the one host key and may do everything: no guest keys, limits or roles (owner, 2026-12-27). Removing one person means a new key for all.
 
 ### Ubuntu client
 
@@ -112,6 +112,5 @@ Do last, or when the owner asks.
 
 ## Postponed, only when the owner asks
 
-- Ask a second client with the key whether to take over, and disconnect the first with a clear message, releasing held keys.
 - Add the host tray icon (§9): status, show key, new key, logs, stop service. Show or new key needs admin approval; a new key disconnects all clients. Show when someone is connected, and why when Tailscale is down.
 - Add fuzz targets for every network parser in `crates/protocol`. Done when a short run finds no panic.
