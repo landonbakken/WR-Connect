@@ -43,13 +43,21 @@ pub fn run(words: &[String]) -> Outcome<()> {
         return Err("The user helper was not started by the host.".into());
     }
     let (to_main, from_main) = pipes::connect_helper(&words.pipe, words.main)?;
-    serve(from_main, to_main, sound::run, clipboard::run)
+    serve(from_main, to_main, sound::run, clipboard::run, lock)
+}
+
+/// Locks this user's screen. If it is locked already, nothing changes.
+fn lock() -> Outcome<()> {
+    // SAFETY: it takes nothing and only asks Windows to lock.
+    unsafe { windows::Win32::System::Shutdown::LockWorkStation() }
+        .map_err(|e| format!("Could not lock the screen: {e}"))?;
+    Ok(())
 }
 
 /// Where a thread puts what main should hear. For sound it never waits.
 pub type Say = Box<dyn FnMut(HelperToMain) + Send>;
 
-/// The helper with any pipes, sound and clipboard. `sound` and `clipboard` are each called on their
+/// The helper with any pipes, sound, clipboard and lock. `sound` and `clipboard` are each called on their
 /// own thread, get the messages about the client, and must return when there are no more. While they
 /// work they beat their [`Pulse`].
 pub fn serve(
@@ -57,6 +65,7 @@ pub fn serve(
     mut to_main: Sender<impl Write, HelperToMain>,
     sound: impl FnOnce(mpsc::Receiver<MainToHelper>, Say, Pulse) + Send + 'static,
     clipboard: impl FnOnce(mpsc::Receiver<Order>, Say, Pulse) + Send + 'static,
+    mut lock: impl FnMut() -> Outcome<()>,
 ) -> Outcome<()> {
     let (sender, work) = mpsc::sync_channel(WAITING);
     let (heard, copied) = (sender.clone(), sender.clone());
@@ -117,6 +126,13 @@ pub fn serve(
         match work.recv_timeout(alive_at.saturating_duration_since(now)) {
             Ok(Work::Told(MainToHelper::Stop)) | Err(RecvTimeoutError::Disconnected) => {
                 return Ok(());
+            }
+            Ok(Work::Told(MainToHelper::Lock)) => {
+                if let Err(why) = lock()
+                    && to_main.send(&HelperToMain::Problem(why)).is_err()
+                {
+                    return Ok(());
+                }
             }
             // An error of these means that the thread has ended.
             Ok(Work::Told(MainToHelper::ClipNext { id })) => {

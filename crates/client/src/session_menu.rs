@@ -13,6 +13,7 @@ use crate::window::Window;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Entry {
+    LockHost,
     GameMouse,
     Statistics,
     Mute,
@@ -20,7 +21,8 @@ pub enum Entry {
 }
 
 /// From top to bottom, with a line between the groups.
-const GROUPS: [&[Entry]; 2] = [
+const GROUPS: [&[Entry]; 3] = [
+    &[Entry::LockHost],
     &[Entry::GameMouse, Entry::Statistics, Entry::Mute],
     &[Entry::Disconnect],
 ];
@@ -36,6 +38,7 @@ pub struct Look {
 impl Entry {
     fn name(self) -> &'static str {
         match self {
+            Self::LockHost => "Lock host",
             Self::GameMouse => "Game mouse",
             Self::Statistics => "Statistics",
             Self::Mute => "Mute",

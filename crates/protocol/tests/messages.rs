@@ -105,6 +105,7 @@ fn input() {
 #[test]
 fn control() {
     round_trip(ClientControl::KeyframeRequest);
+    round_trip(ClientControl::LockHost);
     for bitrate_kbps in [MIN_BITRATE_KBPS, MAX_BITRATE_KBPS] {
         round_trip(ClientControl::Settings { bitrate_kbps });
     }

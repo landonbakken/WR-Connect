@@ -111,6 +111,10 @@ impl Player {
         assert!(input == wanted, "another input came first");
     }
 
+    fn wait_lock_request(&mut self) {
+        self.wait(|event| matches!(event, HostEvent::LockHost).then_some(()));
+    }
+
     fn wait_keyframe_request(&mut self) {
         self.wait(|event| matches!(event, HostEvent::KeyframeRequest).then_some(()));
     }
@@ -399,7 +403,7 @@ fn the_menu(on: &mut On) {
         player.push(mouse_move(600.0, 300.0));
         player.push(key_event(Scancode::A, Mod::NOMOD, false));
         // Statistics.
-        choose(&player, 1);
+        choose(&player, 2);
         player.push(key_event(Scancode::Return, Mod::NOMOD, false));
         player.push(press(Scancode::B));
         player.expect(down(B));
@@ -407,7 +411,13 @@ fn the_menu(on: &mut On) {
         // Mute.
         assert!(title_bar());
         player.expect(Input::ReleaseAll);
-        choose(&player, 2);
+        choose(&player, 3);
+
+        // Lock host, and the session goes on.
+        player.push(shortcut(Scancode::M));
+        player.expect(Input::ReleaseAll);
+        choose(&player, 0);
+        player.wait_lock_request();
 
         player.push(shortcut(Scancode::I));
         player.expect(Input::ReleaseAll);
@@ -422,7 +432,7 @@ fn the_menu(on: &mut On) {
         player.push(shortcut(Scancode::M));
         player.expect(Input::ReleaseAll);
         // Disconnect.
-        choose(&player, 3);
+        choose(&player, 4);
         player.expect(Input::ReleaseAll);
         player.wait_disconnected();
     });
@@ -437,7 +447,7 @@ fn game_mouse(on: &mut On) {
         player.push(shortcut(Scancode::M));
         player.expect(Input::ReleaseAll);
         assert!(!player.locked.load(Ordering::Relaxed));
-        choose(&player, 0);
+        choose(&player, 1);
         player.expect(Input::ReleaseAll);
         player.wait_locked(true);
         // Clicks act wherever the mouse seems to be.
@@ -461,7 +471,7 @@ fn game_mouse(on: &mut On) {
 
         player.push(shortcut(Scancode::M));
         player.expect(Input::ReleaseAll);
-        choose(&player, 0);
+        choose(&player, 1);
         player.expect(Input::ReleaseAll);
         player.wait_locked(false);
         player.push(mouse_move(0.0, 0.0));
@@ -469,7 +479,7 @@ fn game_mouse(on: &mut On) {
         // It ends with it on.
         player.push(shortcut(Scancode::M));
         player.expect(Input::ReleaseAll);
-        choose(&player, 0);
+        choose(&player, 1);
         player.push(QUIT);
         player.wait_disconnected();
     });
@@ -477,7 +487,7 @@ fn game_mouse(on: &mut On) {
     assert!(outcome.game_mouse);
     assert!(!on.sdl.mouse().relative_mouse_mode(on.window.sdl_window()));
 
-    // The first entry is grey, so the first choice is the second one.
+    // The first two entries are grey, so the first choice is the third one.
     let outcome = session(on, true, |mut player| {
         player.play(0..1);
         player.wait_shown(1);

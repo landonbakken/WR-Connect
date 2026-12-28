@@ -431,11 +431,12 @@ fn show(
                 Entry::GameMouse => options.game_mouse,
                 Entry::Statistics => options.overlay,
                 Entry::Mute => options.muted,
-                Entry::Disconnect => false,
+                Entry::LockHost | Entry::Disconnect => false,
             },
-            enabled: entry != Entry::GameMouse || !view_only,
+            enabled: !matches!(entry, Entry::LockHost | Entry::GameMouse) || !view_only,
         };
         match menu.draw(window, look)? {
+            Some(Entry::LockHost) => client.lock_host(),
             Some(Entry::GameMouse) => {
                 let on = !options.game_mouse;
                 set_game_mouse(on, window, &mut controls, &mut queue, options)?;

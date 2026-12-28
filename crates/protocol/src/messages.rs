@@ -172,6 +172,8 @@ pub enum ClientControl {
         bitrate_kbps: u32,
     },
     KeyframeRequest,
+    /// Lock the host's screen. The session goes on.
+    LockHost,
 }
 
 impl Message for ClientControl {
@@ -182,7 +184,7 @@ impl Message for ClientControl {
             Self::Settings { bitrate_kbps } => {
                 in_range((MIN_BITRATE_KBPS..=MAX_BITRATE_KBPS).contains(bitrate_kbps))
             }
-            Self::KeyframeRequest => Ok(()),
+            Self::KeyframeRequest | Self::LockHost => Ok(()),
         }
     }
 }

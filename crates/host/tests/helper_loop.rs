@@ -2,7 +2,9 @@
 
 use std::time::{Duration, Instant};
 
-use wr_connect_host::link::messages::{AgentToMain, HelperToMain, MainToHelper, MainToNetwork};
+use wr_connect_host::link::messages::{
+    AgentToMain, HelperToMain, MainToHelper, MainToNetwork, NetworkToMain,
+};
 use wr_connect_host::roles::main_loop::*;
 
 const MS: Duration = Duration::from_millis(1);
@@ -120,4 +122,51 @@ fn one_that_dies_or_hangs_is_started_again() {
     // An old one that still talks does not count.
     assert_eq!(test.wait(SILENT_FOR - MS, 2), NOTHING);
     assert_eq!(test.wait(MS, 2), ["kill 3"]);
+}
+
+/// With a stand-in for Windows: no test may lock the PC it runs on.
+#[cfg(windows)]
+#[test]
+fn lock_host_reaches_the_helper_of_the_signed_in_user() {
+    use std::io;
+    use wr_connect_host::link::{Receiver, Sender};
+    use wr_connect_host::roles::helper::serve;
+
+    let mut test = Test::signed_in();
+    test.event(Event::Address(Some(([100, 64, 0, 1], 1000).into())));
+    let network = |message| Event::Network { run: 3, message };
+    test.event(network(NetworkToMain::Connected));
+    let actions = test.main.handle(network(NetworkToMain::LockHost), test.now);
+    let lock = actions.into_iter().find_map(|action| match action {
+        Action::ToHelper(message) => Some(message),
+        _ => None,
+    });
+
+    let (from_main, to_helper) = io::pipe().unwrap();
+    let (from_helper, to_main) = io::pipe().unwrap();
+    let mut to_helper = Sender::new(to_helper);
+    to_helper
+        .send(&lock.expect("nothing for the helper"))
+        .unwrap();
+    to_helper.send(&MainToHelper::Stop).unwrap();
+    let mut locked = 0;
+    serve(
+        Receiver::new(from_main),
+        Sender::new(to_main),
+        |orders, _, _| orders.iter().for_each(drop),
+        |orders, _, _| orders.iter().for_each(drop),
+        || {
+            locked += 1;
+            Err("It did not lock.".into())
+        },
+    )
+    .unwrap();
+    assert_eq!(locked, 1);
+
+    let mut from_helper = Receiver::<_, HelperToMain>::new(from_helper);
+    let mut told = false;
+    while let Some(message) = from_helper.next_message().unwrap() {
+        told |= matches!(message, HelperToMain::Problem(why) if why == "It did not lock.");
+    }
+    assert!(told);
 }

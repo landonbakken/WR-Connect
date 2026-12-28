@@ -175,6 +175,7 @@ struct Shared {
     input_waits: Notify,
     bitrate_kbps: watch::Sender<u32>,
     wants_keyframe: watch::Sender<bool>,
+    lock: Notify,
     clips: mpsc::UnboundedSender<Clip>,
     clip_taken: Notify,
 }
@@ -211,6 +212,11 @@ impl Client {
     pub fn set_bitrate(&self, kbps: u32) {
         let kbps = kbps.clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS);
         self.shared.bitrate_kbps.send_replace(kbps);
+    }
+
+    /// Locks the host's screen.
+    pub fn lock_host(&self) {
+        self.shared.lock.notify_one();
     }
 
     pub fn clips(&self) -> Clips {
@@ -322,6 +328,7 @@ fn connect_from(
         input_waits: Notify::new(),
         bitrate_kbps: watch::Sender::new(0),
         wants_keyframe: watch::Sender::new(false),
+        lock: Notify::new(),
         clips,
         clip_taken: Notify::new(),
     });
@@ -560,6 +567,9 @@ impl Session {
         let mut ask_at = Instant::now();
         loop {
             tokio::select! {
+                () = self.shared.lock.notified() => {
+                    write(send, &ClientControl::LockHost).await?;
+                }
                 _ = bitrate.changed() => {
                     let bitrate_kbps = *bitrate.borrow_and_update();
                     if bitrate_kbps > 0 {
