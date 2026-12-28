@@ -16,6 +16,8 @@ pub const LAST_KEY: u8 = 0xE7;
 pub const MAX_HELD_KEYS: usize = 32;
 /// The most one scroll message moves, either way. One notch of a wheel is 120.
 pub const MAX_SCROLL: i16 = 120 * 100;
+/// The most one message moves the mouse in game mode, either way, in the mouse's own steps.
+pub const MAX_MOTION: i16 = 10_000;
 /// The limit until the client asks for another, in kilobits each second.
 pub const FIRST_LIMIT_KBPS: u32 = 15_000;
 /// The least video on a slow connection. With less, a picture of text takes too long to be of use.
@@ -84,6 +86,11 @@ pub enum Input {
         x: u16,
         y: u16,
     },
+    /// How far the mouse went, in its own steps, for game mode. Positive is right and down.
+    MouseMotion {
+        dx: i16,
+        dy: i16,
+    },
     Button {
         button: Button,
         down: bool,
@@ -110,6 +117,10 @@ impl Message for Input {
             Self::Scroll { x, y } => {
                 let range = -MAX_SCROLL..=MAX_SCROLL;
                 in_range(range.contains(x) && range.contains(y))
+            }
+            Self::MouseMotion { dx, dy } => {
+                let range = -MAX_MOTION..=MAX_MOTION;
+                in_range(range.contains(dx) && range.contains(dy))
             }
             Self::Heartbeat { keys, buttons } => {
                 // There are five buttons, so a longer list repeats one.
@@ -283,12 +294,13 @@ pub const INPUT_QUEUE: usize = 256;
 /// The client's input that has not been written to the stream yet, oldest first.
 ///
 /// A mouse move replaces a move that is last in line, so a slow link gets the newest place and no
-/// move ever passes a key, button, scroll or release-all.
+/// move ever passes a key, button, scroll or release-all. A motion is added to one that is last in
+/// line, for the same reasons.
 ///
 /// The queue only fills if the link has stalled. Then everything waiting is thrown away and a
 /// release-all goes first, so a release that was thrown away cannot leave anything stuck. The
-/// newest mouse place is kept, so later clicks land where they should, and the next heartbeat
-/// presses again whatever is still held.
+/// newest mouse place and the sum of the motions are kept, so later clicks land where they should,
+/// and the next heartbeat presses again whatever is still held.
 #[derive(Default)]
 pub struct InputQueue {
     waiting: VecDeque<Input>,
@@ -296,26 +308,61 @@ pub struct InputQueue {
 
 impl InputQueue {
     pub fn push(&mut self, input: Input) {
-        if matches!(input, Input::MouseMove { .. })
-            && let Some(last @ Input::MouseMove { .. }) = self.waiting.back_mut()
-        {
-            *last = input;
+        if self.merge(&input) {
             return;
         }
         if self.waiting.len() >= INPUT_QUEUE {
-            let place = self
-                .waiting
-                .iter()
-                .rfind(|waiting| matches!(waiting, Input::MouseMove { .. }))
-                .cloned();
-            self.waiting.clear();
-            self.waiting.push_back(Input::ReleaseAll);
-            // A newer move makes the kept one useless.
-            if !matches!(input, Input::MouseMove { .. }) {
-                self.waiting.extend(place);
+            self.shorten();
+            if self.merge(&input) {
+                return;
             }
         }
         self.waiting.push_back(input);
+    }
+
+    /// Whether the last in line could take it in.
+    fn merge(&mut self, input: &Input) -> bool {
+        match (self.waiting.back_mut(), input) {
+            (Some(last @ Input::MouseMove { .. }), Input::MouseMove { .. }) => {
+                *last = input.clone();
+                true
+            }
+            (Some(Input::MouseMotion { dx, dy }), Input::MouseMotion { dx: x, dy: y }) => {
+                let sum = (dx.saturating_add(*x), dy.saturating_add(*y));
+                let range = -MAX_MOTION..=MAX_MOTION;
+                // What is too much for one message begins another.
+                let fits = range.contains(&sum.0) && range.contains(&sum.1);
+                if fits {
+                    (*dx, *dy) = sum;
+                }
+                fits
+            }
+            _ => false,
+        }
+    }
+
+    /// Leaves a release-all, and where the mouse went.
+    fn shorten(&mut self) {
+        let (mut place, mut motion) = (None, (0i32, 0i32));
+        for input in self.waiting.drain(..) {
+            match input {
+                Input::MouseMove { .. } => (place, motion) = (Some(input), (0, 0)),
+                Input::MouseMotion { dx, dy } => {
+                    motion = (motion.0 + i32::from(dx), motion.1 + i32::from(dy));
+                }
+                _ => {}
+            }
+        }
+        self.waiting.push_back(Input::ReleaseAll);
+        self.waiting.extend(place);
+        if motion != (0, 0) {
+            let most = i32::from(MAX_MOTION);
+            let limited = |sum: i32| sum.clamp(-most, most) as i16;
+            self.waiting.push_back(Input::MouseMotion {
+                dx: limited(motion.0),
+                dy: limited(motion.1),
+            });
+        }
     }
 
     /// The next input to send.

@@ -81,6 +81,7 @@ impl<I: Injector> Replay<I> {
                 down: false,
             } => self.release(now, |held| held == Source::Button(button)),
             Input::MouseMove { x, y } => self.injector.inject(Event::MoveTo { x, y }),
+            Input::MouseMotion { dx, dy } => self.injector.inject(Event::MoveBy { dx, dy }),
             Input::Scroll { x, y } => {
                 let up = self.scroll(Event::ScrollUp(y), y);
                 up.and(self.scroll(Event::ScrollRight(x), x))

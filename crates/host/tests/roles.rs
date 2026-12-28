@@ -86,6 +86,7 @@ fn agent() {
             MainToAgent::Input(input) => {
                 let place = match input {
                     Input::MouseMove { x, .. } => format!("move {x}"),
+                    Input::MouseMotion { dx, .. } => format!("motion {dx}"),
                     Input::Scroll { x, .. } => format!("scroll {x}"),
                     Input::ReleaseAll => "release".into(),
                     Input::Heartbeat { .. } => continue,

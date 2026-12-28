@@ -61,6 +61,14 @@ pub fn input_for(event: Event) -> INPUT {
             dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
             ..Default::default()
         }),
+        // Windows applies this PC's pointer speed and acceleration to the cursor. Games that read
+        // the mouse itself get the numbers as they are.
+        Event::MoveBy { dx, dy } => mouse_input(MOUSEINPUT {
+            dx: dx.into(),
+            dy: dy.into(),
+            dwFlags: MOUSEEVENTF_MOVE,
+            ..Default::default()
+        }),
         Event::ScrollUp(amount) => scroll_input(MOUSEEVENTF_WHEEL, amount),
         Event::ScrollRight(amount) => scroll_input(MOUSEEVENTF_HWHEEL, amount),
     }

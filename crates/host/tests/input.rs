@@ -226,6 +226,20 @@ fn everything_is_released_a_second_after_the_last_heartbeat() {
 }
 
 #[test]
+fn motion_moves_by_as_much_between_clicks() {
+    let mut test = Test::new();
+    test.button(Button::Left, true);
+    let _ = test.send(Input::MouseMotion { dx: 5, dy: -6 });
+    test.button(Button::Left, false);
+    let left = Press::Button(Button::Left);
+    test.expect(&[
+        Event::Down(left),
+        Event::MoveBy { dx: 5, dy: -6 },
+        Event::Up(left),
+    ]);
+}
+
+#[test]
 fn release_all_disconnect_and_drop_leave_nothing_held() {
     for end in 0..3 {
         let mut test = Test::new();

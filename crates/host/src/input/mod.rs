@@ -31,6 +31,11 @@ pub enum Event {
         x: u16,
         y: u16,
     },
+    /// So far to the right and down, as if by a real mouse.
+    MoveBy {
+        dx: i16,
+        dy: i16,
+    },
     /// In 120ths of a notch. Positive is up, away from the user.
     ScrollUp(i16),
     /// In 120ths of a notch. Positive is right.

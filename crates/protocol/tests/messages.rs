@@ -26,6 +26,10 @@ fn release(usage: u8) -> Input {
     }
 }
 
+fn motion(dx: i16, dy: i16) -> Input {
+    Input::MouseMotion { dx, dy }
+}
+
 fn heartbeat(keys: usize, buttons: usize) -> Input {
     Input::Heartbeat {
         keys: vec![Key::Board(LAST_KEY); keys],
@@ -69,6 +73,7 @@ fn input() {
         });
     }
     round_trip(Input::MouseMove { x: 65535, y: 0 });
+    round_trip(motion(MAX_MOTION, -MAX_MOTION));
     round_trip(Input::Scroll {
         x: MAX_SCROLL,
         y: -MAX_SCROLL,
@@ -79,6 +84,8 @@ fn input() {
 
     out_of_range(key(Key::Board(FIRST_KEY - 1)));
     out_of_range(key(Key::Board(LAST_KEY + 1)));
+    out_of_range(motion(MAX_MOTION + 1, 0));
+    out_of_range(motion(0, i16::MIN));
     out_of_range(Input::Scroll {
         x: MAX_SCROLL + 1,
         y: 0,
@@ -170,6 +177,41 @@ fn cursor() {
 
 fn drain(queue: &mut InputQueue) -> Vec<Input> {
     std::iter::from_fn(|| queue.pop()).collect()
+}
+
+#[test]
+fn motion_is_added_up_and_stays_in_order() {
+    let click = |down| Input::Button {
+        button: Button::Left,
+        down,
+    };
+    let mut queue = InputQueue::default();
+    for input in [
+        motion(3, -1),
+        motion(4, -2),
+        click(true),
+        motion(-5, 0),
+        motion(-5, 9),
+        click(false),
+        // Too much for one message.
+        motion(MAX_MOTION, 0),
+        motion(2, 0),
+    ] {
+        queue.push(input);
+    }
+    let sent = drain(&mut queue);
+    let rest = [motion(MAX_MOTION, 0), motion(2, 0)];
+    let first = [motion(7, -3), click(true), motion(-10, 9), click(false)];
+    assert!(sent == [&first[..], &rest[..]].concat());
+
+    // Also when the link has stalled and the clicks are thrown away.
+    for _ in 0..INPUT_QUEUE / 2 {
+        queue.push(motion(1, -1));
+        queue.push(click(true));
+    }
+    queue.push(motion(1, -1));
+    let half = INPUT_QUEUE as i16 / 2;
+    assert!(drain(&mut queue) == [Input::ReleaseAll, motion(half + 1, -half - 1)]);
 }
 
 #[test]

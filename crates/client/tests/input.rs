@@ -77,7 +77,7 @@ impl Host {
                     self.buttons.retain(|held| buttons.contains(held));
                     self.keys = keys;
                 }
-                Input::MouseMove { .. } | Input::Scroll { .. } => {}
+                Input::MouseMove { .. } | Input::MouseMotion { .. } | Input::Scroll { .. } => {}
             }
         }
     }
