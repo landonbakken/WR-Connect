@@ -97,6 +97,7 @@ fn tell_main(
             HostEvent::Disconnected { .. } => NetworkToMain::Disconnected,
             HostEvent::Input(input) => NetworkToMain::Input(input),
             HostEvent::KeyframeRequest => NetworkToMain::KeyframeRequest,
+            HostEvent::LockHost => NetworkToMain::LockHost,
             HostEvent::Bitrate { kbps } => NetworkToMain::Bitrate { kbps },
             HostEvent::FrameSent { id } => NetworkToMain::FrameSent { id },
             HostEvent::Clip(clip) => NetworkToMain::Clip(clip),

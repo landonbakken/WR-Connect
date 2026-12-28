@@ -69,6 +69,8 @@ pub enum HostEvent {
     Input(Input),
     /// A client needs a keyframe. Requests that come too often are left out.
     KeyframeRequest,
+    /// The client wants the screen locked.
+    LockHost,
     /// How much video to send from now on, in kilobits each second: what the network carries, up
     /// to the client's limit. It begins with [`START_KBPS`](rate::START_KBPS).
     Bitrate {
@@ -675,6 +677,7 @@ impl Session<'_> {
                     self.shared.emit(HostEvent::KeyframeRequest).await;
                 }
                 ClientControl::KeyframeRequest => {}
+                ClientControl::LockHost => self.shared.emit(HostEvent::LockHost).await,
             }
         }
     }

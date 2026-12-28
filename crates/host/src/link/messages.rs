@@ -88,6 +88,8 @@ pub enum NetworkToMain {
     Input(Input),
     /// The client needs a keyframe.
     KeyframeRequest,
+    /// The client wants the screen locked.
+    LockHost,
     /// How much video the network carries, up to the client's limit. It starts at
     /// `wr_connect_net::START_KBPS`.
     Bitrate {
@@ -122,6 +124,7 @@ impl Message for NetworkToMain {
             | Self::Connected
             | Self::Disconnected
             | Self::KeyframeRequest
+            | Self::LockHost
             | Self::FrameSent { .. }
             | Self::ClipSent
             | Self::Check
@@ -206,6 +209,8 @@ pub enum MainToHelper {
     Clip(Clip),
     /// The client is gone.
     End,
+    /// Lock the signed-in user's screen.
+    Lock,
     /// Exit.
     Stop,
 }
@@ -219,7 +224,7 @@ impl Message for MainToHelper {
                 in_range([LOW_KBPS, FULL_KBPS].contains(kbps))
             }
             Self::Clip(clip) => clip.check(),
-            Self::ClipNext { .. } | Self::End | Self::Stop => Ok(()),
+            Self::ClipNext { .. } | Self::End | Self::Lock | Self::Stop => Ok(()),
         }
     }
 }

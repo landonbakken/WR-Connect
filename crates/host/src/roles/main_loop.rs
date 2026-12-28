@@ -364,6 +364,12 @@ impl MainLoop {
             NetworkToMain::KeyframeRequest => {
                 self.pass_to_agent(MainToAgent::Keyframe);
             }
+            // With nobody signed in there is no helper, and nothing to lock.
+            NetworkToMain::LockHost => {
+                if self.session.is_some() {
+                    self.tell_helper(MainToHelper::Lock);
+                }
+            }
             NetworkToMain::Bitrate { kbps } => {
                 self.pass_to_agent(MainToAgent::Bitrate { kbps });
                 if let Some(session) = &mut self.session {

@@ -31,6 +31,7 @@ fn name(action: &Action) -> String {
             MainToHelper::ClipNext { id } => format!("helper: clip {id}"),
             MainToHelper::Clip(_) => "helper: clip".into(),
             MainToHelper::End => "helper: end".into(),
+            MainToHelper::Lock => "helper: lock".into(),
             MainToHelper::Stop => "helper: stop".into(),
         },
         Action::ToNetwork(message) => match message {
