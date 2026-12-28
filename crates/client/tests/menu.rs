@@ -20,7 +20,7 @@ use sdl3::sys::events::{
 };
 use wr_connect_client::args::{self, Begin, Command};
 use wr_connect_client::attempt::{Attempt, Newest, Trouble, Waiting};
-use wr_connect_client::connect::{KEY_FILE, read_key, save_key};
+use wr_connect_client::connect::{KEY_FILE, connect, read_key, save_key};
 use wr_connect_client::menu::{Menu, Screen, TITLE, Wish, run, wait_for};
 use wr_connect_client::settings::{SETTINGS_FILE, Settings};
 use wr_connect_client::ui::Ui;
@@ -203,7 +203,8 @@ fn a_key_does_not_come_back(sdl: &Sdl) {
     assert_eq!(menu.key, "1234");
 }
 
-/// The host refuses the saved key and a typed one, and then the right one is pasted over some digits. The session is lost, and is begun again.
+/// The host refuses the saved key and a typed one, and then the right one is pasted over some digits.
+/// The session is lost, comes back by itself, and is then taken over.
 fn from_the_menu_to_a_session_and_back(sdl: &Sdl) {
     let folder = folder("menu");
     save_key(&folder.join(KEY_FILE), &old_key()).unwrap();
@@ -267,10 +268,22 @@ fn play_user(user: User, folder: &Path) {
     drop(events);
     thread::sleep(Duration::from_millis(1500));
     let (host, mut events) = Host::listen(address, key()).unwrap();
-    user.press(Keycode::Return, none);
     connected(&mut events);
     host.send_frame(frame(0, true, 0, &clip()[0]));
     thread::sleep(Duration::from_millis(500));
+
+    // Somebody takes over, and leaves. That was meant, so it does not come back.
+    let second = connect(&[address], &key(), Request::TakeOver).unwrap();
+    connected(&mut events);
+    drop(second);
+    let mut seconds = 0;
+    while seconds < 4 {
+        match events.wait().unwrap() {
+            HostEvent::Alive => seconds += 1,
+            HostEvent::Connected => panic!("it connected again"),
+            _ => {}
+        }
+    }
 }
 
 /// Finds an update at the given look, the first being 1, and remembers the words for the new client.
@@ -518,7 +531,8 @@ fn waiting_without_the_menu_can_be_closed(sdl: &Sdl) {
     let (host, _events) = play("0.0.1", ANY);
     let address = ("127.0.0.1".into(), host.address().port());
     let key = Arc::new(key());
-    let (attempt, thread) = Attempt::start(address, key, Request::Check, None, None, || true);
+    let (attempt, thread) =
+        Attempt::start(address, key, Request::Check, None, false, None, || true);
     let user = User(sdl.event().unwrap().event_sender());
     let script = thread::spawn(move || {
         thread::sleep(Duration::from_millis(1500));

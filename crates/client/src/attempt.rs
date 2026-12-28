@@ -1,5 +1,6 @@
 //! One try to connect, on a thread of its own. If the host is older than this client, it asks the
-//! host to update itself, and waits until both have the same version.
+//! host to update itself, and waits until both have the same version. After a lost connection it
+//! also tries again until the host is back.
 //!
 //! The rules are in [`follow`], which needs no clock and no network.
 
@@ -23,6 +24,12 @@ pub const ASK_EVERY: Duration = Duration::from_secs(3);
 /// After *Try again* a host up to 0.1.6 can still tell of the failure before it for so long. A
 /// version that fails again takes longer than this, because it is started several times.
 pub const OLD_NEWS: Duration = Duration::from_secs(30);
+/// After a lost connection the pause before a try begins at this, and doubles up to the other.
+pub const FIRST_PAUSE: Duration = Duration::from_millis(500);
+pub const LONGEST_PAUSE: Duration = Duration::from_secs(4);
+/// After a lost connection the host can take this computer's old one for another computer, for up to
+/// 10 seconds. Only after this long is it somebody else.
+pub const OWN_SEAT: Duration = Duration::from_secs(15);
 /// How often to look whether the user cancelled.
 const LOOK: Duration = Duration::from_millis(50);
 
@@ -49,7 +56,7 @@ impl From<NotConnected> for Trouble {
     }
 }
 
-/// What the user sees while the host is updated.
+/// What the user sees while the host is updated, or is reconnected to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Waiting {
     /// The host looks for the update, or installs it. With what it says about that.
@@ -58,6 +65,8 @@ pub enum Waiting {
     InUse,
     /// It does not answer, as while it starts again.
     Restarting,
+    /// The connection was lost, and there is none again yet.
+    Reconnecting,
 }
 
 impl Waiting {
@@ -70,6 +79,7 @@ impl Waiting {
                  host updates itself once nobody is connected."
             }
             Self::Restarting => "Waiting for the host to start again.",
+            Self::Reconnecting => "Connection lost. Reconnecting...",
         }
     }
 }
@@ -96,14 +106,22 @@ struct Older {
 }
 
 /// Connects, also after the host has updated itself. `first` is the first thing to ask of an older
-/// host.
+/// host. With `lost`, after a lost connection, a host that does not answer is tried again until the
+/// user cancels, and nothing is ever taken over.
 pub fn follow<O: Outside>(
     outside: &mut O,
     ours: Version,
     first: Request,
+    lost: bool,
 ) -> Result<O::Connected, Trouble> {
     let mut request = first;
     let mut older: Option<Older> = None;
+    let mut pause = FIRST_PAUSE;
+    let mut in_use_since = None;
+    if lost {
+        outside.show(Waiting::Reconnecting);
+        outside.pause(pause);
+    }
     loop {
         if outside.cancelled() {
             return Err(Trouble::Cancelled);
@@ -114,6 +132,9 @@ pub fn follow<O: Outside>(
             return Err(Trouble::Cancelled);
         }
         let now = outside.now();
+        if !matches!(result, Err(NotConnected::InUse)) {
+            in_use_since = None;
+        }
         let waiting = match result {
             Ok(connected) => return Ok(connected),
             Err(NotConnected::OtherVersion {
@@ -172,8 +193,14 @@ pub fn follow<O: Outside>(
                     older.waiting = Waiting::Restarting;
                     Waiting::Restarting
                 }
+                None if lost => Waiting::Reconnecting,
                 None => return Err(why.into()),
             },
+            Err(NotConnected::InUse)
+                if lost && now.saturating_sub(*in_use_since.get_or_insert(now)) < OWN_SEAT =>
+            {
+                Waiting::Reconnecting
+            }
             // Including a host that is in use and has the same version by now, and one that is newer.
             Err(why) => return Err(why.into()),
         };
@@ -185,8 +212,14 @@ pub fn follow<O: Outside>(
                 gave_up: false,
             });
         }
-        outside.show(waiting);
-        outside.pause(ASK_EVERY);
+        if waiting == Waiting::Reconnecting {
+            pause = (pause * 2).min(LONGEST_PAUSE);
+            outside.show(waiting);
+            outside.pause(pause);
+        } else {
+            outside.show(waiting);
+            outside.pause(ASK_EVERY);
+        }
     }
 }
 
@@ -203,7 +236,8 @@ fn too_long(older: &Older) -> String {
             "The host still has version {version}, because another computer is connected to it. It \
              updates itself once nobody is connected, so try again later."
         ),
-        Waiting::Restarting => format!(
+        // Never an older host's.
+        Waiting::Restarting | Waiting::Reconnecting => format!(
             "The host stopped answering while it updated itself from version {version}, and was \
              not back after {minutes} minutes. Try again in a few minutes."
         ),
@@ -314,6 +348,7 @@ impl Attempt {
         key: Arc<HostKey>,
         first: Request,
         newest: Option<Newest>,
+        lost: bool,
         before: Option<JoinHandle<()>>,
         wake: impl Fn() -> bool + Send + 'static,
     ) -> (Self, JoinHandle<()>) {
@@ -342,7 +377,7 @@ impl Attempt {
                 waiting,
                 wake,
             };
-            let result = follow(&mut real, VERSION, first);
+            let result = follow(&mut real, VERSION, first, lost);
             // If nobody wants it any more, this says goodbye to the host.
             if tell.send(result).is_ok() {
                 (real.wake)();
@@ -370,7 +405,7 @@ impl Attempt {
         }
     }
 
-    /// What it waits for, if the host is being updated.
+    /// What it waits for, if the host is being updated or reconnected to.
     pub fn waiting(&self) -> Option<Waiting> {
         let waiting = self.waiting.lock();
         waiting.unwrap_or_else(PoisonError::into_inner).clone()

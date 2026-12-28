@@ -2,6 +2,9 @@
 //! settings.
 //!
 //! The host and its key are saved only once the host has accepted the key.
+//!
+//! After a lost connection the window stays as it is, with the last picture dimmed, until there is
+//! a connection again or the user cancels.
 
 use std::ffi::OsString;
 use std::mem;
@@ -15,6 +18,7 @@ use egui::{
     Align, Button, Color32, CornerRadius, FontId, Id, Key, Layout, RichText, TextEdit, Vec2,
 };
 use sdl3::Sdl;
+use sdl3::event::Event;
 use wr_connect_net::{Connected, NotConnected};
 use wr_connect_protocol::handshake::{HostKey, Request};
 use wr_connect_update::Version;
@@ -60,6 +64,8 @@ pub enum Screen {
     /// The boxes for the host and its key.
     Host,
     Connecting,
+    /// Over the last picture of a lost connection.
+    Reconnecting,
     /// `wrong_key` if another key could help.
     Failed {
         why: String,
@@ -116,6 +122,11 @@ pub struct Menu {
     pub newest: Option<Newest>,
     /// Why this client was not updated just before connecting, for when the host is newer.
     not_updated: Option<String>,
+    /// The host of a lost connection is back with this newer version.
+    newer: Option<Version>,
+    /// The words that start this client again, if it was started to connect. Then the menu only
+    /// shows what concerns that connection.
+    command_line: Option<Vec<OsString>>,
     /// The attempt before may still be connected for a moment, so the next one waits for it.
     thread: Option<JoinHandle<()>>,
     /// A box was emptied, and egui must not bring back what was in it.
@@ -144,11 +155,40 @@ impl Menu {
             host_failed: false,
             newest: None,
             not_updated: None,
+            newer: None,
+            command_line: None,
             thread: None,
             forget: false,
             entered: true,
         };
         menu.go_home();
+        menu
+    }
+
+    /// For a connection from the command line, which saves nothing. `words` are what started it.
+    pub fn for_command_line(
+        (host, port): (String, u16),
+        key: Arc<HostKey>,
+        words: &[OsString],
+        newest: Option<Newest>,
+        not_updated: Option<&str>,
+    ) -> Self {
+        let mut menu = Self::new(None);
+        menu.newest = newest;
+        menu.not_updated = not_updated.map(str::to_owned);
+        // A host that somebody else uses by now is not taken over without asking. The other word may
+        // be there from the last update, and goes only once.
+        let kept = words
+            .iter()
+            .filter(|word| *word != "--take-over" && *word != UPDATED_WORD);
+        let words = std::iter::once(UPDATED_WORD.into()).chain(kept.cloned());
+        menu.command_line = Some(words.collect());
+        menu.target = Some(Target {
+            host: host.clone(),
+            address: (host, port),
+            key,
+            new_key: false,
+        });
         menu
     }
 
@@ -184,7 +224,7 @@ impl Menu {
         match wish {
             Wish::Connect => {
                 if self.aim() {
-                    self.connect(Request::Check, wake);
+                    self.connect(Request::Check, false, wake);
                 }
             }
             Wish::Again => {
@@ -192,9 +232,9 @@ impl Menu {
                     true => Request::Retry,
                     false => Request::Check,
                 };
-                self.connect(request, wake);
+                self.connect(request, false, wake);
             }
-            Wish::TakeOver => self.connect(Request::TakeOver, wake),
+            Wish::TakeOver => self.connect(Request::TakeOver, false, wake),
             Wish::ChangeHost => {
                 self.changing = true;
                 self.key.clear();
@@ -243,6 +283,9 @@ impl Menu {
     /// The words that make a new client go on to the target. Never the key: other programs can see
     /// them.
     pub fn words(&self) -> Vec<OsString> {
+        if let Some(words) = &self.command_line {
+            return words.clone();
+        }
         let mut words = vec![UPDATED_WORD.into()];
         if let Some(target) = &self.target {
             let word = match target.new_key {
@@ -289,8 +332,13 @@ impl Menu {
         })
     }
 
-    /// `first` is what to ask of a host that is older.
-    fn connect(&mut self, first: Request, wake: impl Fn() -> bool + Send + 'static) {
+    /// The connection to the target was lost.
+    pub fn reconnect(&mut self, wake: impl Fn() -> bool + Send + 'static) {
+        self.connect(Request::Check, true, wake);
+    }
+
+    /// `first` is what to ask of a host that is older, and `lost` is as in [`Attempt::start`].
+    fn connect(&mut self, first: Request, lost: bool, wake: impl Fn() -> bool + Send + 'static) {
         let Some(target) = &self.target else {
             return self.go_home();
         };
@@ -298,12 +346,16 @@ impl Menu {
         // Dropping the last one also cancels it, if it still runs.
         self.attempt = None;
         let before = self.thread.take();
-        let (attempt, thread) = Attempt::start(address, key, first, self.newest, before, wake);
+        let newest = self.newest;
+        let (attempt, thread) = Attempt::start(address, key, first, newest, lost, before, wake);
         self.attempt = Some(attempt);
         self.thread = Some(thread);
         self.waiting = None;
         self.host_failed = false;
-        self.go(Screen::Connecting);
+        self.go(match lost {
+            true => Screen::Reconnecting,
+            false => Screen::Connecting,
+        });
     }
 
     /// The program ends. A connection that is just being made is closed, or the host would think for a
@@ -344,7 +396,10 @@ impl Menu {
                 self.host_failed = gave_up;
                 (why, false)
             }
-            Err(Trouble::NotConnected(NotConnected::OtherVersion { host, .. })) => {
+            Err(Trouble::NotConnected(NotConnected::OtherVersion { host, answer })) => {
+                if answer.is_none() && matches!(self.screen, Screen::Reconnecting) {
+                    self.newer = Some(host);
+                }
                 (too_old(host, self.not_updated.as_deref()), false)
             }
             Err(Trouble::NotConnected(why)) => {
@@ -385,6 +440,9 @@ impl Menu {
                 }
             });
         }
+        if matches!(self.screen, Screen::Reconnecting) {
+            return reconnecting(ui, self.waiting.as_ref()).then_some(Wish::Back);
+        }
         let mut wish = None;
         let margin = egui::Frame::central_panel(ui.style()).inner_margin(28);
         egui::CentralPanel::default().frame(margin).show(ui, |ui| {
@@ -393,6 +451,8 @@ impl Menu {
                     Screen::Ready => self.ready(ui),
                     Screen::Host => self.boxes(ui),
                     Screen::Connecting => self.connecting(ui),
+                    // Drawn above.
+                    Screen::Reconnecting => None,
                     Screen::Failed { why, wrong_key } => failed(ui, why, *wrong_key, self.entered),
                     Screen::InUse => in_use(ui),
                     Screen::Settings => self.change_settings(ui),
@@ -627,6 +687,38 @@ fn updating_host(ui: &mut egui::Ui, waiting: &Waiting) -> bool {
     cancel
 }
 
+/// A box in the middle of the dimmed picture. True if the user cancels, which only the mouse can do:
+/// keys that were meant for the host must not.
+fn reconnecting(ui: &mut egui::Ui, waiting: Option<&Waiting>) -> bool {
+    let mut cancel = false;
+    egui::CentralPanel::default()
+        .frame(egui::Frame::NONE)
+        .show(ui, |ui| {
+            ui.add_space((ui.available_height() / 2.0 - 70.0).max(0.0));
+            let width = (ui.available_width() - 60.0).min(400.0);
+            ui.horizontal(|ui| {
+                // The margins of the box are 20 wide.
+                ui.add_space((ui.available_width() - width - 40.0).max(0.0) / 2.0);
+                egui::Frame::popup(ui.style())
+                    .inner_margin(20)
+                    .show(ui, |ui| {
+                        ui.set_width(width);
+                        ui.vertical_centered(|ui| match waiting {
+                            Some(waiting) if *waiting != Waiting::Reconnecting => {
+                                cancel = updating_host(ui, waiting);
+                            }
+                            _ => {
+                                ui.label(Waiting::Reconnecting.in_words());
+                                ui.add_space(14.0);
+                                cancel = ui.button("Cancel").clicked();
+                            }
+                        });
+                    });
+            });
+        });
+    cancel
+}
+
 /// Waits for an attempt that was not begun in the menu, and shows the window only if the host has to
 /// update itself first.
 pub fn wait_for(
@@ -781,19 +873,17 @@ pub fn run(
             begin,
             &mut updated,
         )?;
-        let Some(connected) = chosen else {
+        let Some((connected, same_window)) = chosen else {
             return Ok(());
         };
         // In case that was faster than drawing.
         update::report(updates.as_ref());
         let saved = menu.remember().inspect_err(|why| eprintln!("{why}"));
         let file = menu.file(SETTINGS_FILE);
-        let mut immersive = menu.settings.immersive;
-        let options = Options {
+        let mut options = Options {
             view_only: false,
             settings: menu.settings.clone(),
             immersive_changed: &mut |on| {
-                immersive = on;
                 if let Some(file) = &file
                     && let Err(why) = Settings::save_immersive(file, on)
                 {
@@ -805,11 +895,18 @@ pub fn run(
             overlay: false,
             notice: saved.map_err(|_| NOT_SAVED).and(updated).err(),
         };
-        window.show(TITLE, SESSION_SIZE);
-        let end = session::run(sdl, &mut window, connected, options);
-        menu.settings.immersive = immersive;
+        if !same_window {
+            window.show(TITLE, SESSION_SIZE);
+        }
+        let end = session::run(sdl, &mut window, connected, &mut options);
+        menu.settings.immersive = options.settings.immersive;
         let why = match end {
             Ok(End::Closed) => return Ok(()),
+            Ok(End::Lost(why)) => {
+                eprintln!("The connection to the host ended. {why}");
+                menu.reconnect(window.waker());
+                continue;
+            }
             Ok(end) => end.in_words().unwrap_or_default(),
             Err(why) => why,
         };
@@ -820,19 +917,49 @@ pub fn run(
     }
 }
 
+/// After a lost connection from the command line, see [`Menu::for_command_line`]. `None` if the user
+/// cancelled or closed the window, or the client is being updated. An error is why there will be no
+/// connection.
+pub fn reconnect(
+    window: &mut Window,
+    menu: &mut Menu,
+    updates: Option<&Arc<dyn Updates>>,
+) -> Result<Option<Connected>, String> {
+    menu.reconnect(window.waker());
+    let chosen = choose(window, menu, updates, Begin::Updated, &mut Ok(()))?;
+    Ok(chosen.map(|(connected, same_window)| {
+        if !same_window {
+            window.show(TITLE, SESSION_SIZE);
+        }
+        connected
+    }))
+}
+
+/// Makes the window as large as the menu, and visible.
+fn show_menu(window: &mut Window) {
+    let units = window.units_per_point();
+    let size = ((SIZE.0 * units) as u32, (SIZE.1 * units) as u32);
+    window.show(TITLE, size);
+}
+
 /// Shows the menu until there is a connection, or `None` if the user closed the window. Everything
 /// that egui remembers of what was typed goes with it. `updated` becomes an error if the client could
-/// not be updated before connecting.
+/// not be updated before connecting. With the connection comes whether the window is still as the
+/// lost session left it.
 fn choose(
     window: &mut Window,
     menu: &mut Menu,
     updates: Option<&Arc<dyn Updates>>,
     begin: Begin,
     updated: &mut Result<(), &'static str>,
-) -> Result<Option<Connected>, String> {
-    let units = window.units_per_point();
-    let size = ((SIZE.0 * units) as u32, (SIZE.1 * units) as u32);
-    window.show(TITLE, size);
+) -> Result<Option<(Connected, bool)>, String> {
+    let mut dimmed = matches!(menu.screen, Screen::Reconnecting);
+    if dimmed {
+        // Only the title would be wrong.
+        let _ = window.sdl_window().set_title("WR-Connect - reconnecting");
+    } else {
+        show_menu(window);
+    }
     let mut ui = Ui::new(window);
     // A key that is typed again must not be lost once more to an update that keeps failing.
     let mut look = !matches!(begin, Begin::AskKey(_));
@@ -852,7 +979,7 @@ fn choose(
         Begin::Connect(host) => {
             menu.resume(host, false);
             if menu.aim() {
-                menu.connect(Request::Check, window.waker());
+                menu.connect(Request::Check, false, window.waker());
             }
         }
         Begin::AskKey(host) => menu.resume(host, true),
@@ -860,17 +987,53 @@ fn choose(
     let mut drawn = false;
     loop {
         // What the user did before goes first, so that cancelling and closing always win.
-        if !window.has_events()
-            && !ui.has_events()
-            && let Some(connected) = menu.connected()
-        {
-            return Ok(Some(connected));
+        if !window.has_events() && !ui.has_events() {
+            if let Some(connected) = menu.connected() {
+                return Ok(Some((connected, dimmed)));
+            }
+            // The host of a lost connection came back newer: this client follows it.
+            if let Some(host) = menu.newer.take()
+                && let Some(updates) = updates
+            {
+                let words = menu.words();
+                match update::run(window, &mut ui, updates, &words)? {
+                    Next::GoOn(trouble) => {
+                        let trouble = trouble.map(|it| it.to_string());
+                        menu.go(Screen::Failed {
+                            why: too_old(host, trouble.as_deref()),
+                            wrong_key: false,
+                        });
+                    }
+                    Next::End => {
+                        window.let_go();
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        if menu.command_line.is_some() {
+            match &menu.screen {
+                Screen::Failed { why, .. } => return Err(why.clone()),
+                // Cancelled.
+                Screen::Ready | Screen::Host => {
+                    window.let_go();
+                    menu.hang_up();
+                    return Ok(None);
+                }
+                _ => {}
+            }
+        }
+        if dimmed && !matches!(menu.screen, Screen::Reconnecting) {
+            dimmed = false;
+            window.clear()?;
+            show_menu(window);
+            // The window dropped what it drew for the old one, such as the letters.
+            ui = Ui::new(window);
         }
         if menu.entered {
             ui.redraw();
         }
-        let rest = ui.rest();
-        if rest.is_zero() {
+        if ui.rest().is_zero() {
             let mut wish = None;
             ui.draw(window, |ui| wish = menu.show(ui).or(wish))?;
             if !mem::replace(&mut drawn, true) {
@@ -902,13 +1065,23 @@ fn choose(
             } else if let Some(wish) = wish {
                 menu.grant(wish, window.waker());
             }
-        } else if let Some(event) = window.wait(rest)? {
+        }
+        // Also after drawing: a large window can take longer to draw than the pause between two
+        // pictures, and events must not wait for that to end.
+        if let Some(event) = window.wait(ui.rest())? {
             if closes(&event) {
                 window.let_go();
                 menu.hang_up();
                 return Ok(None);
             }
-            ui.event(&event, window);
+            // What is typed at the dimmed picture was meant for the host.
+            let typed = matches!(
+                event,
+                Event::KeyDown { .. } | Event::KeyUp { .. } | Event::TextInput { .. }
+            );
+            if !(dimmed && typed) {
+                ui.event(&event, window);
+            }
         }
     }
 }

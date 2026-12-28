@@ -3,7 +3,9 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
-use wr_connect_client::attempt::{ASK_EVERY, GIVE_UP, OLD_NEWS, Outside, Trouble, Waiting, follow};
+use wr_connect_client::attempt::{
+    ASK_EVERY, GIVE_UP, LONGEST_PAUSE, OLD_NEWS, OWN_SEAT, Outside, Trouble, Waiting, follow,
+};
 use wr_connect_net::NotConnected;
 use wr_connect_protocol::handshake::{Answer, Refused, Request, Status};
 use wr_connect_update::Version;
@@ -33,7 +35,7 @@ impl Host {
     }
 
     fn follow(&mut self, first: Request) -> Result<&'static str, Trouble> {
-        follow(self, version("0.2.0"), first)
+        follow(self, version("0.2.0"), first, false)
     }
 }
 
@@ -225,4 +227,35 @@ fn everything_else_ends_it() {
     }
     let result = Host::new([away()]).follow(Request::Check);
     assert!(matches!(result, Err(Trouble::NotConnected(_))));
+}
+
+#[test]
+fn after_a_lost_connection_it_tries_until_the_host_is_back_and_takes_nothing_over() {
+    let back = |host: &mut Host| follow(host, version("0.2.0"), Request::Check, true);
+    let refused = NotConnected::Refused(Refused::WrongKey);
+    // Longer than it takes to give up on an update.
+    let mut replies = vec![away(); 100];
+    replies.extend([Err(NotConnected::InUse), Ok("connected")]);
+    let mut host = Host::new(replies);
+    assert_eq!(back(&mut host), Ok("connected"));
+    assert!(host.now > GIVE_UP);
+    assert_eq!(host.shown, [Waiting::Reconnecting]);
+    assert!(host.asked.iter().all(|request| *request == Request::Check));
+
+    // Somebody else, who stays.
+    let mut host = Host::new([away(), Err(NotConnected::InUse)]);
+    assert_eq!(back(&mut host), Err(NotConnected::InUse.into()));
+    assert!(host.now >= OWN_SEAT);
+    assert!(!host.asked.contains(&Request::TakeOver));
+
+    // An end that was meant is one at once.
+    let mut host = Host::new([Err(refused.clone())]);
+    assert_eq!(back(&mut host), Err(Trouble::NotConnected(refused)));
+    assert_eq!(host.asked.len(), 1);
+
+    let mut host = Host::new([away()]);
+    host.cancel_at = Duration::from_secs(60);
+    assert_eq!(back(&mut host), Err(Trouble::Cancelled));
+    // Not much longer than the longest pause between tries.
+    assert!(host.now <= host.cancel_at + LONGEST_PAUSE);
 }

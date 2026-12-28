@@ -7,6 +7,7 @@ use std::thread;
 use std::time::Duration;
 
 use wr_connect_net::{Host, HostEvent};
+use wr_connect_protocol::handshake::HostKey;
 
 mod common;
 use common::{ANY, clip, frame, key};
@@ -47,8 +48,9 @@ fn exit_codes_and_what_is_printed() {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     }
     let (host, mut events) = Host::listen(ANY, key()).unwrap();
-    let address = host.address().to_string();
-    // Shows one picture, then stops.
+    let at = host.address();
+    let address = at.to_string();
+    // Shows one picture, stops, and comes back with another key.
     let host = thread::spawn(move || {
         while let Some(event) = events.wait() {
             match event {
@@ -58,6 +60,8 @@ fn exit_codes_and_what_is_printed() {
             }
         }
         thread::sleep(Duration::from_millis(500));
+        drop((host, events));
+        Host::listen(at, HostKey::from_random([8; 32])).unwrap()
     });
     let key_file = path.to_str().unwrap();
     // The host is newer, and this program was not installed. An older host is not tried here,
@@ -69,13 +73,15 @@ fn exit_codes_and_what_is_printed() {
     assert!(why.contains("newer version 99.0.0"), "{why}");
     assert!(why.contains("does not update itself"), "{why}");
     let lost = run(&[&address, "--key", key_file, "--stats", "--view-only"]);
-    host.join().unwrap();
+    let _other = host.join().unwrap();
     let left = fs::read_to_string(&path);
     fs::remove_file(&path).unwrap();
     assert!(left.unwrap() == key().to_text());
 
     let text = text(&lost);
-    assert_eq!(lost.status.code(), Some(3), "{text}");
+    // It connected again by itself, until the host refused the key.
+    assert_eq!(lost.status.code(), Some(1), "{text}");
+    assert!(text.contains("Reconnecting..."), "{text}");
     assert!(text.contains("pictures a second"), "{text}");
     assert!(text.contains("The connection to the host ended."), "{text}");
     assert!(!text.contains(&address) && !text.contains(&key().to_text()[..8]));

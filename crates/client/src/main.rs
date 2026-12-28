@@ -12,7 +12,7 @@ use sdl3::messagebox::{MessageBoxFlag, show_simple_message_box};
 use wr_connect_client::args::{self, Begin, Command, HELP, Wanted};
 use wr_connect_client::attempt::{Attempt, Trouble, too_old};
 use wr_connect_client::connect::{default_key_file, explain, read_key, user_folder};
-use wr_connect_client::menu::{self, TITLE};
+use wr_connect_client::menu::{self, Menu, TITLE};
 use wr_connect_client::session::{self, End, Options, SESSION_SIZE};
 use wr_connect_client::settings::{SETTINGS_FILE, Settings};
 use wr_connect_client::stats::Report;
@@ -65,7 +65,12 @@ fn main() -> ExitCode {
         }
     }
     update::report(updates.as_ref());
-    let (text, code) = match run(wanted, notice, not_updated.as_deref()) {
+    let again = Again {
+        words: &words,
+        updates: updates.as_ref(),
+        not_updated: not_updated.as_deref(),
+    };
+    let (text, code) = match run(wanted, notice, again) {
         Ok(end) => (
             end.in_words(),
             match end {
@@ -146,12 +151,15 @@ fn start_sdl() -> Result<Sdl, String> {
     sdl3::init().map_err(|e| format!("Could not start the display: {e}"))
 }
 
-/// `not_updated` is why this client is not the newest one, if that is known.
-fn run(
-    wanted: Wanted,
-    notice: Option<&'static str>,
-    not_updated: Option<&str>,
-) -> Result<End, String> {
+/// What connecting again after a lost connection needs.
+struct Again<'a> {
+    words: &'a [OsString],
+    updates: Option<&'a Arc<dyn Updates>>,
+    /// Why this client is not the newest one, if that is known.
+    not_updated: Option<&'a str>,
+}
+
+fn run(wanted: Wanted, notice: Option<&'static str>, again: Again) -> Result<End, String> {
     let key = read_key(&match wanted.key_file {
         Some(file) => file,
         None => default_key_file()?,
@@ -162,13 +170,21 @@ fn run(
         false => Request::Check,
     };
     let host = (wanted.host, wanted.port);
-    let (attempt, _) = Attempt::start(host, key.into(), first, NEWEST, None, || true);
-    let connected = match menu::wait_for(start_sdl, &attempt)? {
+    let key = Arc::new(key);
+    let mut menu = Menu::for_command_line(
+        host.clone(),
+        key.clone(),
+        again.words,
+        NEWEST,
+        again.not_updated,
+    );
+    let (attempt, _) = Attempt::start(host, key, first, NEWEST, false, None, || true);
+    let mut connected = match menu::wait_for(start_sdl, &attempt)? {
         Ok(connected) => connected,
         Err(Trouble::Cancelled) => return Ok(End::Closed),
         Err(Trouble::HostUpdate { why, .. }) => return Err(why),
         Err(Trouble::NotConnected(NotConnected::OtherVersion { host, .. })) => {
-            return Err(too_old(host, not_updated));
+            return Err(too_old(host, again.not_updated));
         }
         Err(Trouble::NotConnected(why)) => return Err(explain(&why)),
     };
@@ -185,7 +201,7 @@ fn run(
             eprintln!("{why}");
         }
     };
-    let options = Options {
+    let mut options = Options {
         view_only: wanted.view_only,
         settings,
         immersive_changed: &mut remember,
@@ -195,5 +211,17 @@ fn run(
         notice,
     };
     let mut window = Window::open(&sdl, TITLE, SESSION_SIZE)?;
-    session::run(&sdl, &mut window, connected, options)
+    loop {
+        let end = session::run(&sdl, &mut window, connected, &mut options)?;
+        if !matches!(end, End::Lost(_)) {
+            return Ok(end);
+        }
+        eprintln!("{}", end.in_words().unwrap_or_default());
+        eprintln!("Reconnecting... Close the window to stop.");
+        connected = match menu::reconnect(&mut window, &mut menu, again.updates)? {
+            Some(connected) => connected,
+            None => return Ok(End::Closed),
+        };
+        eprintln!("Connected again.");
+    }
 }

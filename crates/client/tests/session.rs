@@ -1,6 +1,7 @@
 //! Whole sessions over 127.0.0.1, with a real host connection, video of generated pictures, and
 //! SDL's dummy video driver. Events go in SDL's own queue, so no real input is made or read.
 
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -9,8 +10,10 @@ use sdl3::Sdl;
 use sdl3::event::{Event, EventSender, WindowEvent};
 use sdl3::keyboard::{Keycode, Mod, Scancode};
 use sdl3::mouse::{MouseButton, MouseState};
+use sdl3::pixels::PixelFormat;
 use sdl3::sys::mouse::SDL_CursorVisible;
 use wr_connect_client::connect::connect;
+use wr_connect_client::menu::{self, Menu};
 use wr_connect_client::session::{End, Options, SESSION_SIZE, run};
 use wr_connect_client::settings::Settings;
 use wr_connect_client::stats::Report;
@@ -173,7 +176,7 @@ fn session(on: &mut On, view_only: bool, script: impl FnOnce(Player) + Send + 's
             thread::sleep(Duration::from_millis(400));
         }
     };
-    let options = Options {
+    let mut options = Options {
         view_only,
         settings: Settings {
             immersive: false,
@@ -185,8 +188,8 @@ fn session(on: &mut On, view_only: bool, script: impl FnOnce(Player) + Send + 's
         overlay: false,
         notice: None,
     };
-    let end = run(sdl, window, connected, options).unwrap();
-    // Nothing of the host stays in the window.
+    let end = run(sdl, window, connected, &mut options).unwrap();
+    // Nothing of the host takes input, and only a lost picture stays.
     // SAFETY: it only reads SDL's state, on its thread.
     assert!(unsafe { SDL_CursorVisible() } && window.letterbox().is_none());
     script.join().unwrap();
@@ -490,6 +493,164 @@ fn the_host_stops(on: &mut On) {
     assert!(outcome.hidden);
 }
 
+/// Lost in immersive mode with a key and a button held, then back, then lost and cancelled. The
+/// window is the one of a connection from the command line.
+fn a_lost_connection(on: &mut On) {
+    let On { sdl, window } = on;
+    window.show("Test", SESSION_SIZE);
+    while window.has_events() {
+        window.wait(Duration::ZERO).unwrap();
+    }
+    let (host, events) = Host::listen(ANY, key()).unwrap();
+    let address = host.address();
+    let (tell, shown) = mpsc::channel();
+    let user = sdl.event().unwrap().event_sender();
+    let player = Player {
+        host,
+        events,
+        window: sdl.event().unwrap().event_sender(),
+        shown,
+        clip: clip(),
+        next: 0,
+        stall: mpsc::channel().0,
+    };
+    let (cancelled, at_cancel) = mpsc::channel();
+    let (dimmed, at_dimmed) = mpsc::channel();
+    let script = thread::spawn(move || {
+        let mut player = player;
+        player.wait(|event| matches!(event, HostEvent::Connected).then_some(()));
+        player.play(0..1);
+        player.wait_shown(1);
+        player.push(key_event(Scancode::I, Mod::LCTRLMOD | Mod::LSHIFTMOD, true));
+        player.expect(Input::ReleaseAll);
+        player.push(press(Scancode::A));
+        player.push(click(640.0, 360.0));
+        player.expect(down(A));
+
+        // The host goes away, and somebody types and clicks at the dimmed picture.
+        let (spare, events) = Host::listen(ANY, key()).unwrap();
+        drop(std::mem::replace(&mut player.host, spare));
+        player.events = events;
+        at_dimmed.recv().unwrap();
+        for scancode in [Scancode::B, Scancode::Escape, Scancode::Return] {
+            player.push(press(scancode));
+        }
+        player.push(click(0.0, 0.0));
+        thread::sleep(Duration::from_millis(500));
+        (player.host, player.events) = Host::listen(address, key()).unwrap();
+        player.wait(|event| matches!(event, HostEvent::Connected).then_some(()));
+        (player.next, player.clip) = (0, clip());
+        player.play(0..1);
+        // Still held, so it repeats. Heartbeats name nothing.
+        player.wait_shown(2);
+        let mut held = press(Scancode::A);
+        if let Event::KeyDown { repeat, .. } = &mut held {
+            *repeat = true;
+        }
+        player.push(held);
+        player.wait(|event| match event {
+            HostEvent::Input(Input::Heartbeat { keys, buttons }) => {
+                assert!(keys.is_empty() && buttons.is_empty());
+                Some(())
+            }
+            HostEvent::Input(input) => {
+                assert!(input == Input::ReleaseAll, "old input arrived");
+                None
+            }
+            _ => None,
+        });
+        player.push(press(Scancode::B));
+        let next = player.wait(|event| match event {
+            HostEvent::Input(Input::Heartbeat { .. } | Input::ReleaseAll) => None,
+            HostEvent::Input(input) => Some(input),
+            _ => None,
+        });
+        assert!(next == down(B), "old input arrived");
+
+        // Gone for good. Cancel is in the middle of the window.
+        drop(player);
+        let (width, height): (u32, u32) = at_dimmed.recv().unwrap();
+        thread::sleep(Duration::from_millis(1000));
+        for y in (height / 2 - 30..height / 2 + 70).step_by(10) {
+            let at = (width as f32 / 2.0, y as f32);
+            let release = Event::MouseButtonUp {
+                timestamp: 0,
+                window_id: 0,
+                which: 0,
+                mouse_btn: MouseButton::Left,
+                clicks: 1,
+                x: at.0,
+                y: at.1,
+            };
+            for event in [mouse_move(at.0, at.1), click(at.0, at.1), release] {
+                user.push_event(event).unwrap();
+                thread::sleep(Duration::from_millis(30));
+            }
+        }
+        // Ends the test if Cancel did not.
+        if at_cancel.recv_timeout(Duration::from_secs(5)).is_err() {
+            user.push_event(QUIT).unwrap();
+            panic!("Cancel did nothing");
+        }
+    });
+
+    let mut connected = connect(&[address], &key(), Request::Check).unwrap();
+    let mut menu = Menu::for_command_line(
+        ("127.0.0.1".into(), address.port()),
+        Arc::new(key()),
+        &[],
+        None,
+        None,
+    );
+    let mut total = 0;
+    let mut report = |report: Report| {
+        total += report.shown;
+        // The script may be done already.
+        let _ = tell.send(total);
+    };
+    let mut immersive = false;
+    let mut options = Options {
+        view_only: false,
+        settings: Settings {
+            immersive: false,
+            ..Settings::default()
+        },
+        immersive_changed: &mut |on| immersive = on,
+        stats: Some((Duration::from_millis(20), &mut report)),
+        hardware_decoding: false,
+        overlay: false,
+        notice: None,
+    };
+    for round in 0..2 {
+        let end = run(sdl, window, connected, &mut options).unwrap();
+        assert!(matches!(end, End::Lost(_)));
+        assert!(options.settings.immersive);
+        // The last picture stays in the window, which keeps nothing of this computer's.
+        assert!(!window.sdl_window().keyboard_grab() && !window.sdl_window().mouse_grab());
+        assert!(window.letterbox().is_none());
+        let picture = window.read_back().unwrap();
+        let picture = picture.convert_format(PixelFormat::RGBA32).unwrap();
+        assert!(picture.with_lock(|bytes| bytes.chunks(4).any(|pixel| pixel[..3] != [0; 3])));
+        if round == 0 {
+            // Still as large as in immersive mode.
+            let size = window.sdl_window().size();
+            dimmed.send(size).unwrap();
+            connected = menu::reconnect(window, &mut menu, None)
+                .unwrap()
+                .expect("it gave up");
+            assert_eq!(window.sdl_window().size(), size);
+        } else {
+            dimmed.send(window.sdl_window().size()).unwrap();
+            break;
+        }
+    }
+    assert!(menu::reconnect(window, &mut menu, None).unwrap().is_none());
+    cancelled.send(()).unwrap();
+    script.join().unwrap();
+    assert!(immersive);
+    window.clear().unwrap();
+}
+
 // One test, because SDL must stay on the thread that started it.
 #[test]
 fn sessions() {
@@ -507,4 +668,5 @@ fn sessions() {
     view_only(on);
     taken_over(on);
     the_host_stops(on);
+    a_lost_connection(on);
 }

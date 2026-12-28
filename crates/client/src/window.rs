@@ -341,6 +341,8 @@ pub struct Window {
     /// The event that says a picture is waiting.
     wake: u32,
     shown: u64,
+    /// The picture is the last one of a lost connection. It is dimmed, and no input goes by it.
+    stale: bool,
     immersive: bool,
     /// Only while immersive mode is on and the window has the keyboard.
     #[cfg(windows)]
@@ -388,6 +390,7 @@ impl Window {
             held: OwnedPicture::default(),
             wake,
             shown: 0,
+            stale: false,
             immersive: false,
             #[cfg(windows)]
             media_keys: None,
@@ -416,14 +419,25 @@ impl Window {
     /// Clears away everything that was shown, also the host's cursor. Returns the end that the
     /// pictures of a session are sent to, which may go to another thread.
     pub fn clear(&mut self) -> Result<PictureSender, String> {
+        self.stale = false;
+        self.begin()
+    }
+
+    /// The same for the next session, but a dimmed picture stays until its first one, and what was
+    /// typed or clicked at it is dropped.
+    pub fn begin(&mut self) -> Result<PictureSender, String> {
+        if self.stale {
+            self.drop_input();
+        } else {
+            self.held = OwnedPicture::default();
+            self.texture = None;
+        }
         let (pictures_in, pictures) = slot(self.waker());
         let (cursor_in, cursors) = cursor::slot(self.waker());
         let at = self.pointer.at;
         self.pointer = Pointer::new(cursors, cursor_in);
         self.pointer.at = at;
         self.pictures = pictures;
-        self.held = OwnedPicture::default();
-        self.texture = None;
         self.shown = 0;
         self.message = None;
         self.overlay.clear();
@@ -432,6 +446,29 @@ impl Window {
         self.draw()?;
         self.canvas.present();
         Ok(pictures_in)
+    }
+
+    /// For a lost connection: keeps the window and dims the last picture, and gives the mouse, the
+    /// keyboard and the system's shortcuts back at once.
+    pub fn dim(&mut self) -> Result<(), String> {
+        self.immersive = false;
+        sdl3::hint::set("SDL_WINDOWS_CLOSE_ON_ALT_F4", "1");
+        self.grab(false);
+        self.stale = true;
+        // Nothing that is still on its way from the old connection is shown.
+        drop(self.begin()?);
+        Ok(())
+    }
+
+    fn drop_input(&mut self) {
+        self.events.pump_events();
+        // SAFETY: it only removes events from SDL's queue, on the thread that pumps it.
+        unsafe {
+            events::SDL_FlushEvents(
+                events::SDL_EVENT_KEY_DOWN.into(),
+                events::SDL_EVENT_MOUSE_WHEEL.into(),
+            );
+        }
     }
 
     /// How many pixels a point is, by the display's scaling. egui measures in points.
@@ -584,6 +621,7 @@ impl Window {
         match event {
             Event::User { type_, .. } if type_ == self.wake => {
                 if self.pictures.take(&mut self.held) {
+                    self.stale = false;
                     self.upload()?;
                     self.draw()?;
                     self.canvas.present();
@@ -712,8 +750,13 @@ impl Window {
         Ok(())
     }
 
-    /// Where the picture is now, for mapping mouse positions. `None` before the first picture.
+    /// Where the picture is now, for mapping mouse positions. `None` before the first picture, and
+    /// while it is dimmed.
     pub fn letterbox(&self) -> Option<Letterbox> {
+        self.place().filter(|_| !self.stale)
+    }
+
+    fn place(&self) -> Option<Letterbox> {
         Letterbox::new(
             self.canvas.window().size(),
             self.canvas.output_size().ok()?,
@@ -814,7 +857,7 @@ impl Window {
     fn draw_picture(&mut self) -> Result<(), String> {
         self.canvas.set_draw_color(Color::BLACK);
         self.canvas.clear();
-        let (Some(texture), Some(letterbox)) = (&self.texture, self.letterbox()) else {
+        let (Some(texture), Some(letterbox)) = (&self.texture, self.place()) else {
             return Ok(());
         };
         let rect = letterbox.rect();
@@ -828,7 +871,15 @@ impl Window {
         let done = unsafe {
             render::SDL_RenderTexture(self.canvas.raw(), texture.raw.as_ptr(), ptr::null(), &to)
         };
-        done.then_some(())
-            .ok_or_else(|| format!("Could not draw the picture: {}", sdl3::get_error()))
+        if !done {
+            return Err(format!("Could not draw the picture: {}", sdl3::get_error()));
+        }
+        if self.stale {
+            self.canvas.set_blend_mode(BlendMode::Blend);
+            self.canvas.set_draw_color(Color::RGBA(0, 0, 0, 160));
+            let failed = |e| format!("Could not dim the picture: {e}");
+            self.canvas.fill_rect(None).map_err(failed)?;
+        }
+        Ok(())
     }
 }

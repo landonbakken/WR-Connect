@@ -93,13 +93,15 @@ impl End {
     }
 }
 
-/// Shows the host in the window until either side ends it, and then hides the window. Must be called
-/// on the main thread.
+/// Shows the host in the window until either side ends it. Then the window is hidden, or if the
+/// connection was lost it stays, with the last picture dimmed and the mouse and keyboard let go.
+/// `options` keep the immersive mode that the user chose, and lose the notice, for the next session.
+/// Must be called on the main thread.
 pub fn run(
     sdl: &Sdl,
     window: &mut Window,
     connected: Connected,
-    mut options: Options,
+    options: &mut Options,
 ) -> Result<End, String> {
     let Connected {
         client,
@@ -113,7 +115,7 @@ pub fn run(
         false => "WR-Connect",
     };
     let waiting = format!("{title} - waiting for the first picture");
-    let pictures = window.clear()?;
+    let pictures = window.begin()?;
     // Only the title would be wrong.
     let _ = window.sdl_window().set_title(&waiting);
     client.set_bitrate(options.settings.quality.kbps());
@@ -139,15 +141,24 @@ pub fn run(
         let wanted = options.stats.is_some() || options.overlay;
         let routes = wanted.then(|| tailscale::watch(client.address().ip()));
         let news = (&ended, &messages, routes);
-        let end = show(window, title, &client, news, stats, &mut options);
+        let end = show(window, title, &client, news, stats, options);
         // What follows may take a while, and nothing handles keys then.
-        window.let_go();
-        if let Some((_, report)) = options.stats {
-            report(stats.report(Instant::now(), window.shown()));
+        // The count begins again with a dimmed window.
+        let shown = window.shown();
+        let lost = matches!(end, Ok(End::Lost(_)));
+        let dimmed = match lost {
+            true => window.dim(),
+            false => {
+                window.let_go();
+                Ok(())
+            }
+        };
+        if let Some((_, report)) = &mut options.stats {
+            report(stats.report(Instant::now(), shown));
         }
         // Says goodbye, which also ends the threads.
         drop(client);
-        end
+        dimmed.and(end)
     });
     // The program may end after this, and a paste that is running must hear why it failed.
     let limit = Instant::now() + CLIPBOARD_ENDS;
@@ -156,7 +167,9 @@ pub fn run(
         .is_ok()
     {}
     // The menu must not show the last picture, or hide the mouse because the host did.
-    window.clear()?;
+    if !matches!(end, Ok(End::Lost(_))) {
+        window.clear()?;
+    }
     end
 }
 
@@ -325,7 +338,7 @@ fn show(
     let mut reported = now;
     let mut overlaid = now;
     // Said when no other message is up. That it is relayed is said once each time it becomes so.
-    let mut notice = options.notice;
+    let mut notice = options.notice.take();
     let mut relayed = false;
     let end = 'session: loop {
         match ended.try_recv() {
@@ -387,6 +400,7 @@ fn show(
                         break 'session Err(why);
                     }
                     send(&mut queue);
+                    options.settings.immersive = on;
                     (options.immersive_changed)(on);
                 }
                 // Nobody should type into a screen that they cannot see.
