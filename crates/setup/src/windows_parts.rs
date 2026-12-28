@@ -6,6 +6,8 @@ use crate::install::{Places, new_file};
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, WIN32_ERROR};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
@@ -18,13 +20,17 @@ use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
     REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegSetValueExW,
 };
+use windows::Win32::System::SystemServices::{SS_CENTER, SS_CENTERIMAGE};
+use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::Shell::{
     FOLDERID_LocalAppData, FOLDERID_Programs, FOLDERID_System, IShellLinkW, KF_FLAG_DEFAULT,
     SHGetKnownFolderPath, ShellLink,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    IDNO, IDYES, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION,
-    MB_SETFOREGROUND, MB_YESNOCANCEL, MESSAGEBOX_RESULT, MESSAGEBOX_STYLE, MessageBoxW,
+    CreateWindowExW, DestroyWindow, DispatchMessageW, GetSystemMetrics, IDNO, IDYES, MB_DEFBUTTON2,
+    MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_SETFOREGROUND, MB_YESNOCANCEL,
+    MESSAGEBOX_RESULT, MESSAGEBOX_STYLE, MSG, MessageBoxW, PM_REMOVE, PeekMessageW, SM_CXSCREEN,
+    SM_CYSCREEN, WINDOW_STYLE, WS_BORDER, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{GUID, HSTRING, Interface, w};
 use wr_connect_update::layout::ClientLayout;
@@ -219,5 +225,54 @@ pub fn ask(question: &str) -> Option<bool> {
         IDYES => Some(true),
         IDNO => Some(false),
         _ => None,
+    }
+}
+
+/// Shows a small window with this text while `work` runs, so that nobody starts it a second time.
+pub fn while_showing<T>(text: &str, work: impl FnOnce() -> T) -> T {
+    let text = HSTRING::from(text);
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        // The window belongs to a thread of its own, which keeps it alive for Windows.
+        scope.spawn(|| show_until(&text, &done));
+        let result = work();
+        done.store(true, Ordering::Release);
+        result
+    })
+}
+
+/// Without the window if Windows does not make one: it is not needed for the work.
+fn show_until(text: &HSTRING, done: &AtomicBool) {
+    // One of Windows' own kinds of window, which only shows its text.
+    let style = WS_POPUP | WS_BORDER | WS_VISIBLE | WINDOW_STYLE(SS_CENTER.0 | SS_CENTERIMAGE.0);
+    // SAFETY: plain calls on a window that this thread makes, uses and destroys. The strings outlive
+    // them.
+    unsafe {
+        let scale = |size: i32| size * GetDpiForSystem() as i32 / 96;
+        let (width, height) = (scale(360), scale(110));
+        let Ok(window) = CreateWindowExW(
+            WS_EX_TOPMOST,
+            w!("STATIC"),
+            text,
+            style,
+            (GetSystemMetrics(SM_CXSCREEN) - width) / 2,
+            (GetSystemMetrics(SM_CYSCREEN) - height) / 2,
+            width,
+            height,
+            None,
+            None,
+            None,
+            None,
+        ) else {
+            return;
+        };
+        while !done.load(Ordering::Acquire) {
+            let mut message = MSG::default();
+            while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                DispatchMessageW(&message);
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        let _ = DestroyWindow(window);
     }
 }

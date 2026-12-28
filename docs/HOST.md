@@ -7,7 +7,7 @@ Commands are for PowerShell. "Laptop" is where you build and sign. "Host" is the
 ## 1. Releases
 
 1. Commit on `main` and push. Under **Actions**, the newest **Host install test** must be green. It runs by itself only after installer, keeper or updater changes. You can start it there by hand.
-2. Run `cargo test -p wr-connect-client`, because `publish` leaves the client out.
+2. The client's libraries must be in `third_party`. If they are not, `publish` says at once which command fetches them. After changing a version in `crates/client/fetch-libraries.ps1`, also renew the hashes in `crates/client/windows-libraries.sha256` and the versions in `crates/release/notices/head.txt`.
 3. Raise `version` in the main `Cargo.toml`, in small steps (the host never goes back to a lower number). Then:
 
    ```powershell
@@ -19,10 +19,12 @@ Commands are for PowerShell. "Laptop" is where you build and sign. "Host" is the
    ```
 
 4. It lists the commits since the last release. Anyone can put your name on one, so check what each says. If one is not yours, press **Ctrl+C** and find out why.
-5. It asks for the passphrase twice. At **Your confirmation**, note the SHA-256 if you may install by hand, then type the version number.
+5. It asks for the passphrase twice. At **Your confirmation**, note the host's SHA-256 if you may install by hand, then type the version number.
 6. Wait for `is published, and its public download is correct.`
 
 `check` in place of `publish` does everything except signing and uploading. `verify` checks the newest release and changes nothing. Make releases only with this command, never on the GitHub website.
+
+A release holds the host program, the client's `WR-Connect-Setup.exe` and the licences of the parts made by others.
 
 The host installs a release by itself, with nobody signed in. It checks every minute. A host with an older keeper checks every 15 minutes until you run a newer installer on it once, because the keeper cannot update itself.
 
@@ -98,6 +100,16 @@ For a first install, a repair, new keys or a newer keeper. First check that your
 | `answered with error 404` | The release is missing or not public. Run `verify`. |
 | `not signed with either of this program's signing keys` | Install the newest release by hand. If it still says this, uninstall. |
 | `Version X.Y.Z failed: ...` | After 3 failures it goes back by itself. Copy the log and publish a fix. |
+
+### Install the client on another PC
+
+Windows 10 or 11, 64-bit. It needs no administrator rights.
+
+1. Download `WR-Connect-Setup.exe` from the newest release on the Releases page, and double-click it.
+2. Windows does not know the program, because it has no paid certificate. At **Windows protected your PC**, choose **More info** > **Run anyway**. If there is no **Run anyway**, Smart App Control or a rule of the PC's owner blocks it: stop, and do not turn protection off.
+3. WR-Connect opens after some seconds, and is in the Start menu from then on.
+
+To update, close WR-Connect and do the same with the new file. To remove it, use **Settings** > **Apps** > **Installed apps**. It keeps the settings and the host key unless you answer **Yes**.
 
 ## 4. Restart and login-screen test
 

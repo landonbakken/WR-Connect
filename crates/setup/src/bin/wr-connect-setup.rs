@@ -6,7 +6,7 @@
 use std::process::ExitCode;
 use wr_connect_setup::install::{Places, install, start};
 use wr_connect_setup::package::{File, unpack};
-use wr_connect_setup::windows_parts::{only_system_libraries, show_error};
+use wr_connect_setup::windows_parts::{only_system_libraries, show_error, while_showing};
 use wr_connect_update::{Outcome, RELEASE_BUILD, VERSION, title};
 
 // Defines PACKAGE, an `Option<&[u8]>`.
@@ -18,10 +18,10 @@ const _: () = assert!(
 
 fn main() -> ExitCode {
     let words: Vec<_> = std::env::args_os().skip(1).collect();
-    let result = only_system_libraries().and_then(|()| files());
+    let safe = only_system_libraries();
     // For the release command: changes nothing, and shows no window.
     if !words.is_empty() {
-        return match result {
+        return match safe.and_then(|()| files()) {
             Ok(_) if words == ["--check"] => {
                 println!("{}", title("setup"));
                 ExitCode::SUCCESS
@@ -33,9 +33,11 @@ fn main() -> ExitCode {
             }
         };
     }
-    let installed = result.and_then(|files| {
+    let installed = safe.and_then(|()| {
         let places = Places::real()?;
-        install(&places, VERSION, &files)?;
+        while_showing("Installing WR-Connect...", || {
+            install(&places, VERSION, &files()?)
+        })?;
         start(&places.layout, std::iter::empty())
     });
     match installed {
