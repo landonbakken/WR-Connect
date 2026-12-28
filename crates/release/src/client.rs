@@ -10,6 +10,28 @@ use wr_connect_update::manifest::sha256;
 /// The files that a release takes from `third_party`, in the form of `sha256sum`.
 const LIBRARIES: &str = "crates/client/windows-libraries.sha256";
 
+/// Downloads them and Go, and has the SHA-256 of each download.
+const FETCH: &str = "crates/client/fetch-libraries.ps1";
+/// How the owner runs it.
+const RUN_FETCH: &str = "In the repo's folder, run:\n  \
+    powershell -ExecutionPolicy Bypass -File crates\\client\\fetch-libraries.ps1";
+
+/// Refuses if Go, which builds the guest program, is missing or not the version that is asked for.
+pub fn check_go(repo: &Path) -> Outcome<()> {
+    let script = fs::read_to_string(repo.join(FETCH))
+        .map_err(|e| format!("Could not read {FETCH}: {e}."))?;
+    // The script writes it once everything is unpacked.
+    let fetched = fs::read_to_string(repo.join("third_party/go/fetched-sha256.txt"));
+    let fetched = fetched.unwrap_or_default();
+    if fetched.trim().len() == 64 && script.contains(fetched.trim()) {
+        return Ok(());
+    }
+    Err(format!(
+        "Go, which builds the guest program, is not in third_party/go, or is another version than \
+         {FETCH} names. {RUN_FETCH}"
+    ))
+}
+
 /// Reads them, each with its path in `third_party`. Any that is missing or different is refused.
 pub fn libraries(repo: &Path) -> Outcome<Vec<File>> {
     let list = fs::read_to_string(repo.join(LIBRARIES))
@@ -19,12 +41,8 @@ pub fn libraries(repo: &Path) -> Outcome<Vec<File>> {
         let (hash, path) = line
             .split_once("  ")
             .ok_or_else(|| format!("{LIBRARIES} has a line that is not a hash and a file."))?;
-        let bytes = fs::read(repo.join("third_party").join(path)).map_err(|e| {
-            format!(
-                "Could not read third_party/{path}: {e}. In the repo's folder, run:\n  \
-                 powershell -ExecutionPolicy Bypass -File crates\\client\\fetch-libraries.ps1"
-            )
-        })?;
+        let bytes = fs::read(repo.join("third_party").join(path))
+            .map_err(|e| format!("Could not read third_party/{path}: {e}. {RUN_FETCH}"))?;
         if sha256(&bytes[..]).map_err(|e| format!("Could not hash: {e}."))? != hash {
             return Err(format!(
                 "third_party/{path} is not the file named in {LIBRARIES}. Delete its folder in \

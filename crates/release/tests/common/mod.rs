@@ -102,6 +102,19 @@ pub fn program(dll: &str, flags: u16, extra: &[u8]) -> Vec<u8> {
     bytes
 }
 
+/// Pretend Go, as the script that fetches it leaves it.
+fn go(repo: &Path) {
+    let hash = sha256(&b"go"[..]).unwrap();
+    fs::create_dir_all(repo.join("third_party/go")).unwrap();
+    fs::write(
+        repo.join("third_party/go/fetched-sha256.txt"),
+        format!("{hash}\r\n"),
+    )
+    .unwrap();
+    let script = repo.join("crates/client/fetch-libraries.ps1");
+    fs::write(script, format!("Sha256 = '{hash}'")).unwrap();
+}
+
 /// Pretend FFmpeg and SDL3, and the list with their hashes.
 fn libraries(repo: &Path) {
     let mut list = String::from("# a comment\n");
@@ -200,6 +213,8 @@ pub struct Fake {
     /// The DLL that the built client needs.
     pub client_dll: &'static str,
     pub dev_build: bool,
+    /// The built guest program.
+    pub guest: Vec<u8>,
     /// Use the real git, in the temporary repo.
     pub real_git: bool,
 }
@@ -210,6 +225,7 @@ impl Fake {
         fs::create_dir(dir.join("repo")).unwrap();
         fs::write(dir.join("main.key"), &keys().main_file).unwrap();
         libraries(&dir.join("repo"));
+        go(&dir.join("repo"));
         packages(&dir.join("packages"));
         Self {
             dir,
@@ -246,6 +262,7 @@ impl Fake {
             embed_client: true,
             client_dll: "avcodec-63.dll",
             dev_build: false,
+            guest: program("kernel32.dll", 0, b"guest"),
             real_git: false,
         }
     }
@@ -457,6 +474,18 @@ impl Fake {
         String::new()
     }
 
+    /// Plays `guest/build.ps1`.
+    fn powershell(&mut self, args: &[&str]) -> Option<String> {
+        let script = args[args.iter().position(|a| *a == "-File")? + 1];
+        assert_eq!(Path::new(script), self.repo().join("guest/build.ps1"));
+        assert!(args.contains(&"-Test"));
+        let out = Path::new(args[args.iter().position(|a| *a == "-Out")? + 1]);
+        assert_eq!(fs::read_dir(out).unwrap().count(), 0);
+        fs::write(out.join("wr-connect-guest.exe"), &self.guest).unwrap();
+        fs::write(out.join("licenses.txt"), "licence of a Go module").unwrap();
+        Some(String::new())
+    }
+
     fn curl(&mut self, args: &[&str]) -> Option<String> {
         if args == ["--version"] {
             return Some(String::new());
@@ -529,6 +558,8 @@ impl World for Fake {
             }
             "cargo" => Some(self.cargo(cmd, &args)),
             "curl" => self.curl(&args),
+            "powershell" => self.powershell(&args),
+            "wr-connect-guest" if args.is_empty() => Some(String::new()),
             "wr-connect-host" | "wr-connect-keeper" | "wr-connect-client" | "wr-connect-setup" => {
                 if program == "wr-connect-client" {
                     // Only beside its libraries.

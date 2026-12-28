@@ -12,7 +12,9 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use wr_connect_update::client::{Trial, Tried};
-use wr_connect_update::layout::{CLIENT_FILE, CONTENTS_FILE, ClientLayout, STARTER_FILE};
+use wr_connect_update::layout::{
+    CLIENT_FILE, CONTENTS_FILE, ClientLayout, GUEST_FILE, STARTER_FILE,
+};
 use wr_connect_update::manifest::sha256;
 use wr_connect_update::{Outcome, PRODUCT, Version};
 
@@ -138,10 +140,13 @@ pub fn lock(layout: &ClientLayout) -> Outcome<fs::File> {
         })
 }
 
-/// Windows lets nobody write to a program that runs.
+/// Windows lets nobody write to a program that runs. The guest program ends a moment after its client.
 pub fn refuse_if_open(layout: &ClientLayout) -> Outcome<()> {
-    for (_, folder) in version_folders(&layout.versions_folder())? {
-        let exe = folder.join(CLIENT_FILE);
+    let folders = version_folders(&layout.versions_folder())?;
+    let programs = folders
+        .iter()
+        .flat_map(|(_, folder)| [CLIENT_FILE, GUEST_FILE].map(|name| folder.join(name)));
+    for exe in programs {
         // Tried for some seconds, because it may be closing, or a virus scanner reads it.
         let open = retry(|| match fs::OpenOptions::new().write(true).open(&exe) {
             Err(e) if e.raw_os_error() == Some(IN_USE) => Err(()),
@@ -206,7 +211,7 @@ pub fn version_folders(versions: &Path) -> Outcome<Vec<(String, PathBuf)>> {
 }
 
 /// Deletes the files that a version folder lists as its own, and the folder if nothing else is in it.
-/// The program goes first, so that nothing is deleted of a version that is running, and the list
+/// The programs go first, so that nothing is deleted of a version that is running, and the list
 /// goes last, so that this can be continued.
 pub fn remove_version(folder: &Path) -> Outcome<()> {
     if !check_folder(folder)? {
@@ -226,7 +231,7 @@ pub fn remove_version(folder: &Path) -> Outcome<()> {
         .map(|(_, name)| name)
         .filter(|name| is_plain(name))
         .collect();
-    names.sort_by_key(|name| *name != CLIENT_FILE);
+    names.sort_by_key(|name| (*name != CLIENT_FILE, *name != GUEST_FILE));
     for name in names {
         retry(|| remove_file_if_there(&folder.join(name)))?;
     }

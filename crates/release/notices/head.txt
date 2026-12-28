@@ -1,6 +1,6 @@
 WR-Connect: licences of the parts made by others
 
-This covers the WR-Connect host and client programs. Each part belongs to its authors and is used under
+This covers the WR-Connect host, client and guest programs. Each part belongs to its authors and is used under
 its own licence. None of them made or approved WR-Connect, and none gives any warranty.
 
 
@@ -25,6 +25,14 @@ and where its source and licence are.
 SDL3 (client only)
 ------------------
 SDL3.dll is SDL 3.4.22, unchanged: https://github.com/libsdl-org/SDL
+
+
+Go and Tailscale (client only)
+------------------------------
+wr-connect-guest.exe is written in Go. It contains Go's standard library, parts of Tailscale, and the
+other Go modules that Tailscale needs, all unchanged and most under the BSD 3-Clause License. They are
+listed below with their versions, copyright notices and licence texts. WR-Connect is not a product of
+Tailscale Inc. or Google, and the names of the authors are not used to recommend it.
 
 
 Fonts (client only)

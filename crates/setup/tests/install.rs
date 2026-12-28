@@ -3,6 +3,7 @@
 #![cfg(windows)]
 
 use std::fs;
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -16,7 +17,7 @@ use wr_connect_setup::starter::start;
 use wr_connect_setup::uninstall::uninstall;
 use wr_connect_setup::windows_parts::{remove_entry, save_shortcut, shortcut_target, system32};
 use wr_connect_update::Version;
-use wr_connect_update::layout::{CLIENT_FILE, ClientLayout, STARTER_FILE};
+use wr_connect_update::layout::{CLIENT_FILE, ClientLayout, GUEST_FILE, STARTER_FILE};
 
 const NO_WINDOW: u32 = 0x0800_0000;
 
@@ -94,7 +95,8 @@ fn ping() -> Vec<u8> {
     fs::read(system32().unwrap().join("ping.exe")).unwrap()
 }
 
-/// Each version has other contents, and a library that the others do not have.
+/// Each version has other contents, and a library that the others do not have. Only even ones have the
+/// guest program, so each update and each way back either adds or removes it.
 fn files(number: u32) -> Vec<File> {
     let file = |name: &str, bytes: Vec<u8>| File {
         name: name.into(),
@@ -102,11 +104,16 @@ fn files(number: u32) -> Vec<File> {
     };
     let mut client = ping();
     client.push(number as u8);
-    vec![
+    let guest = client.clone();
+    let mut files = vec![
         file(STARTER_FILE, format!("starter {number}").into()),
         file(CLIENT_FILE, client),
         file(&format!("library-{number}.dll"), vec![number as u8; 5000]),
-    ]
+    ];
+    if number.is_multiple_of(2) {
+        files.push(file(GUEST_FILE, guest));
+    }
+    files
 }
 
 fn names(folder: &Path) -> Vec<String> {
@@ -156,6 +163,8 @@ fn installs_updates_and_uninstalls() {
 
     pc.install(2).unwrap();
     assert!(pc.has(2));
+    let there = |number| pc.version(number).join(GUEST_FILE).exists();
+    assert!(there(2) && !there(1));
     // The old one stays to go back to, and nothing unfinished.
     assert_eq!(pc.versions(), ["1.0.0", "2.0.0"]);
     assert_eq!(trial(layout).unwrap().to_string(), "2.0.0 1.0.0 0");
@@ -182,14 +191,25 @@ fn installs_updates_and_uninstalls() {
     // Settings, key and copied files stay unless asked.
     let data = &pc.places.data_folder;
     fs::create_dir_all(data.join("Copied/1")).unwrap();
-    for name in ["client.txt", "host.key", "Copied/1/a.txt", "not ours.txt"] {
+    fs::create_dir_all(data.join("guest/files")).unwrap();
+    let ours = [
+        "client.txt",
+        "host.key",
+        "Copied/1/a.txt",
+        "guest/tailscaled.state",
+        "guest/tailscaled.state.old",
+        "guest/files/a.txt",
+        "guest.lock",
+        "not ours.txt",
+    ];
+    for name in ours {
         fs::write(data.join(name), name).unwrap();
     }
     uninstall(&pc.places, false).unwrap();
     assert!(!pc.places.shortcut.exists() && pc.entry().is_none());
     // The starter is running then, and is deleted after it ends.
     assert_eq!(names(&layout.program_folder), ["WR-Connect.exe"]);
-    assert_eq!(names(data).len(), 4);
+    assert!(ours.iter().all(|name| data.join(name).exists()));
 
     pc.install(2).unwrap();
     assert!(trial(layout).is_none());
@@ -217,6 +237,53 @@ fn changes_nothing_while_the_client_runs() {
     assert_eq!(pc.versions(), ["1.0.0"]);
     pc.install(2).unwrap();
     assert!(pc.has(2));
+}
+
+#[test]
+fn changes_nothing_while_the_guest_program_runs() {
+    let pc = Pc::new();
+    pc.install(2).unwrap();
+    let mut guest = runs_for_seconds(&pc.version(2).join(GUEST_FILE), 60);
+    let update = install(&pc.places, version(3), &files(3), By::Update);
+    let removal = uninstall(&pc.places, true);
+    guest.kill().unwrap();
+    guest.wait().unwrap();
+    for result in [update, removal] {
+        assert!(result.unwrap_err().contains("is open"));
+    }
+    assert!(pc.has(2) && pc.versions() == ["2.0.0"]);
+
+    // It ends a moment after its client, which is waited for.
+    let mut guest = runs_for_seconds(&pc.version(2).join(GUEST_FILE), 3);
+    pc.install(3).unwrap();
+    assert!(guest.try_wait().unwrap().is_some());
+    assert!(pc.has(3));
+}
+
+#[test]
+fn guest_keys_in_use_are_not_half_deleted() {
+    let pc = Pc::new();
+    let guest = pc.places.data_folder.join("guest");
+    fs::create_dir_all(&guest).unwrap();
+    fs::write(guest.join("tailscaled.state"), "").unwrap();
+    // As the client opens it, here one that was not installed.
+    let lock = pc.places.data_folder.join("guest.lock");
+    let held = fs::File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(0)
+        .open(&lock)
+        .unwrap();
+    assert!(
+        uninstall(&pc.places, true)
+            .unwrap_err()
+            .contains("guest.lock")
+    );
+    assert!(guest.join("tailscaled.state").exists());
+    drop(held);
+    uninstall(&pc.places, true).unwrap();
+    assert!(!pc.places.data_folder.exists());
 }
 
 #[test]
@@ -337,6 +404,15 @@ fn links_are_not_followed_and_other_files_are_kept() {
     fs::create_dir(layout.versions_folder().join("backup")).unwrap();
     fs::create_dir_all(pc.places.data_folder.join("Copied")).unwrap();
     junction(&pc.places.data_folder.join("Copied").join("link"), &theirs);
+    // The guest's folder is a link itself, and then has one in it.
+    let guest = pc.places.data_folder.join("guest");
+    junction(&guest, &theirs);
+    let why = uninstall(&pc.places, true).unwrap_err();
+    assert!(why.contains("guest") && why.contains("is a link"), "{why}");
+    assert_eq!(names(&theirs), ["precious.txt"]);
+    fs::remove_dir(&guest).unwrap();
+    fs::create_dir(&guest).unwrap();
+    junction(&guest.join("link"), &theirs);
     // Somebody else's shortcut with the same name.
     save_shortcut(&pc.places.shortcut, &theirs.join("precious.txt")).unwrap();
 

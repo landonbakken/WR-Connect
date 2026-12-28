@@ -141,6 +141,8 @@ impl Layout {
 /// The fixed program that the client's shortcut starts.
 pub const STARTER_FILE: &str = "WR-Connect.exe";
 pub const CLIENT_FILE: &str = "wr-connect-client.exe";
+/// Beside the client, which starts it for a guest. An older version may be without it.
+pub const GUEST_FILE: &str = "wr-connect-guest.exe";
 /// Lists the files of a client's version folder, in the form of `sha256sum`.
 pub const CONTENTS_FILE: &str = "contents.txt";
 
@@ -155,7 +157,7 @@ pub const CONTENTS_FILE: &str = "contents.txt";
 ///   tried.txt                                only while an update is installed, or if that was cut off
 ///   update\                                  only while an update is downloaded and installed
 ///   setup.lock                               only while something is installed or removed
-///   versions\0.1.7\wr-connect-client.exe     with its libraries and the licences
+///   versions\0.1.7\wr-connect-client.exe     with its libraries, the guest program and the licences
 ///   versions\0.1.7\contents.txt              the names and hashes of the files beside it
 ///   versions\0.1.7.new\                      a version that is not completely written yet
 ///   versions\0.1.7.old\                      a damaged copy that was replaced, until it is deleted

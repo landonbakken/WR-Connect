@@ -6,6 +6,7 @@ use common::{Fake, keys};
 use wr_connect_release::keys::TEST_PUBLIC_KEYS;
 use wr_connect_release::programs;
 use wr_connect_release::publish::{Mode, release};
+use wr_connect_setup::package::unpack;
 use wr_connect_update::keys::PublicKeys;
 use wr_connect_update::manifest::{
     CLIENT_PACKAGE, HOST_PACKAGE, verify_package, verify_with_test_keys,
@@ -39,6 +40,7 @@ fn publishes_in_order() {
         "status --porcelain",
         "gh release list",
         "passphrase",
+        "powershell",
         "cargo fmt",
         "cargo clippy",
         "cargo test",
@@ -51,6 +53,7 @@ fn publishes_in_order() {
         "--bin wr-connect-setup",
         "wr-connect-host status",
         "wr-connect-keeper version",
+        "wr-connect-guest",
         "wr-connect-client --help",
         "wr-connect-setup --check",
         "passphrase",
@@ -92,7 +95,20 @@ fn publishes_in_order() {
         verify_package(package, &fake.assets[file][..]).unwrap();
     }
     let notices = String::from_utf8(fake.assets["WR-Connect-Notices.txt"].clone()).unwrap();
-    assert!(notices.contains("example 1.2.3") && notices.contains("ffmpeg/LICENSE.txt"));
+    for part in [
+        "example 1.2.3",
+        "ffmpeg/LICENSE.txt",
+        "licence of a Go module",
+    ] {
+        assert!(notices.contains(part), "{part}");
+    }
+    // What people install has the guest program.
+    let package = std::fs::read(fake.repo().join("target/publish/client.package")).unwrap();
+    let files = unpack(&package).unwrap();
+    let guest = files
+        .iter()
+        .find(|file| file.name == "wr-connect-guest.exe");
+    assert!(guest.unwrap().bytes == fake.guest);
 
     for command in fake.commands.iter().filter(|c| c.program == "cargo") {
         if command.args[0] == "--version" {
@@ -488,6 +504,58 @@ fn bad_programs_are_refused() {
     let mut fake = Fake::new();
     fake.dev_build = true;
     stops(&mut fake, "does not report");
+}
+
+#[test]
+fn the_guest_program_has_its_own_rule() {
+    let good = common::program("kernel32.dll", 0, b"");
+    let changed = |at: usize, value: u32| {
+        let mut program = good.clone();
+        program[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        program
+    };
+    // The header's tables start at 0xc8, 8 bytes each. A second DLL follows the first at 0x314.
+    let two = changed(0x314 + 12, 0x1200);
+    let none = changed(0xc8 + 8, 0);
+    let later = changed(0xc8 + 13 * 8, 0x1100);
+    let private = b"at C:/Users/someone/go/x.go";
+    for (guest, because) in [
+        (
+            common::program("USER32.dll", 0, b""),
+            "needs [\"USER32.dll\"]",
+        ),
+        (two, "not only kernel32.dll"),
+        (none, "not only kernel32.dll"),
+        (later, "to load later"),
+        (common::program("kernel32.dll", 0, private), "local path"),
+        (
+            common::program("kernel32.dll", 0, b"by someone."),
+            "user name",
+        ),
+        (b"not a program".to_vec(), "not a 64-bit"),
+    ] {
+        let mut fake = Fake::new();
+        fake.guest = guest;
+        stops(&mut fake, because);
+    }
+}
+
+#[test]
+fn a_missing_go_or_a_failed_build_stops_the_release_early() {
+    for text in [None, Some(""), Some(common::COMMIT)] {
+        let mut fake = Fake::new();
+        let fetched = fake.repo().join("third_party/go/fetched-sha256.txt");
+        match text {
+            None => std::fs::remove_file(&fetched).unwrap(),
+            Some(text) => std::fs::write(&fetched, text).unwrap(),
+        }
+        stops(&mut fake, "Go, which builds the guest program, is not in");
+        assert!(!fake.ran("powershell") && !fake.ran("cargo test"));
+    }
+    let mut fake = Fake::new();
+    fake.fail_text = vec!["powershell"];
+    stops(&mut fake, "one of its tests failed");
+    assert!(!fake.ran("cargo test"));
 }
 
 #[test]

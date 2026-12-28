@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use wr_connect_setup::package::{File, pack, unpack};
 use wr_connect_update::keys::PublicKeys;
-use wr_connect_update::layout::{CLIENT_FILE, STARTER_FILE};
+use wr_connect_update::layout::{CLIENT_FILE, GUEST_FILE, STARTER_FILE};
 use wr_connect_update::manifest::{
     CLIENT_PACKAGE, HOST_PACKAGE, MANIFEST_FORMAT, Manifest, Package, sha256, verify_package,
     verify_with_test_keys,
@@ -83,6 +83,12 @@ struct Built {
     notices: Vec<u8>,
 }
 
+/// The guest program, and the licences of what is in it.
+struct Guest {
+    program: Vec<u8>,
+    licenses: String,
+}
+
 /// Why a public download did not pass.
 enum Bad {
     /// The files of this version were downloaded, and they are wrong.
@@ -125,7 +131,7 @@ pub fn verify_public(world: &mut impl World, config: &Config) -> Outcome<()> {
 }
 
 pub fn release(world: &mut impl World, config: &Config, mode: Mode) -> Outcome<()> {
-    let steps = if mode == Mode::Check { 8 } else { 13 };
+    let steps = if mode == Mode::Check { 9 } else { 14 };
     let mut run = Run {
         world,
         config,
@@ -198,6 +204,7 @@ impl<W: World> Run<'_, W> {
         let commit = self.source()?;
         // Here too, because the client is built only after the long tests.
         client::libraries(&self.config.repo)?;
+        client::check_go(&self.config.repo)?;
         self.step("Checking that this version is new");
         let released = self.version_is_new()?;
         self.new_commits(released)?;
@@ -212,10 +219,14 @@ impl<W: World> Run<'_, W> {
             self.world
                 .say("The key and passphrase are right. You will type it once more, to sign.");
         }
+        self.step(
+            "Testing and building the guest program (the first time, this downloads its parts)",
+        );
+        let guest = self.guest()?;
         self.step("Formatting, lint and tests (this takes a while)");
         self.tests()?;
         self.step("Building the proof, the keeper, the host and the client");
-        let built = self.build()?;
+        let built = self.build(guest)?;
         self.step("Checking the built programs");
         self.programs(&built)?;
         self.client(&built)?;
@@ -501,7 +512,41 @@ impl<W: World> Run<'_, W> {
         Ok(())
     }
 
-    fn build(&mut self) -> Outcome<Built> {
+    fn guest(&mut self) -> Outcome<Guest> {
+        let out = self.config.repo.join("target/publish/guest");
+        // Nothing of an earlier build can be taken for this one's.
+        empty(&out)?;
+        let script = self.config.repo.join("guest/build.ps1");
+        let powershell = system32().join("WindowsPowerShell/v1.0/powershell.exe");
+        let mut cmd = Cmd::new(
+            powershell.display().to_string(),
+            &[
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                &script.display().to_string(),
+                "-Test",
+                "-Out",
+                &out.display().to_string(),
+            ],
+        );
+        // A newer PowerShell sets it, and this one then does not find its own parts.
+        cmd.env.push(("PSModulePath".into(), None));
+        cmd.show = true;
+        self.run(cmd).map_err(|_| {
+            "The guest program could not be built, or one of its tests failed. The reason is above."
+        })?;
+        let licenses = String::from_utf8(read(&out.join("licenses.txt"))?)
+            .map_err(|_| "The licences of the guest program are not text.")?;
+        Ok(Guest {
+            program: read(&out.join(GUEST_FILE))?,
+            licenses,
+        })
+    }
+
+    fn build(&mut self, guest: Guest) -> Outcome<Built> {
         let repo = &self.config.repo;
         let manifest = repo.join("Cargo.toml").display().to_string();
         let proof_manifest = repo.join("proof/Cargo.toml").display().to_string();
@@ -587,7 +632,7 @@ impl<W: World> Run<'_, W> {
         }
 
         let libraries = client::libraries(&self.config.repo)?;
-        let notices = self.notices(&libraries)?.into_bytes();
+        let notices = self.notices(&libraries, &guest.licenses)?.into_bytes();
         let file = |name: &str, bytes| File {
             name: name.into(),
             bytes,
@@ -595,6 +640,7 @@ impl<W: World> Run<'_, W> {
         let mut files = vec![
             file(STARTER_FILE, read(&starter)?),
             file(CLIENT_FILE, read(&client)?),
+            file(GUEST_FILE, guest.program),
             file(NOTICES_FILE, notices.clone()),
         ];
         files.extend(client::dlls(libraries));
@@ -622,7 +668,7 @@ impl<W: World> Run<'_, W> {
     }
 
     /// The licences of everything by others that is in the programs.
-    fn notices(&mut self, libraries: &[File]) -> Outcome<String> {
+    fn notices(&mut self, libraries: &[File], guest: &str) -> Outcome<String> {
         let mut crates = Vec::new();
         for (manifest, programs) in [
             (
@@ -656,6 +702,10 @@ impl<W: World> Run<'_, W> {
         let texts = [
             ("FFmpeg", client::license(libraries, "ffmpeg/LICENSE.txt")?),
             ("SDL3", client::license(libraries, "sdl3/LICENSE.txt")?),
+            (
+                "Go, Tailscale and the others in wr-connect-guest.exe",
+                guest,
+            ),
         ];
         notices::notices(crates, &texts)
     }
@@ -726,13 +776,17 @@ impl<W: World> Run<'_, W> {
         programs::check_program(&without, &private, SYSTEM32_ONLY)
             .map_err(|why| format!("The built setup {why}."))?;
         for (file, name, flags) in [
-            (STARTER_FILE, "starter", SYSTEM32_ONLY),
-            (CLIENT_FILE, "client", SYSTEM32_AND_OWN_FOLDER),
+            (STARTER_FILE, "starter", Some(SYSTEM32_ONLY)),
+            (CLIENT_FILE, "client", Some(SYSTEM32_AND_OWN_FOLDER)),
+            (GUEST_FILE, "guest program", None),
         ] {
             let program = built.files.iter().find(|f| f.name == file);
             let program = program.ok_or_else(|| format!("The package is without {file}."))?;
-            programs::check_program(&program.bytes, &private, flags)
-                .map_err(|why| format!("The built {name} {why}."))?;
+            match flags {
+                Some(flags) => programs::check_program(&program.bytes, &private, flags),
+                None => programs::check_go_program(&program.bytes, &private),
+            }
+            .map_err(|why| format!("The built {name} {why}."))?;
         }
         // The user name may well be in somebody's licence.
         let folders_only = Private {
@@ -748,15 +802,13 @@ impl<W: World> Run<'_, W> {
 
         // Started from the files that people get, with nothing else beside them.
         let folder = config.repo.join("target/publish/client-files");
-        if folder.exists() {
-            fs::remove_dir_all(&folder)
-                .map_err(|e| format!("Could not empty {}: {e}.", folder.display()))?;
-        }
-        fs::create_dir_all(&folder)
-            .map_err(|e| format!("Could not create {}: {e}.", folder.display()))?;
+        empty(&folder)?;
         for file in &built.files {
             write(&folder.join(&file.name), &file.bytes)?;
         }
+        // With nobody to talk to, it only starts and ends.
+        self.run(Cmd::new(folder.join(GUEST_FILE).display().to_string(), &[]))
+            .map_err(|why| format!("The built guest program does not start. {why}"))?;
         self.reports(&folder.join(CLIENT_FILE), "client", "--help")?;
         self.reports(&built.setup, "setup", "--check")
     }
@@ -1175,6 +1227,15 @@ fn delete_release(tag: &str) -> String {
 
 fn read(file: &Path) -> Outcome<Vec<u8>> {
     fs::read(file).map_err(|e| format!("Could not read {}: {e}.", file.display()))
+}
+
+/// Makes the folder, without anything in it.
+fn empty(folder: &Path) -> Outcome<()> {
+    if folder.exists() {
+        fs::remove_dir_all(folder)
+            .map_err(|e| format!("Could not empty {}: {e}.", folder.display()))?;
+    }
+    fs::create_dir_all(folder).map_err(|e| format!("Could not create {}: {e}.", folder.display()))
 }
 
 fn write(file: &Path, bytes: &[u8]) -> Outcome<()> {

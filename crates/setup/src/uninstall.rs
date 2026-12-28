@@ -14,6 +14,10 @@ pub const WORD: &str = "--uninstall";
 const DATA_FILES: [&str; 4] = ["client.txt", "client.new", "host.key", "host.new-key"];
 /// Files copied from the host, see `saved.rs` of the clipboard.
 const COPIED_FOLDER: &str = "Copied";
+/// What makes this computer a guest, with Tailscale's private keys, see the client's `guest.rs`.
+const GUEST_FOLDER: &str = "guest";
+/// Open alone while a guest program uses that folder.
+const GUEST_LOCK: &str = "guest.lock";
 
 /// Removes all but the starter, which is running. If something fails, the entry in the list of apps
 /// stays, so that it can be tried again.
@@ -47,6 +51,9 @@ pub fn uninstall(places: &Places, with_data: bool) -> Outcome<()> {
             remove_file_if_there(&places.data_folder.join(name))?;
         }
         remove_tree(&places.data_folder.join(COPIED_FOLDER))?;
+        // First, because it cannot be deleted while a client from elsewhere would write the keys again.
+        remove_file_if_there(&places.data_folder.join(GUEST_LOCK))?;
+        remove_tree(&places.data_folder.join(GUEST_FOLDER))?;
         remove_if_empty(&places.data_folder)?;
     }
     remove_shortcut(&places.shortcut, &layout.starter_exe())?;

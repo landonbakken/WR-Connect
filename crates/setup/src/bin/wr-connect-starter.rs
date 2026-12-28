@@ -35,7 +35,8 @@ fn main() -> ExitCode {
 
 fn remove(places: &Places) -> Outcome<()> {
     let question = "WR-Connect will be removed from this computer.\n\n\
-                    Also delete your settings, the saved host key and files copied from the host?";
+                    Also delete your settings, the saved host key, files copied from the host and \
+                    what an invite gave you?";
     let Some(with_data) = ask(question) else {
         return Ok(());
     };

@@ -7,7 +7,7 @@ Commands are for PowerShell. "Laptop" is where you build and sign. "Host" is the
 ## 1. Releases
 
 1. Commit on `main` and push. Under **Actions**, the newest **Host install test** must be green. It runs by itself only after installer, keeper or updater changes. You can start it there by hand.
-2. The client's libraries must be in `third_party`. If they are not, `publish` says at once which command fetches them. After changing a version in `crates/client/fetch-libraries.ps1`, also renew the hashes in `crates/client/windows-libraries.sha256` and the versions in `crates/release/notices/head.txt`.
+2. The client's libraries and Go, which builds the guest program, must be in `third_party`. If one is missing, `publish` says at once which command (`fetch-libraries.ps1`) fetches them. The first build of the guest program also downloads its parts. After changing a version in `crates/client/fetch-libraries.ps1`, also renew the hashes in `crates/client/windows-libraries.sha256` and the versions in `crates/release/notices/head.txt`.
 3. Raise `version` in the main `Cargo.toml`, in small steps (the host never goes back to a lower number). Then:
 
    ```powershell
@@ -122,7 +122,7 @@ If it could not look for an update or install one, it says so and connects with 
 
 A host with 0.1.6 or older does not say that it found nothing or could not download it. Look in its `keeper.log` then (section 5).
 
-To remove it, use **Settings** > **Apps** > **Installed apps**. It keeps the settings and the host key unless you answer **Yes**.
+To remove it, use **Settings** > **Apps** > **Installed apps**. It keeps the settings, the host key and what an invite gave unless you answer **Yes**.
 
 ## 4. Restart and login-screen test
 

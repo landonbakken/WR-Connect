@@ -23,12 +23,12 @@
 //!     In each, the files that `contents.txt` lists: one `<SHA-256>  <name>` on each line, with two
 //!     spaces, plain names without a path (`is_plain` in the setup's `package.rs`), and at most
 //!     64 KiB in all. A client is open while Windows lets nobody write to its
-//!     `wr-connect-client.exe`.
+//!     `wr-connect-client.exe` or, if it has one, its `wr-connect-guest.exe`.
 //!   - `current.txt`, `trial.txt`, `refused.txt` and `tried.txt`, each also with `.new` after it,
 //!     and `WR-Connect.exe.new`.
 //!   - `update\WR-Connect-Setup.exe`, also with `.new` after it.
 //!   - If the user wants that, in `%LOCALAPPDATA%\WR-Connect`: `client.txt`, `client.new`,
-//!     `host.key`, `host.new-key` and the folder `Copied`.
+//!     `host.key`, `host.new-key`, `guest.lock` and the folders `Copied` and `guest`.
 //!   - The shortcut `WR-Connect.lnk` in the user's Start menu, if it starts this starter, and the
 //!     entry `WR-Connect` in Windows' list of apps for this user, which starts it with
 //!     `--uninstall`.

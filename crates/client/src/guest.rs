@@ -15,6 +15,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+use wr_connect_update::layout::GUEST_FILE;
 use wr_connect_update::source::CLIENT_SETUP_FILE;
 use zeroize::Zeroizing;
 
@@ -30,9 +31,9 @@ mod system;
 
 use system::Program;
 
-pub const PROGRAM: &str = "wr-connect-guest.exe";
+pub const PROGRAM: &str = GUEST_FILE;
 /// Beside the settings. The program makes it, private to this user, and keeps what Tailscale needs to
-/// know this computer again.
+/// know this computer again. Uninstalling deletes it, and the `.lock` file beside it.
 pub const FOLDER: &str = "guest";
 
 /// It gives up by itself after about 2 minutes at most.

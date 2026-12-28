@@ -16,12 +16,13 @@ use wr_connect_setup::update::{
 };
 use wr_connect_setup::windows_parts::remove_entry;
 use wr_connect_update::client::{MAX_CUT_OFF, MAX_TRIES, START_WITHIN, Trial};
-use wr_connect_update::layout::ClientLayout;
+use wr_connect_update::layout::{ClientLayout, GUEST_FILE};
 use wr_connect_update::manifest::{CLIENT_PACKAGE, MANIFEST_FORMAT, Manifest, Package, sha256};
 use wr_connect_update::source::CLIENT_SETUP_FILE;
 use wr_connect_update::{Outcome, PRODUCT, Version};
 
-const TESTS: [(&str, fn()); 18] = [
+const TESTS: [(&str, fn()); 19] = [
+    ("the_guest_program_goes_along", the_guest_program_goes_along),
     ("one_power_cut_is_not_enough", one_power_cut_is_not_enough),
     (
         "a_setup_that_dies_is_left_out",
@@ -384,6 +385,33 @@ fn an_update_goes_on_by_itself() {
     // The next start finds nothing newer.
     pc.click(&[]);
     pc.wait_for("nothing newer");
+}
+
+/// To a version with it, back from one without it, and on to one without it.
+fn the_guest_program_goes_along() {
+    let pc = Pc::new();
+    let guest = |number| fs::read(pc.version_folder(version(number)).join(GUEST_FILE)).ok();
+    pc.publish(2, "good");
+    pc.click(&["my-pc"]);
+    pc.wait_for("works 2.0.0 --updated my-pc");
+    assert_eq!(guest(1), None);
+    assert_eq!(guest(2).unwrap(), b"guest 2.0.0");
+
+    pc.publish(3, "crash");
+    pc.click(&["my-pc"]);
+    pc.wait_for("works 2.0.0 --updated my-pc");
+    assert_eq!(current(&pc), Some(version(2)));
+    assert_eq!(guest(2).unwrap(), b"guest 2.0.0");
+
+    pc.publish(5, "good");
+    pc.click(&["my-pc"]);
+    pc.wait_for("works 5.0.0 --updated my-pc");
+    assert_eq!(guest(5), None);
+    // The next one deletes the version with it as a whole.
+    pc.publish(7, "good");
+    pc.click(&["my-pc"]);
+    pc.wait_for("works 7.0.0 --updated my-pc");
+    assert!(!pc.version_folder(version(2)).exists());
 }
 
 fn a_broken_version_goes_back() {

@@ -52,7 +52,7 @@ jobs:
         run: tests/install/check.ps1
       - name: The client's libraries
         if: ${{ !cancelled() }}
-        run: crates/client/fetch-libraries.ps1
+        run: crates/client/fetch-libraries.ps1 -WithoutGo
       # Each of these runs even if an earlier one failed.
       - name: Format
         if: ${{ !cancelled() }}

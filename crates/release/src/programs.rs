@@ -33,10 +33,31 @@ pub fn check_program(program: &[u8], private: &Private, load_flags: u16) -> Outc
     Ok(())
 }
 
-/// Names of the DLLs that a program or DLL needs.
+/// Checks the guest program. Go cannot set DEPENDENTLOADFLAG, so its rule is stricter: Windows loads
+/// nothing for it but kernel32.dll, which is in every process and never comes from another folder. Go
+/// itself loads the others by name, only from System32.
+pub fn check_go_program(program: &[u8], private: &Private) -> Outcome<()> {
+    find_private(program, private)?;
+    let pe = Pe::read(program).ok_or(NOT_A_PROGRAM)?;
+    let needed = pe.dlls(IMPORTS).ok_or(DAMAGED)?;
+    if !matches!(&needed[..], [dll] if dll.eq_ignore_ascii_case("kernel32.dll")) {
+        return Err(format!("needs {needed:?}, not only kernel32.dll"));
+    }
+    if pe.table(DELAYED_IMPORTS.0) != Some(0) {
+        return Err("has a list of DLLs to load later, which Go does not make".into());
+    }
+    Ok(())
+}
+
+const NOT_A_PROGRAM: &str = "is not a 64-bit Windows program";
+const DAMAGED: &str = "has a damaged list of DLLs";
+
+/// Names of the DLLs that a program or DLL needs, at start or on first use.
 pub fn imports(program: &[u8]) -> Outcome<Vec<String>> {
-    let pe = Pe::read(program).ok_or("is not a 64-bit Windows program")?;
-    Ok(pe.imports().ok_or("has a damaged list of DLLs")?)
+    let pe = Pe::read(program).ok_or(NOT_A_PROGRAM)?;
+    let mut names = pe.dlls(IMPORTS).ok_or(DAMAGED)?;
+    names.extend(pe.dlls(DELAYED_IMPORTS).ok_or(DAMAGED)?);
+    Ok(names)
 }
 
 /// Looks for the names as plain and as UTF-16 text, ignoring the case of ASCII letters.
@@ -98,6 +119,11 @@ fn find(whole: &[u8], part: &[u8]) -> Option<usize> {
 fn utf16(text: &str) -> Vec<u8> {
     text.encode_utf16().flat_map(u16::to_le_bytes).collect()
 }
+
+/// A header's table of DLLs: its number, the size of each entry, and where that has the name's address.
+type DllTable = (u32, usize, usize);
+const IMPORTS: DllTable = (1, 20, 12);
+const DELAYED_IMPORTS: DllTable = (13, 32, 4);
 
 /// The few parts of a 64-bit Windows program that are checked.
 struct Pe<'a> {
@@ -162,28 +188,24 @@ impl<'a> Pe<'a> {
         u32_at(self.bytes, self.header + 112 + number as usize * 8)
     }
 
-    /// Names of the DLLs loaded at start or on first use.
-    fn imports(&self) -> Option<Vec<String>> {
+    /// Names of the DLLs in a table.
+    fn dlls(&self, (table, size, name_at): DllTable) -> Option<Vec<String>> {
         let mut names = Vec::new();
-        // Table number, size of each entry, and where the entry has the name's address.
-        for (table, size, name_at) in [(1, 20, 12), (13, 32, 4)] {
-            let address = self.table(table)?;
-            if address == 0 {
-                continue;
-            }
-            let mut at = self.offset(address)?;
-            loop {
-                let name = u32_at(self.bytes, at + name_at)?;
-                if name == 0 {
-                    break;
-                }
-                let text = self.bytes.get(self.offset(name)?..)?;
-                let end = text.iter().position(|byte| *byte == 0)?;
-                names.push(String::from_utf8_lossy(&text[..end]).into_owned());
-                at += size;
-            }
+        let address = self.table(table)?;
+        if address == 0 {
+            return Some(names);
         }
-        Some(names)
+        let mut at = self.offset(address)?;
+        loop {
+            let name = u32_at(self.bytes, at + name_at)?;
+            if name == 0 {
+                return Some(names);
+            }
+            let text = self.bytes.get(self.offset(name)?..)?;
+            let end = text.iter().position(|byte| *byte == 0)?;
+            names.push(String::from_utf8_lossy(&text[..end]).into_owned());
+            at += size;
+        }
     }
 
     fn dependent_load_flags(&self) -> Option<u16> {

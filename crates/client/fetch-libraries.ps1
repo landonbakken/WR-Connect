@@ -1,11 +1,13 @@
 # Downloads what building on Windows needs into third_party\ in the repo: FFmpeg and SDL3 for the client,
 # and Go for the guest program (guest\build.ps1).
 # Changes nothing else, needs no administrator rights, and does nothing if they are already there.
+# -WithoutGo leaves Go out: only a release and work on the guest program need it.
 # On Ubuntu use fetch-libraries.sh.
 #
 # Each SHA-256 is the publisher's. FFmpeg's is in checksums.sha256 of its release, GitHub shows the one of
 # the SDL3 file, and go.dev/dl shows Go's. To change a version, change its URL and SHA-256 here and run
 # this again.
+param([switch]$WithoutGo)
 $ErrorActionPreference = 'Stop'
 $ThirdParty = Join-Path (Resolve-Path "$PSScriptRoot\..\..").Path 'third_party'
 
@@ -36,6 +38,7 @@ $Libraries = @(
 New-Item -ItemType Directory -Force $ThirdParty | Out-Null
 foreach ($Library in $Libraries) {
     $Name = $Library.Name
+    if ($WithoutGo -and $Name -eq 'go') { continue }
     $Folder = "$ThirdParty\$Name"
     # Written last, so a half-finished folder never counts as done.
     $Done = "$Folder\fetched-sha256.txt"

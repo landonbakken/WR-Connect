@@ -15,7 +15,7 @@ use wr_connect_setup::starter::start;
 use wr_connect_setup::update::{Found, Installed, LIMITS, look, update};
 use wr_connect_update::client::{UPDATE_WORD, UPDATED_WORD};
 use wr_connect_update::keys::PublicKeys;
-use wr_connect_update::layout::{CLIENT_FILE, ClientLayout, STARTER_FILE};
+use wr_connect_update::layout::{CLIENT_FILE, ClientLayout, GUEST_FILE, STARTER_FILE};
 use wr_connect_update::manifest::{CLIENT_PACKAGE, verify_with_test_keys};
 use wr_connect_update::source::CLIENT_SETUP_FILE;
 use wr_connect_update::{Outcome, Version};
@@ -39,6 +39,7 @@ pub fn program() -> Vec<u8> {
     fs::read(std::env::current_exe().unwrap()).unwrap()
 }
 
+/// Only even versions have the guest program.
 pub fn files(root: &Path, version: Version) -> Vec<package::File> {
     let mode = fs::read_to_string(root.join(format!("mode-{version}.txt"))).unwrap();
     let file = |name: &str, bytes| package::File {
@@ -49,11 +50,15 @@ pub fn files(root: &Path, version: Version) -> Vec<package::File> {
         "garbage" => b"not a program".to_vec(),
         _ => program(),
     };
-    vec![
+    let mut files = vec![
         file(STARTER_FILE, program()),
         file(CLIENT_FILE, client),
         file(MODE_FILE, mode.into_bytes()),
-    ]
+    ];
+    if version.major.is_multiple_of(2) {
+        files.push(file(GUEST_FILE, format!("guest {version}").into()));
+    }
+    files
 }
 
 fn log(root: &Path, line: &str) {
