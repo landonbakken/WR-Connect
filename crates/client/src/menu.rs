@@ -385,11 +385,12 @@ impl Menu {
             DEFAULT_PORT => ip.to_string(),
             _ => SocketAddrV4::new(ip, port).to_string(),
         };
-        let other_host = |saved: &String| *saved != host;
+        // The owner's own way to the same host is not the guest's.
+        let other_host = |saved: &String| *saved != host || !self.settings.invited;
         let same_key =
             || read_key(&key_file).is_ok_and(|key| key.to_text() == invite.key.to_text());
         let replaces =
-            self.settings.host.as_ref().is_some_and(other_host) || self.key_is_saved && !same_key();
+            self.settings.host.as_ref().is_some_and(other_host) || key_file.exists() && !same_key();
         if replaces && !matches!(self.screen, Screen::Replace) {
             return Ok(None);
         }

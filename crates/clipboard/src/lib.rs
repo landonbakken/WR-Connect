@@ -938,14 +938,18 @@ impl Exchange {
 
 /// An invite, or the Tailscale key that one is made of, stays on this computer, however it was copied.
 fn without_secrets(found: Found) -> Found {
-    let is_secret = |word: &str| {
-        let begins = ["wrc1-", "tskey-"]
-            .iter()
-            .any(|start| word.starts_with(start));
-        begins && word.len() > 20
+    // Only with as much after it as no usual text has.
+    let is_secret = |text: &str, start: &str| {
+        text.match_indices(start).any(|(at, _)| {
+            let rest = text[at + start.len()..].bytes();
+            let part = |c: &u8| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_');
+            rest.take_while(part).take(16).count() == 16
+        })
     };
     match found {
-        Found::Text(text) if text.split_whitespace().any(is_secret) => Found::Nothing,
+        Found::Text(text) if ["wrc1-", "tskey-"].iter().any(|it| is_secret(&text, it)) => {
+            Found::Nothing
+        }
         found => found,
     }
 }

@@ -172,7 +172,12 @@ fn copy_here_and_paste_there() {
     assert_eq!((changes(&on_host), changes(&on_client)), (8, 8));
 
     // An invite never goes to the host, however it was copied.
-    on_client.put("Here it is: wrc1-MadeUpForATest0000000000", false);
-    thread::sleep(Duration::from_millis(500));
-    assert!(!on_host.0.lock().unwrap().text.contains("wrc1-"));
+    for start in ["", "`", "\"", "<", "Invite:", "\u{e4}"] {
+        on_client.put(&format!("{start}wrc1-MadeUpForATest0000000000`>"), false);
+        thread::sleep(Duration::from_millis(300));
+        assert!(!on_host.0.lock().unwrap().text.contains("wrc1-"), "{start}");
+    }
+    let about = "It begins with wrc1-, and the key with tskey-auth-.";
+    on_client.put(about, false);
+    on_host.wait_for(about);
 }

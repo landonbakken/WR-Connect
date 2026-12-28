@@ -368,6 +368,16 @@ fn an_invite_replaces_only_when_asked() {
     menu.grant(Wish::Connect, || true);
     assert!(connects(&mut menu));
     place.assert_saved(port);
+    drop(menu);
+
+    // The same host and key, but the owner's own.
+    let mut settings = place.settings();
+    settings.invited = false;
+    settings.save(&place.folder.join(SETTINGS_FILE)).unwrap();
+    let mut menu = place.menu();
+    paste(&mut menu, &invite(port));
+    assert!(matches!(menu.screen, Screen::Replace));
+    assert!(!place.settings().invited);
 }
 
 fn the_program_says_whether_it_is_relayed() {
