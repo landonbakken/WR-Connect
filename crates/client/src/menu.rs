@@ -758,7 +758,9 @@ pub fn wait_for(
             if cancel {
                 return Ok(Err(Trouble::Cancelled));
             }
-        } else if let Some(event) = window.wait(ui.rest().min(LOOK))? {
+        }
+        // Also after drawing, as in `choose`.
+        if let Some(event) = window.wait(ui.rest().min(LOOK))? {
             if closes(&event) {
                 return Ok(Err(Trouble::Cancelled));
             }

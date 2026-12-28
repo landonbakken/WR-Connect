@@ -156,7 +156,9 @@ pub fn run(
                 });
                 result = Some(found);
             }
-        } else if let Some(event) = window.wait(ui.rest().min(LOOK))? {
+        }
+        // Also after drawing, which can take longer than the pause between two pictures.
+        if let Some(event) = window.wait(ui.rest().min(LOOK))? {
             if closes(&event) {
                 return Ok(Next::End);
             }

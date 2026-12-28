@@ -354,6 +354,34 @@ fn trouble_has_plain_words(sdl: &Sdl) {
     }
 }
 
+/// Also while drawing takes longer than the pause between two pictures and egui wants the next one
+/// at once.
+fn events_do_not_wait_for_slow_drawing(sdl: &Sdl) {
+    let mut window = Window::open(sdl, TITLE, (480, 420)).unwrap();
+    let mut ui = Ui::new(&window);
+    let drawn = AtomicU32::new(0);
+    ui.context().on_end_pass(
+        "slow",
+        Arc::new(move |ui| {
+            assert!(
+                drawn.fetch_add(1, Ordering::Relaxed) < 100,
+                "events have to wait"
+            );
+            thread::sleep(Duration::from_millis(20));
+            ui.ctx().request_repaint();
+        }),
+    );
+    let close = Event::Quit { timestamp: 0 };
+    sdl.event()
+        .unwrap()
+        .event_sender()
+        .push_event(close)
+        .unwrap();
+    let updates: Arc<dyn Updates> = Arc::new(Fake::default());
+    let next = update::run(&mut window, &mut ui, &updates, &[]).unwrap();
+    assert!(matches!(next, Next::End));
+}
+
 /// Runs the client until it is updated while somebody does `script`. Returns how the new one begins.
 fn updated(sdl: &Sdl, folder: &Path, at: u32, script: impl FnOnce(&User) + Send) -> Begin {
     let fake = Arc::new(Fake {
@@ -598,6 +626,7 @@ fn the_menu() {
     a_key_does_not_come_back(&sdl);
     from_the_menu_to_a_session_and_back(&sdl);
     trouble_has_plain_words(&sdl);
+    events_do_not_wait_for_slow_drawing(&sdl);
     an_update_goes_on_by_itself(&sdl);
     an_older_host_is_updated(&sdl);
     try_again_reaches_the_host(&sdl);
