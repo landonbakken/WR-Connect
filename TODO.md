@@ -73,9 +73,8 @@ Measure before and after each change.
 
 Other people reach the owner's host. The owner's wish (2026-12-27): install WR-Connect, sign in to Tailscale, enter a key from the owner, connect, and nothing else. Fewer steps are better.
 
-- Put the guest program (`guest/`) into the client's setup, its updates and uninstall, and the release command. Until then *I have an invite* says that a part is missing.
-- Try an invite for real, after: Put the guest program, and after the access rules below. Done when a PC without Tailscale goes from download to connected with only the invite.
-  The client was tested only with a stand-in for the guest program, and that only with a made-up tailnet. Also try: *Cancel* at Windows' firewall question (first), over 15 Mbps, other networks, sleep, *Invite someone* with the names on Tailscale's page, and that a copied invite does not get into the clipboard history.
+- Try an invite for real, after the access rules below and a release. Done when a PC without Tailscale goes from download to connected with only the invite.
+  The client was tested only with a stand-in for the guest program, and that only with a made-up tailnet. Also try: *Cancel* at Windows' firewall question (first), over 15 Mbps, other networks, sleep, *Invite someone* with the names on Tailscale's page, and that a copied invite does not get into the clipboard history. Update and uninstall with the guest program, once keeping the settings and once not. Windows may ask its firewall question again after each update, because the program's folder changes.
 - Owner, together with Claude and while near the host: change Tailscale's access rules so that guests reach only the host's port, and decide whether the host may reach the owner's other devices. Before the first guest.
 - Decide what happens when a second person connects while someone is on the host, and show who is connected. `[design]`
   The host is a PC that several people share. All use the one host key and may do everything: no guest keys, limits or roles (owner, 2026-12-27). Removing one person means a new key for all. The client window will offer *Take over* or *Cancel* to anyone with the key (approved).
