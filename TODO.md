@@ -94,7 +94,7 @@ Until connecting before sign-in is confirmed, WR-Connect must not be the owner's
 - Let a host update replace the keeper and its public keys, restoring the old one if the new fails. Done when the install test passes on the GitHub runner. `[alone]`
   Design: `crates/update/src/contract.rs`. Until then these need an installer run.
 - Give the owner a short summary of the host's security design and finish gaps: validate every message between roles; any dead role, service included, returns within 10 s. `[design]`
-- Finish following login, lock and UAC screens, sign-in, sign-out and user switching. after: Give the owner a short summary
+- Owner try-out while connected: UAC, lock and unlock, sign out and in, switch users, each also with a key held. The code follows all of these; sessions that are not on the monitor, such as Remote Desktop, are not followed.
 - Write the owner's host setup guide. Done when it covers every host risk in §13 and keeping another way in.
 
 ### Heavy tests
