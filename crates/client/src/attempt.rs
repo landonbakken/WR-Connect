@@ -1,0 +1,359 @@
+//! One try to connect, on a thread of its own. If the host is older than this client, it asks the
+//! host to update itself, and waits until both have the same version.
+//!
+//! The rules are in [`follow`], which needs no clock and no network.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use wr_connect_net::{Connected, NotConnected};
+use wr_connect_protocol::handshake::{HostKey, Request, Status};
+use wr_connect_update::source::CLIENT_SETUP_FILE;
+use wr_connect_update::{VERSION, Version};
+
+use crate::connect::{connect, find};
+
+/// How long to wait for the host's update.
+pub const GIVE_UP: Duration = Duration::from_secs(3 * 60);
+/// How often to ask how it goes.
+pub const ASK_EVERY: Duration = Duration::from_secs(3);
+/// After *Try again* the host can still tell of the failure before it for so long.
+pub const OLD_NEWS: Duration = Duration::from_secs(10);
+/// How often to look whether the user cancelled.
+const LOOK: Duration = Duration::from_millis(50);
+
+/// Asks for the version of the newest release. `None` if there is no usable answer. It may take
+/// long.
+pub type Newest = fn() -> Option<Version>;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Trouble {
+    Cancelled,
+    NotConnected(NotConnected),
+    /// The host is older and did not update. Why, in plain English. [`Request::Retry`] may help.
+    HostUpdate(String),
+}
+
+impl From<NotConnected> for Trouble {
+    fn from(why: NotConnected) -> Self {
+        Self::NotConnected(why)
+    }
+}
+
+/// What the user sees while the host is updated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Waiting {
+    /// The host looks for the update, or installs it.
+    Updating,
+    /// Somebody is connected to it.
+    InUse,
+    /// It does not answer, as while it starts again.
+    Restarting,
+}
+
+impl Waiting {
+    pub fn in_words(self) -> &'static str {
+        match self {
+            Self::Updating => "The host has an older version and is updating itself.",
+            Self::InUse => {
+                "Another computer is connected to the host. It is not disconnected for this: the \
+                 host updates itself once nobody is connected."
+            }
+            Self::Restarting => "Waiting for the host to start again.",
+        }
+    }
+}
+
+/// Everything that [`follow`] needs.
+pub trait Outside {
+    type Connected;
+    fn connect(&mut self, request: Request) -> Result<Self::Connected, NotConnected>;
+    /// The version of the newest release, once it is known. The first call begins to ask.
+    fn newest(&mut self) -> Option<Version>;
+    /// Time since some fixed moment.
+    fn now(&self) -> Duration;
+    /// Returns early if the user cancels.
+    fn pause(&mut self, time: Duration);
+    fn cancelled(&self) -> bool;
+    fn show(&mut self, waiting: Waiting);
+}
+
+/// An older host that was asked to update.
+struct Older {
+    version: Version,
+    since: Duration,
+    waiting: Waiting,
+}
+
+/// Connects, also after the host has updated itself. `first` is the first thing to ask of an older
+/// host.
+pub fn follow<O: Outside>(
+    outside: &mut O,
+    ours: Version,
+    first: Request,
+) -> Result<O::Connected, Trouble> {
+    let mut request = first;
+    let mut older: Option<Older> = None;
+    loop {
+        if outside.cancelled() {
+            return Err(Trouble::Cancelled);
+        }
+        let result = outside.connect(request);
+        if outside.cancelled() {
+            // A connection that still came is closed at once.
+            return Err(Trouble::Cancelled);
+        }
+        let now = outside.now();
+        let waiting = match result {
+            Ok(connected) => return Ok(connected),
+            Err(NotConnected::OtherVersion {
+                host,
+                answer: Some(answer),
+            }) => {
+                let since = older.as_ref().map_or(now, |older| older.since);
+                if let Some(newest) = outside.newest()
+                    && newest < ours
+                {
+                    return Err(Trouble::HostUpdate(format!(
+                        "The host has version {host}. This computer has version {ours}, but the \
+                         newest release is {newest}, so the host cannot update to the same \
+                         version. Install the released version here with {CLIENT_SETUP_FILE}."
+                    )));
+                }
+                let retried = first == Request::Retry && now.saturating_sub(since) < OLD_NEWS;
+                let waiting = match answer.status {
+                    Some(Status::InUse) => Waiting::InUse,
+                    Some(Status::Fine) => Waiting::Updating,
+                    Some(Status::Failed) if retried => Waiting::Updating,
+                    // Also what this version does not know.
+                    _ => {
+                        return Err(Trouble::HostUpdate(format!(
+                            "The host still has version {host}. {}",
+                            answer.text
+                        )));
+                    }
+                };
+                // One that did update, but not far enough, has to be asked again.
+                let asked = older.as_ref().is_none_or(|older| older.version == host);
+                request = if asked {
+                    Request::Status
+                } else {
+                    Request::Check
+                };
+                older = Some(Older {
+                    version: host,
+                    since,
+                    waiting,
+                });
+                waiting
+            }
+            Err(
+                why @ (NotConnected::Unreachable(_) | NotConnected::Busy | NotConnected::Failed(_)),
+            ) => match &mut older {
+                Some(older) => {
+                    older.waiting = Waiting::Restarting;
+                    Waiting::Restarting
+                }
+                None => return Err(why.into()),
+            },
+            // Including a host that is in use and has the same version by now, and one that is newer.
+            Err(why) => return Err(why.into()),
+        };
+        if let Some(older) = &older
+            && now.saturating_sub(older.since) >= GIVE_UP
+        {
+            return Err(Trouble::HostUpdate(gave_up(older)));
+        }
+        outside.show(waiting);
+        outside.pause(ASK_EVERY);
+    }
+}
+
+fn gave_up(older: &Older) -> String {
+    let minutes = GIVE_UP.as_secs() / 60;
+    let version = older.version;
+    match older.waiting {
+        Waiting::Updating => format!(
+            "The host still has version {version} after {minutes} minutes. It looks for updates by \
+             itself, so try again in a few minutes. If that does not help, install the newest \
+             version on the host by hand."
+        ),
+        Waiting::InUse => format!(
+            "The host still has version {version}, because another computer is connected to it. It \
+             updates itself once nobody is connected, so try again later."
+        ),
+        Waiting::Restarting => format!(
+            "The host stopped answering while it updated itself from version {version}, and was \
+             not back after {minutes} minutes. Try again in a few minutes."
+        ),
+    }
+}
+
+/// Why nothing can be done with a newer host. `trouble` is why this computer did not update.
+pub fn too_old(host: Version, trouble: Option<&str>) -> String {
+    let trouble = trouble.unwrap_or(
+        "It found no update for itself. If another WR-Connect window is open here, close it.",
+    );
+    format!(
+        "The host has the newer version {host}, and this computer still has {VERSION}. {trouble} \
+         Try again, or install the newest {CLIENT_SETUP_FILE} by hand."
+    )
+}
+
+/// The real [`Outside`].
+struct Real<W> {
+    host: (String, u16),
+    key: Arc<HostKey>,
+    /// Found once, because a name does not change while the host starts again.
+    addresses: Vec<std::net::SocketAddr>,
+    newest: Option<Newest>,
+    answer: Option<Receiver<Version>>,
+    released: Option<Version>,
+    begin: Instant,
+    cancelled: Arc<AtomicBool>,
+    waiting: Arc<Mutex<Option<Waiting>>>,
+    wake: W,
+}
+
+impl<W: Fn() -> bool> Outside for Real<W> {
+    type Connected = Connected;
+
+    fn connect(&mut self, request: Request) -> Result<Connected, NotConnected> {
+        if self.addresses.is_empty() {
+            self.addresses = find(&self.host.0, self.host.1);
+            if self.cancelled() {
+                return Err(NotConnected::Busy);
+            }
+        }
+        connect(&self.addresses, &self.key, request)
+    }
+
+    fn newest(&mut self) -> Option<Version> {
+        if let Some(ask) = self.newest.take() {
+            let (tell, answer) = mpsc::channel();
+            self.answer = Some(answer);
+            thread::spawn(move || {
+                if let Some(version) = ask() {
+                    // An error means that nobody waits for it any more.
+                    let _ = tell.send(version);
+                }
+            });
+        }
+        if let Some(version) = self.answer.as_ref().and_then(|it| it.try_recv().ok()) {
+            self.released = Some(version);
+        }
+        self.released
+    }
+
+    fn now(&self) -> Duration {
+        self.begin.elapsed()
+    }
+
+    fn pause(&mut self, time: Duration) {
+        let end = Instant::now() + time;
+        while !self.cancelled() && Instant::now() < end {
+            thread::sleep(LOOK);
+        }
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+
+    fn show(&mut self, waiting: Waiting) {
+        let before = self
+            .waiting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(waiting);
+        if before != Some(waiting) {
+            (self.wake)();
+        }
+    }
+}
+
+/// Finds the host and connects on a thread of its own, which wakes the window for each news.
+/// Dropping it cancels.
+pub struct Attempt {
+    result: Receiver<Result<Connected, Trouble>>,
+    waiting: Arc<Mutex<Option<Waiting>>>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for Attempt {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Attempt {
+    /// It first waits for the thread of the one `before`, which may still be connected for a moment.
+    pub fn start(
+        host: (String, u16),
+        key: Arc<HostKey>,
+        first: Request,
+        newest: Option<Newest>,
+        before: Option<JoinHandle<()>>,
+        wake: impl Fn() -> bool + Send + 'static,
+    ) -> (Self, JoinHandle<()>) {
+        let (tell, result) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let waiting = Arc::default();
+        let attempt = Self {
+            result,
+            waiting: Arc::clone(&waiting),
+            cancelled: cancelled.clone(),
+        };
+        let thread = thread::spawn(move || {
+            if let Some(before) = before {
+                // An error means that it is over too.
+                let _ = before.join();
+            }
+            let mut real = Real {
+                host,
+                key,
+                addresses: Vec::new(),
+                newest,
+                answer: None,
+                released: None,
+                begin: Instant::now(),
+                cancelled,
+                waiting,
+                wake,
+            };
+            let result = follow(&mut real, VERSION, first);
+            // If nobody wants it any more, this says goodbye to the host.
+            if tell.send(result).is_ok() {
+                (real.wake)();
+            }
+        });
+        (attempt, thread)
+    }
+
+    /// The result, if it is there within this time.
+    pub fn result(&self, time: Duration) -> Option<Result<Connected, Trouble>> {
+        let result = match time.is_zero() {
+            true => self.result.try_recv().map_err(|e| e == TryRecvError::Empty),
+            false => {
+                let result = self.result.recv_timeout(time);
+                result.map_err(|e| e == RecvTimeoutError::Timeout)
+            }
+        };
+        match result {
+            Ok(result) => Some(result),
+            Err(true) => None,
+            Err(false) => {
+                let why = NotConnected::Failed("Connecting stopped working.".into());
+                Some(Err(why.into()))
+            }
+        }
+    }
+
+    /// What it waits for, if the host is being updated.
+    pub fn waiting(&self) -> Option<Waiting> {
+        *self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}

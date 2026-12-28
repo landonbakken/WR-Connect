@@ -7,8 +7,6 @@ use std::ffi::OsString;
 use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -18,16 +16,17 @@ use egui::{
 };
 use sdl3::Sdl;
 use wr_connect_net::{Connected, NotConnected};
-use wr_connect_protocol::handshake::HostKey;
+use wr_connect_protocol::handshake::{HostKey, Request};
 use wr_connect_update::Version;
 use wr_connect_update::client::{ASK_KEY_WORD, CONNECT_WORD, UPDATED_WORD};
 
 use crate::args::{self, BadAddress, Begin, NOT_AN_ADDRESS};
-use crate::connect::{KEY_FILE, connect, find, read_key, save_key};
+use crate::attempt::{Attempt, GIVE_UP, Newest, Trouble, Waiting, too_old};
+use crate::connect::{KEY_FILE, read_key, save_key};
 use crate::session::{self, End, Options, SESSION_SIZE, closes};
 use crate::settings::{Quality, SETTINGS_FILE, Settings};
 use crate::ui::Ui;
-use crate::update::{self, Next, Updates};
+use crate::update::{self, NEVER_UPDATES, Next, Updates};
 use crate::window::Window;
 
 pub const TITLE: &str = "WR-Connect";
@@ -40,6 +39,8 @@ const MAX_KEY: usize = 200;
 
 /// The longest that closing the window waits for connecting to stop.
 const HANG_UP: Duration = Duration::from_secs(1);
+/// How often to look for news while waiting for an attempt.
+const LOOK: Duration = Duration::from_millis(50);
 /// What egui knows the boxes by.
 const ADDRESS_BOX: &str = "address";
 const KEY_BOX: &str = "key";
@@ -92,19 +93,6 @@ struct Target {
     new_key: bool,
 }
 
-/// Finds the host and connects on a thread of its own, which wakes the window at the end.
-struct Attempt {
-    result: Receiver<Result<Connected, NotConnected>>,
-    cancelled: Arc<AtomicBool>,
-}
-
-impl Drop for Attempt {
-    fn drop(&mut self) {
-        // A connection that still comes is closed at once.
-        self.cancelled.store(true, Ordering::Relaxed);
-    }
-}
-
 pub struct Menu {
     /// `None` if this user has none. Then nothing is remembered.
     folder: Option<PathBuf>,
@@ -120,6 +108,14 @@ pub struct Menu {
     note: Option<String>,
     target: Option<Target>,
     attempt: Option<Attempt>,
+    /// What the attempt waits for, as it was drawn last.
+    pub waiting: Option<Waiting>,
+    /// The host could not update itself, so *Try again* asks for the version that failed too.
+    host_failed: bool,
+    /// How to find out what the newest release is.
+    pub newest: Option<Newest>,
+    /// Why this client was not updated just before connecting, for when the host is newer.
+    not_updated: Option<String>,
     /// The attempt before may still be connected for a moment, so the next one waits for it.
     thread: Option<JoinHandle<()>>,
     /// A box was emptied, and egui must not bring back what was in it.
@@ -144,6 +140,10 @@ impl Menu {
             note: None,
             target: None,
             attempt: None,
+            waiting: None,
+            host_failed: false,
+            newest: None,
+            not_updated: None,
             thread: None,
             forget: false,
             entered: true,
@@ -184,11 +184,17 @@ impl Menu {
         match wish {
             Wish::Connect => {
                 if self.aim() {
-                    self.connect(false, wake);
+                    self.connect(Request::Check, wake);
                 }
             }
-            Wish::Again => self.connect(false, wake),
-            Wish::TakeOver => self.connect(true, wake),
+            Wish::Again => {
+                let request = match self.host_failed {
+                    true => Request::Retry,
+                    false => Request::Check,
+                };
+                self.connect(request, wake);
+            }
+            Wish::TakeOver => self.connect(Request::TakeOver, wake),
             Wish::ChangeHost => {
                 self.changing = true;
                 self.key.clear();
@@ -283,35 +289,20 @@ impl Menu {
         })
     }
 
-    fn connect(&mut self, take_over: bool, wake: impl Fn() -> bool + Send + 'static) {
+    /// `first` is what to ask of a host that is older.
+    fn connect(&mut self, first: Request, wake: impl Fn() -> bool + Send + 'static) {
         let Some(target) = &self.target else {
             return self.go_home();
         };
-        let ((name, port), key) = (target.address.clone(), target.key.clone());
-        let (tell, result) = mpsc::channel();
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let stop = cancelled.clone();
+        let (address, key) = (target.address.clone(), target.key.clone());
+        // Dropping the last one also cancels it, if it still runs.
+        self.attempt = None;
         let before = self.thread.take();
-        // This also cancels one that still runs.
-        self.attempt = Some(Attempt { result, cancelled });
-        self.thread = Some(thread::spawn(move || {
-            if let Some(before) = before {
-                // An error means that it is over too.
-                let _ = before.join();
-            }
-            if stop.load(Ordering::Relaxed) {
-                return;
-            }
-            let addresses = find(&name, port);
-            if stop.load(Ordering::Relaxed) {
-                return;
-            }
-            let result = connect(&addresses, &key, take_over);
-            // If nobody wants it any more, this says goodbye to the host.
-            if tell.send(result).is_ok() {
-                wake();
-            }
-        }));
+        let (attempt, thread) = Attempt::start(address, key, first, self.newest, before, wake);
+        self.attempt = Some(attempt);
+        self.thread = Some(thread);
+        self.waiting = None;
+        self.host_failed = false;
         self.go(Screen::Connecting);
     }
 
@@ -331,23 +322,37 @@ impl Menu {
     }
 
     /// The connection, once there is one. If there is none, the screen says why.
-    fn connected(&mut self) -> Option<Connected> {
-        let result = match self.attempt.as_ref()?.result.try_recv() {
-            Ok(result) => result,
-            Err(TryRecvError::Empty) => return None,
-            Err(TryRecvError::Disconnected) => {
-                Err(NotConnected::Failed("Connecting stopped working.".into()))
-            }
+    pub fn connected(&mut self) -> Option<Connected> {
+        let attempt = self.attempt.as_ref()?;
+        let Some(result) = attempt.result(Duration::ZERO) else {
+            let waiting = attempt.waiting();
+            // Draws it.
+            self.entered |= waiting != self.waiting;
+            self.waiting = waiting;
+            return None;
         };
         self.attempt = None;
-        match result {
+        let (why, wrong_key) = match result {
             Ok(connected) => return Some(connected),
-            Err(NotConnected::InUse) => self.go(Screen::InUse),
-            Err(why) => self.go(Screen::Failed {
-                wrong_key: matches!(why, NotConnected::Refused(_)),
-                why: why.to_string(),
-            }),
-        }
+            Err(Trouble::NotConnected(NotConnected::InUse)) => {
+                self.go(Screen::InUse);
+                return None;
+            }
+            // Only by the user, who is on another screen by now.
+            Err(Trouble::Cancelled) => return None,
+            Err(Trouble::HostUpdate(why)) => {
+                self.host_failed = true;
+                (why, false)
+            }
+            Err(Trouble::NotConnected(NotConnected::OtherVersion { host, .. })) => {
+                (too_old(host, self.not_updated.as_deref()), false)
+            }
+            Err(Trouble::NotConnected(why)) => {
+                let wrong_key = matches!(why, NotConnected::Refused(_));
+                (why.to_string(), wrong_key)
+            }
+        };
+        self.go(Screen::Failed { why, wrong_key });
         None
     }
 
@@ -486,6 +491,9 @@ impl Menu {
     }
 
     fn connecting(&self, ui: &mut egui::Ui) -> Option<Wish> {
+        if let Some(waiting) = self.waiting {
+            return updating_host(ui, waiting).then_some(Wish::Back);
+        }
         let mut wish = None;
         ui.vertical_centered(|ui| {
             ui.add_space(70.0);
@@ -601,6 +609,72 @@ pub fn updating(ui: &mut egui::Ui, progress: Option<(Version, u8)>) {
     });
 }
 
+/// While an older host updates itself. True if the user cancels.
+fn updating_host(ui: &mut egui::Ui, waiting: Waiting) -> bool {
+    let mut cancel = false;
+    ui.vertical_centered(|ui| {
+        ui.add_space(50.0);
+        name(ui, "Updating the host...");
+        ui.add_space(16.0);
+        ui.label(waiting.in_words());
+        ui.add_space(8.0);
+        let minutes = GIVE_UP.as_secs() / 60;
+        let text = format!("It connects by itself then. This can take up to {minutes} minutes.");
+        ui.label(RichText::new(text).color(GREY));
+        ui.add_space(24.0);
+        cancel = ui.button("Cancel").clicked() || escape(ui);
+    });
+    cancel
+}
+
+/// Waits for an attempt that was not begun in the menu, and shows the window only if the host has to
+/// update itself first.
+pub fn wait_for(
+    sdl: impl FnOnce() -> Result<Sdl, String>,
+    attempt: &Attempt,
+) -> Result<Result<Connected, Trouble>, String> {
+    let waiting = loop {
+        if let Some(result) = attempt.result(LOOK) {
+            return Ok(result);
+        }
+        if let Some(waiting) = attempt.waiting() {
+            break waiting;
+        }
+    };
+    let sdl = sdl()?;
+    let mut window = Window::open(&sdl, TITLE, (SIZE.0 as u32, SIZE.1 as u32))?;
+    let mut ui = Ui::new(&window);
+    let mut shown = waiting;
+    loop {
+        if let Some(result) = attempt.result(Duration::ZERO) {
+            return Ok(result);
+        }
+        let now = attempt.waiting().unwrap_or(shown);
+        if now != shown {
+            shown = now;
+            ui.redraw();
+        }
+        if ui.rest().is_zero() {
+            let mut cancel = false;
+            ui.draw(&mut window, |ui| {
+                style(ui);
+                let margin = egui::Frame::central_panel(ui.style()).inner_margin(28);
+                egui::CentralPanel::default().frame(margin).show(ui, |ui| {
+                    cancel |= updating_host(ui, shown);
+                });
+            })?;
+            if cancel {
+                return Ok(Err(Trouble::Cancelled));
+            }
+        } else if let Some(event) = window.wait(ui.rest().min(LOOK))? {
+            if closes(&event) {
+                return Ok(Err(Trouble::Cancelled));
+            }
+            ui.event(&event, &window);
+        }
+    }
+}
+
 /// Nothing has the keyboard at first, so that no key that is still held takes over.
 fn in_use(ui: &mut egui::Ui) -> Option<Wish> {
     let mut wish = None;
@@ -683,15 +757,20 @@ fn escape(ui: &egui::Ui) -> bool {
 
 /// Shows the menu and the sessions that it starts, until the user closes the window. `folder` is
 /// where this user's settings and key are. If it updates itself, this returns and the program must
-/// end.
+/// end. `newest` finds out what the newest release is.
 pub fn run(
     sdl: &Sdl,
     folder: Option<&Path>,
     updates: Option<Arc<dyn Updates>>,
+    newest: Option<Newest>,
     mut begin: Begin,
 ) -> Result<(), String> {
     let mut window = Window::open(sdl, TITLE, (SIZE.0 as u32, SIZE.1 as u32))?;
     let mut menu = Menu::new(folder.map(Path::to_owned));
+    menu.newest = newest;
+    if updates.is_none() {
+        menu.not_updated = Some(NEVER_UPDATES.into());
+    }
     loop {
         let begin = mem::replace(&mut begin, Begin::Updated);
         let mut updated = Ok(());
@@ -763,7 +842,7 @@ fn choose(
                 let words = [UPDATED_WORD.into()];
                 match update::run(window, &mut ui, updates, &words)? {
                     Next::GoOn(trouble) => {
-                        menu.note = trouble.map(|it| format!("{} {}", it.what, it.why));
+                        menu.note = trouble.map(|it| it.to_string());
                     }
                     Next::End => return Ok(None),
                 }
@@ -773,7 +852,7 @@ fn choose(
         Begin::Connect(host) => {
             menu.resume(host, false);
             if menu.aim() {
-                menu.connect(false, window.waker());
+                menu.connect(Request::Check, window.waker());
             }
         }
         Begin::AskKey(host) => menu.resume(host, true),
@@ -799,9 +878,9 @@ fn choose(
             }
             // Before connecting, but not while the user only decides about the same connection.
             if let Some(updates) = updates
-                && let Some(Wish::Connect | Wish::Again) = wish
+                && let Some(wish @ (Wish::Connect | Wish::Again)) = wish
             {
-                if wish == Some(Wish::Connect) && !menu.aim() {
+                if wish == Wish::Connect && !menu.aim() {
                     continue;
                 }
                 let next = match mem::replace(&mut look, true) {
@@ -809,14 +888,17 @@ fn choose(
                     false => Next::GoOn(None),
                 };
                 match next {
-                    Next::GoOn(trouble) => *updated = trouble.map_or(Ok(()), |it| Err(it.what)),
+                    Next::GoOn(trouble) => {
+                        menu.not_updated = trouble.as_ref().map(ToString::to_string);
+                        *updated = trouble.map_or(Ok(()), |it| Err(it.what));
+                    }
                     Next::End => {
                         window.let_go();
                         menu.hang_up();
                         return Ok(None);
                     }
                 }
-                menu.connect(false, window.waker());
+                menu.grant(wish, window.waker());
             } else if let Some(wish) = wish {
                 menu.grant(wish, window.waker());
             }

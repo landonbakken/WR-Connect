@@ -10,14 +10,17 @@ use std::time::Duration;
 use sdl3::Sdl;
 use sdl3::messagebox::{MessageBoxFlag, show_simple_message_box};
 use wr_connect_client::args::{self, Begin, Command, HELP, Wanted};
-use wr_connect_client::connect::{connect, default_key_file, explain, find, read_key, user_folder};
+use wr_connect_client::attempt::{Attempt, Trouble, too_old};
+use wr_connect_client::connect::{default_key_file, explain, read_key, user_folder};
 use wr_connect_client::menu::{self, TITLE};
 use wr_connect_client::session::{self, End, Options, SESSION_SIZE};
 use wr_connect_client::settings::{SETTINGS_FILE, Settings};
 use wr_connect_client::stats::Report;
 use wr_connect_client::ui::Ui;
-use wr_connect_client::update::{self, Next, Updates};
+use wr_connect_client::update::{self, NEVER_UPDATES, NEWEST, Next, Updates};
 use wr_connect_client::window::Window;
+use wr_connect_net::NotConnected;
+use wr_connect_protocol::handshake::Request;
 use wr_connect_update::client::UPDATED_WORD;
 
 const STATS_EVERY: Duration = Duration::from_secs(5);
@@ -50,15 +53,19 @@ fn main() -> ExitCode {
         }
     };
     let mut notice = None;
+    let mut not_updated = updates.is_none().then(|| NEVER_UPDATES.to_owned());
     if let Some(updates) = &updates {
         match update_first(updates, &wanted, &words) {
-            Ok(Next::GoOn(trouble)) => notice = trouble.map(|trouble| trouble.what),
+            Ok(Next::GoOn(trouble)) => {
+                not_updated = trouble.as_ref().map(ToString::to_string);
+                notice = trouble.map(|trouble| trouble.what);
+            }
             Ok(Next::End) => return ExitCode::SUCCESS,
             Err(why) => return cannot_show(heard, Some(updates), &why),
         }
     }
     update::report(updates.as_ref());
-    let (text, code) = match run(wanted, notice) {
+    let (text, code) = match run(wanted, notice, not_updated.as_deref()) {
         Ok(end) => (
             end.in_words(),
             match end {
@@ -107,7 +114,8 @@ fn cannot_show(heard: bool, updates: Option<&Arc<dyn Updates>>, why: &str) -> Ex
 }
 
 fn open_menu(updates: Option<Arc<dyn Updates>>, begin: Begin) -> Result<(), String> {
-    menu::run(&start_sdl()?, user_folder().as_deref(), updates, begin)
+    let folder = user_folder();
+    menu::run(&start_sdl()?, folder.as_deref(), updates, NEWEST, begin)
 }
 
 /// Updates an installed client in a window of its own, before connecting from the command line. A
@@ -138,14 +146,32 @@ fn start_sdl() -> Result<Sdl, String> {
     sdl3::init().map_err(|e| format!("Could not start the display: {e}"))
 }
 
-fn run(wanted: Wanted, notice: Option<&'static str>) -> Result<End, String> {
+/// `not_updated` is why this client is not the newest one, if that is known.
+fn run(
+    wanted: Wanted,
+    notice: Option<&'static str>,
+    not_updated: Option<&str>,
+) -> Result<End, String> {
     let key = read_key(&match wanted.key_file {
         Some(file) => file,
         None => default_key_file()?,
     })?;
     eprintln!("Connecting...");
-    let addresses = find(&wanted.host, wanted.port);
-    let connected = connect(&addresses, &key, wanted.take_over).map_err(|why| explain(&why))?;
+    let first = match wanted.take_over {
+        true => Request::TakeOver,
+        false => Request::Check,
+    };
+    let host = (wanted.host, wanted.port);
+    let (attempt, _) = Attempt::start(host, key.into(), first, NEWEST, None, || true);
+    let connected = match menu::wait_for(start_sdl, &attempt)? {
+        Ok(connected) => connected,
+        Err(Trouble::Cancelled) => return Ok(End::Closed),
+        Err(Trouble::HostUpdate(why)) => return Err(why),
+        Err(Trouble::NotConnected(NotConnected::OtherVersion { host, .. })) => {
+            return Err(too_old(host, not_updated));
+        }
+        Err(Trouble::NotConnected(why)) => return Err(explain(&why)),
+    };
     eprintln!("Connected. Close the window to disconnect.");
 
     let sdl = start_sdl()?;

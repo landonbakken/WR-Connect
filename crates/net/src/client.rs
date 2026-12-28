@@ -265,8 +265,9 @@ impl ClientEvents {
 /// case for about 15 seconds.
 ///
 /// `request` is what to ask of a host that is older than this client: [`Request::Check`] the first
-/// time, then [`Request::Status`] to follow the update. [`Request::TakeOver`] also disconnects
-/// another computer if the versions match, so use it only when the owner has agreed.
+/// time, then [`Request::Status`] to follow the update. [`Request::TakeOver`] disconnects another
+/// computer if the versions match, so use it only when the owner has agreed. An older host is then
+/// only asked to check, because an update is no reason to end somebody's session.
 pub fn connect(
     address: SocketAddr,
     key: &HostKey,
@@ -444,6 +445,10 @@ async fn ask(
     mismatch: Mismatch,
     request: Request,
 ) -> Result<Answer, String> {
+    let request = match request {
+        Request::TakeOver => Request::Check,
+        request => request,
+    };
     let (byte, wait) = mismatch.ask(request);
     write_bytes(send, &byte).await?;
     let wait = wait.header(read_bytes(receive).await?)?;

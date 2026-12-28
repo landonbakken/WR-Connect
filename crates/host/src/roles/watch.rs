@@ -5,7 +5,7 @@
 //! All of it is on threads of its own, because every question to Windows can take long.
 
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
@@ -16,10 +16,11 @@ use std::time::Duration;
 use wr_connect_protocol::handshake::HostKey;
 use wr_connect_update::Outcome;
 use wr_connect_update::layout::Layout;
-use wr_connect_update::state::{Failure, MAX_REASON_BYTES, MAX_STATE_BYTES, State};
+use wr_connect_update::state::{Failure, MAX_STATE_BYTES, State};
+use wr_connect_update::status::{CheckResult, DOWNLOAD_FILE, KEEPER_LOG_FILE, plain};
 
 use super::log::{Log, Once};
-use super::main_loop::Event;
+use super::main_loop::{Event, KeeperNews};
 use super::start::Mode;
 use crate::config::Config;
 use crate::firewall::Rule;
@@ -32,6 +33,8 @@ const FIREWALL_EVERY: Duration = Duration::from_secs(10 * 60);
 const FIREWALL_AGAIN: Duration = Duration::from_secs(60);
 /// How often to look whether somebody is signed in.
 const USER_EVERY: Duration = Duration::from_secs(1);
+/// How much of the end of the keeper's log is read. More than its longest lines.
+const LOG_END: u64 = 16 * 1024;
 /// Only the owner of the file, which is whoever runs `console`.
 const OWNER_ONLY: &str = "D:P(A;;FA;;;OW)";
 
@@ -150,9 +153,9 @@ fn look(
         }
     }
     if matches!(home, Home::Installed(_))
-        && let Some(rolled_back) = rolled_back(&folder)
+        && let Some(news) = keeper_news(&folder, &programs)
     {
-        let _ = tell.send(Event::UpdateStatus(rolled_back));
+        let _ = tell.send(Event::Keeper(news));
     }
     let (config, problem) = config::load(&folder);
     problems.config.say(log, problem);
@@ -178,6 +181,25 @@ fn look(
     Some(config)
 }
 
+/// What the keeper's files say, from the data and the program folder. `None` if its state cannot be
+/// read just now.
+pub fn keeper_news(folder: &Path, programs: &Path) -> Option<KeeperNews> {
+    Some(KeeperNews {
+        rolled_back: rolled_back(folder)?,
+        installing: programs.join(DOWNLOAD_FILE).exists(),
+        last_check: last_check(&folder.join("logs").join(KEEPER_LOG_FILE)),
+    })
+}
+
+fn last_check(log: &Path) -> Option<(String, CheckResult)> {
+    let mut log = File::open(log).ok()?;
+    let start = log.metadata().ok()?.len().saturating_sub(LOG_END);
+    log.seek(SeekFrom::Start(start)).ok()?;
+    let mut end = Vec::new();
+    log.take(LOG_END).read_to_end(&mut end).ok()?;
+    CheckResult::newest(&end)
+}
+
 /// Which version the keeper gave up on, if any. `None` if the file cannot be read just now.
 fn rolled_back(folder: &Path) -> Option<Option<Failure>> {
     let mut text = Vec::new();
@@ -187,8 +209,10 @@ fn rolled_back(folder: &Path) -> Option<Option<Failure>> {
         .read_to_end(&mut text)
         .ok()?;
     let state: State = serde_json::from_slice(&text).ok()?;
-    let short = |failure: &Failure| failure.reason.len() <= MAX_REASON_BYTES;
-    Some(state.rolled_back.filter(short))
+    Some(state.rolled_back.map(|failure| Failure {
+        reason: plain(&failure.reason),
+        ..failure
+    }))
 }
 
 /// Keeps the firewall rule right for the newest settings.

@@ -3,11 +3,8 @@
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::thread;
 
-use wr_connect_protocol::handshake::Status;
-
 use super::*;
 use crate::NotConnected;
-use crate::client::connect_as;
 
 /// More than the events that can wait, so that the host's work stops.
 fn stall(host: &Host) {
@@ -21,17 +18,6 @@ fn take_over(address: SocketAddr) -> Result<Connected, NotConnected> {
     connect(address, &key(), Request::TakeOver)
 }
 
-/// One with the next version, which wants the host to update.
-fn ask(address: SocketAddr) -> (Option<Status>, String) {
-    match connect_as(newer(), address, &key(), Request::TakeOver).err() {
-        Some(NotConnected::OtherVersion {
-            answer: Some(answer),
-            ..
-        }) => (answer.status, answer.text),
-        other => panic!("{other:?}"),
-    }
-}
-
 #[test]
 fn all_get_their_turn() {
     let (host, mut events) = listen();
@@ -40,7 +26,7 @@ fn all_get_their_turn() {
     stall(&host);
     let address = host.address();
     let done = AtomicUsize::new(0);
-    let (mut connected, mut disconnected, mut checks) = (1, 0, 0);
+    let (mut connected, mut disconnected) = (1, 0);
     let mut clients = vec![old];
     thread::scope(|scope| {
         let takers: Vec<_> = (0..3)
@@ -52,12 +38,6 @@ fn all_get_their_turn() {
                 })
             })
             .collect();
-        scope.spawn(|| {
-            let (status, text) = ask(address);
-            done.fetch_add(1, Relaxed);
-            assert!(status == Some(Status::Fine) || status == Some(Status::InUse));
-            assert!(!text.contains("could not"), "{text}");
-        });
         thread::sleep(ms(1000));
         // Until nothing can still be on its way.
         let (mut quiet, mut seconds) = (0, 0);
@@ -68,18 +48,17 @@ fn all_get_their_turn() {
                     connected += 1;
                 }
                 HostEvent::Disconnected { .. } => disconnected += 1,
-                HostEvent::Check => checks += 1,
                 HostEvent::Alive => {
                     seconds += 1;
                     assert!(seconds < 20, "somebody is stuck");
-                    quiet += usize::from(done.load(Relaxed) == 4);
+                    quiet += usize::from(done.load(Relaxed) == 3);
                 }
                 _ => {}
             }
         }
         clients.extend(takers.into_iter().map(|taker| taker.join().unwrap()));
     });
-    assert_eq!((connected, checks), (4, 1));
+    assert_eq!(connected, 4);
     // All but the last one were told why.
     drop(host);
     let ends = clients

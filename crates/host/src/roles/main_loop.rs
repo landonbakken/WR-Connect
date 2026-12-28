@@ -26,6 +26,7 @@ use wr_connect_net::START_KBPS;
 use wr_connect_protocol::sound::{FULL_KBPS, Packet, kbps_beside};
 use wr_connect_update::contract::{ALIVE_EVERY, ToKeeper};
 use wr_connect_update::state::Failure;
+use wr_connect_update::status::{CheckResult, UpdateStatus};
 
 use crate::link::messages::{
     AgentToMain, Frame, HelperToMain, MainToAgent, MainToHelper, MainToNetwork, NetworkToMain,
@@ -51,7 +52,14 @@ pub const COUNT_EVERY: Duration = Duration::from_secs(60);
 pub const SAY_AGAIN_AFTER: Duration = Duration::from_secs(600);
 /// The keeper hears the same request of a client again only after this. Until then it has just begun
 /// to check, or keeps the first request for later, so nothing is lost.
-pub const ASK_AGAIN_AFTER: Duration = Duration::from_secs(3);
+pub const CHECK_AGAIN_AFTER: Duration = Duration::from_secs(10);
+/// The same for a version that was rolled back. Trying it restarts the host several times, so a
+/// request that comes too soon is only one to check.
+pub const RETRY_AGAIN_AFTER: Duration = Duration::from_secs(60);
+/// The keeper does not log a result that is the same as the one before. So this long after a request
+/// without a new line in its log, the last line is the result. It needs a second or two for a check,
+/// and what it downloads can be seen meanwhile.
+pub const CHECKED_AFTER: Duration = Duration::from_secs(10);
 /// The most packets of sound in a second. There are 100, and what a short pause held up. The helper
 /// belongs to the user, so another program could make it send more, which the video would pay for.
 pub const MOST_SOUND: u32 = 150;
@@ -60,6 +68,17 @@ const MOST_SAID: usize = 50;
 /// The same for the user helper alone. It runs as an ordinary user, so another program could make it
 /// say anything, which must not leave no room for the others, such as for a wrong host key.
 pub const MOST_HELPER_SAID: usize = 5;
+
+/// What the keeper's files say.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct KeeperNews {
+    /// The version that it gave up on, if any.
+    pub rolled_back: Option<Failure>,
+    /// It is downloading a new version, or checks one.
+    pub installing: bool,
+    /// The last result in its log, with the whole line, which has the time in it.
+    pub last_check: Option<(String, CheckResult)>,
+}
 
 /// Something that happened. `run` is the number that came with the start of that process.
 pub enum Event {
@@ -70,8 +89,7 @@ pub enum Event {
     User(Option<u32>),
     /// Where to listen, or `None` while Tailscale has no address.
     Address(Option<SocketAddr>),
-    /// The version that the keeper rolled back, if any.
-    UpdateStatus(Option<Failure>),
+    Keeper(KeeperNews),
     Network {
         run: u32,
         message: NetworkToMain,
@@ -135,7 +153,12 @@ pub struct MainLoop {
     /// The session on the monitor when somebody was last seen signed in there.
     user: Option<u32>,
     session: Option<Session>,
-    rolled_back: Option<Failure>,
+    keeper: KeeperNews,
+    /// When the keeper last could begin with a check that a client asked for, and the last line about
+    /// a check in its log then.
+    check: Option<(Instant, Option<String>)>,
+    /// What the network process knows about the update.
+    update_status: UpdateStatus,
     /// The number of the newest process.
     last_run: u32,
     /// The newest frame ID.
@@ -219,7 +242,9 @@ impl MainLoop {
             helper: Role::new("user helper", now),
             user: None,
             session: None,
-            rolled_back: None,
+            keeper: KeeperNews::default(),
+            check: None,
+            update_status: UpdateStatus::default(),
             last_run: 0,
             last_frame: 0,
             last_clip: 0,
@@ -259,14 +284,7 @@ impl MainLoop {
                 }
                 self.network.wanted = address;
             }
-            Event::UpdateStatus(rolled_back) => {
-                if self.rolled_back != rolled_back {
-                    self.rolled_back = rolled_back;
-                    if self.network.running().is_some() {
-                        self.send_update_status();
-                    }
-                }
-            }
+            Event::Keeper(news) => self.keeper = news,
             Event::Network { run, message } => {
                 if self.network.running() == Some(run) {
                     self.heard_network(message, now);
@@ -317,8 +335,14 @@ impl MainLoop {
             NetworkToMain::Alive => self.network.alive(now, &mut self.actions),
             NetworkToMain::Listening => self.say("Clients can connect.".into(), now),
             NetworkToMain::Problem(text) => self.say(format!("Network process: {text}"), now),
-            NetworkToMain::Check => self.ask(ToKeeper::Check, now),
-            NetworkToMain::Retry => self.ask(ToKeeper::Retry, now),
+            NetworkToMain::Check => {
+                self.ask(ToKeeper::Check, now);
+            }
+            NetworkToMain::Retry => {
+                if !self.ask(ToKeeper::Retry, now) {
+                    self.ask(ToKeeper::Check, now);
+                }
+            }
             NetworkToMain::Connected => {
                 self.end_session(now);
                 self.session = Some(Session {
@@ -534,6 +558,10 @@ impl MainLoop {
             self.tell_agent(MainToAgent::End);
             self.tell_helper(MainToHelper::End);
             self.report(now);
+            // The keeper kept the request for later, and only begins now.
+            if self.check.is_some() {
+                self.check_begins(now);
+            }
         }
     }
 
@@ -565,17 +593,47 @@ impl MainLoop {
         }));
     }
 
-    fn ask(&mut self, word: ToKeeper, now: Instant) {
-        self.asked
-            .retain(|(_, at)| now.saturating_duration_since(*at) < ASK_AGAIN_AFTER);
-        if self.asked.iter().all(|(asked, _)| *asked != word) {
+    /// False if it was asked for not long ago.
+    fn ask(&mut self, word: ToKeeper, now: Instant) -> bool {
+        self.asked.retain(|(asked, at)| {
+            let again_after = match asked {
+                ToKeeper::Retry => RETRY_AGAIN_AFTER,
+                _ => CHECK_AGAIN_AFTER,
+            };
+            now.saturating_duration_since(*at) < again_after
+        });
+        let news = self.asked.iter().all(|(asked, _)| *asked != word);
+        if news {
             self.asked.push((word, now));
             self.actions.push(Action::Keeper(word));
+            self.check_begins(now);
+        }
+        news
+    }
+
+    fn check_begins(&mut self, now: Instant) {
+        let line = self.keeper.last_check.as_ref();
+        self.check = Some((now, line.map(|(line, _)| line.clone())));
+    }
+
+    /// How the check stands that a client asked for last.
+    fn check_result(&self, now: Instant) -> CheckResult {
+        if self.keeper.installing {
+            return CheckResult::Installing;
+        }
+        match (&self.check, &self.keeper.last_check) {
+            (Some((since, before)), Some((line, result)))
+                if before.as_ref() != Some(line)
+                    || now.saturating_duration_since(*since) >= CHECKED_AFTER =>
+            {
+                result.clone()
+            }
+            _ => CheckResult::Unknown,
         }
     }
 
     fn send_update_status(&mut self) {
-        let status = MainToNetwork::UpdateStatus(self.rolled_back.clone());
+        let status = MainToNetwork::UpdateStatus(self.update_status.clone());
         self.actions.push(Action::ToNetwork(status));
     }
 
@@ -613,6 +671,16 @@ impl MainLoop {
                 ..Counts::new(now)
             };
             self.log(line);
+        }
+        let status = UpdateStatus {
+            rolled_back: self.keeper.rolled_back.clone(),
+            check: self.check_result(now),
+        };
+        if status != self.update_status {
+            self.update_status = status;
+            if self.network.running().is_some() {
+                self.send_update_status();
+            }
         }
         if self.stopping {
             self.network.wanted = None;

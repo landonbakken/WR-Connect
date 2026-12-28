@@ -119,12 +119,8 @@ pub fn find(host: &str, port: u16) -> Vec<SocketAddr> {
 pub fn connect(
     addresses: &[SocketAddr],
     key: &HostKey,
-    take_over: bool,
+    request: Request,
 ) -> Result<Connected, NotConnected> {
-    let request = match take_over {
-        true => Request::TakeOver,
-        false => Request::Check,
-    };
     let mut first = None;
     for address in addresses {
         match wr_connect_net::connect(*address, key, request) {

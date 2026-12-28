@@ -14,7 +14,8 @@ use wr_connect_protocol::framing::{Error, Message};
 use wr_connect_protocol::handshake::{HostKey, MAX_TEXT};
 use wr_connect_protocol::messages::{Cursor, Input, MAX_STAT_US, check_target};
 use wr_connect_protocol::sound::{FULL_KBPS, LOW_KBPS, Packet};
-use wr_connect_update::state::{Failure, MAX_REASON_BYTES};
+use wr_connect_update::state::MAX_REASON_BYTES;
+use wr_connect_update::status::{CheckResult, UpdateStatus};
 
 /// The largest encoded video frame.
 pub const MAX_FRAME_LEN: usize = 4 * 1024 * 1024;
@@ -45,8 +46,8 @@ pub enum MainToNetwork {
     Stats {
         encode_us: u32,
     },
-    /// The version that was rolled back, if any, to tell clients about.
-    UpdateStatus(Option<Failure>),
+    /// What to tell clients with another version.
+    UpdateStatus(UpdateStatus),
     /// Close the connection and exit.
     Stop,
 }
@@ -62,11 +63,15 @@ impl Message for MainToNetwork {
             Self::Sound(packet) => packet.check(),
             Self::Clip(clip) => clip.check(),
             Self::Stats { encode_us } => in_range(*encode_us <= MAX_STAT_US),
-            Self::UpdateStatus(failure) => in_range(
-                failure
-                    .as_ref()
-                    .is_none_or(|failure| failure.reason.len() <= MAX_REASON_BYTES),
-            ),
+            Self::UpdateStatus(status) => {
+                let rolled_back = status.rolled_back.iter().map(|failure| &failure.reason);
+                let check = match &status.check {
+                    CheckResult::Failed(why) => Some(why),
+                    _ => None,
+                };
+                let mut reasons = rolled_back.chain(check);
+                in_range(reasons.all(|reason| reason.len() <= MAX_REASON_BYTES))
+            }
             Self::ClipTaken | Self::Stop => Ok(()),
         }
     }

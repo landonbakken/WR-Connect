@@ -60,6 +60,14 @@ fn exit_codes_and_what_is_printed() {
         thread::sleep(Duration::from_millis(500));
     });
     let key_file = path.to_str().unwrap();
+    // The host is newer, and this program was not installed. An older host is not tried here,
+    // because the program would then ask GitHub for the newest release.
+    let (newer, _events) = Host::listen_as("99.0.0".parse().unwrap(), ANY, key()).unwrap();
+    let old = run(&[&newer.address().to_string(), "--key", key_file]);
+    assert_eq!(old.status.code(), Some(1));
+    let why = text(&old);
+    assert!(why.contains("newer version 99.0.0"), "{why}");
+    assert!(why.contains("does not update itself"), "{why}");
     let lost = run(&[&address, "--key", key_file, "--stats", "--view-only"]);
     host.join().unwrap();
     let left = fs::read_to_string(&path);

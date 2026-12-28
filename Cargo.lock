@@ -1864,6 +1864,7 @@ dependencies = [
  "windows",
  "windows-core",
  "wr-connect-clipboard",
+ "wr-connect-keeper",
  "wr-connect-net",
  "wr-connect-protocol",
  "wr-connect-sound",

@@ -2,13 +2,22 @@
 
 use std::sync::Arc;
 
-use wr_connect_keeper::update::Fetch;
+use wr_connect_keeper::update::{Download, Fetch};
 use wr_connect_setup::update::{self, Installed, LIMITS, Step, Web, look, verified};
+use wr_connect_update::Version;
 
 use super::{Found, Progress, Updates};
 
 pub fn installed() -> Option<Arc<dyn Updates>> {
     Some(Arc::new(Installed::find()?))
+}
+
+pub fn newest() -> Option<Version> {
+    let (mut manifest, mut signature) = (Vec::new(), Vec::new());
+    Web.fetch(&Download::Manifest, &mut manifest).ok()?;
+    Web.fetch(&Download::Signature, &mut signature).ok()?;
+    let release = verified(&manifest, &signature).ok()?;
+    Some(release.version)
 }
 
 impl Updates for Installed {

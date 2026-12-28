@@ -7,7 +7,10 @@ use quinn::{Connection, SendStream};
 use tokio::time::timeout;
 use wr_connect_protocol::clipboard::Clip;
 use wr_connect_protocol::framing::{Message, encode};
-use wr_connect_protocol::handshake::{HostCheck, RESULT_OK, SlowDown, VERSION_BYTES, check_client};
+use wr_connect_protocol::handshake::{
+    HostCheck, MAX_TEXT, PROOF_BYTES, RESULT_OK, SlowDown, VERSION_BYTES, check_client,
+    start_client,
+};
 use wr_connect_protocol::messages::{ClientControl, Cursor, HostControl, Input, Opening, Welcome};
 use wr_connect_protocol::video::{HEADER_LEN, MAX_FRAME_LEN};
 
@@ -132,6 +135,52 @@ fn garbage_for_the_host() {
     }
     let _connected = join(&host);
     wait_connected(&mut events);
+}
+
+/// The right key and another version: it gets one answer, whatever else it sends.
+#[test]
+fn another_version_cannot_do_anything_else() {
+    let (host, mut events) = listen();
+    // Up to the point where the host waits for the request.
+    let other_version = async || {
+        let (endpoint, connection) = session(host.address()).await;
+        let (proof, _) = start_client(&key(), &exported(&connection).unwrap());
+        let (mut send, mut receive) = connection.open_bi().await.unwrap();
+        send.write_all(&proof).await.unwrap();
+        let reply: [u8; 1 + PROOF_BYTES] = read_bytes(&mut receive).await.unwrap();
+        assert_eq!(reply[0], RESULT_OK);
+        send.write_all(&[9; VERSION_BYTES]).await.unwrap();
+        let _: [u8; VERSION_BYTES] = read_bytes(&mut receive).await.unwrap();
+        (endpoint, connection, send, receive)
+    };
+    let input = encode(&Input::ReleaseAll).unwrap();
+    let opening = encode(&Opening { take_over: true }).unwrap();
+    play(async {
+        // Messages of a session, also after a good request, are never read as such.
+        for bytes in [&opening[..], &input, &[1], &[4], &[0], &[255], &[2; 5000]] {
+            let bytes = [bytes, &opening, &input].concat();
+            let (endpoint, connection, mut send, mut receive) = other_version().await;
+            // No stream for input, video, what is copied or files, and QUIC ends it for a datagram.
+            assert!(timeout(ms(50), connection.open_uni()).await.is_err());
+            // The host may answer before it has all of it.
+            let _ = send.write_all(&bytes).await;
+            let header: [u8; 3] = read_bytes(&mut receive).await.unwrap();
+            let length = u16::from_be_bytes([header[1], header[2]]);
+            let answer = receive.read_to_end(MAX_TEXT).await.unwrap();
+            assert_eq!(answer.len(), usize::from(length));
+            say_goodbye(&endpoint).await;
+        }
+        // One that asks for nothing does not stay.
+        let (_endpoint, connection, _send, _receive) = other_version().await;
+        timeout(ms(7000), connection.closed()).await.unwrap();
+    });
+    // Only requests came out of it, and the host is free for others.
+    let _connected = join(&host);
+    wait_for(&mut events, |event| match event {
+        HostEvent::Connected => Some(()),
+        HostEvent::Check | HostEvent::Alive => None,
+        _ => panic!("something else came of it"),
+    });
 }
 
 /// A real client on a host that passes the checks, and then does what the test wants.

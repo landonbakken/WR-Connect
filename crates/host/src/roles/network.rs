@@ -68,7 +68,7 @@ fn hear_main(mut from_main: Receiver<impl Read, MainToNetwork>, host: &Host) -> 
             MainToNetwork::Clip(clip) => host.send_clip(clip),
             MainToNetwork::ClipTaken => host.clip_taken(),
             MainToNetwork::Stats { encode_us } => host.send_stats(encode_us),
-            MainToNetwork::UpdateStatus(rolled_back) => host.set_update_status(rolled_back),
+            MainToNetwork::UpdateStatus(status) => host.set_update_status(status),
             MainToNetwork::Stop => break,
             MainToNetwork::Start { .. } => return Err("It was started twice.".into()),
         }

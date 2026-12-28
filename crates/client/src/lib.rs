@@ -5,6 +5,7 @@
 //! Building it needs FFmpeg and SDL3, which `fetch-libraries` in this folder downloads.
 
 pub mod args;
+pub mod attempt;
 pub mod clipboard;
 pub mod connect;
 #[cfg(windows)]

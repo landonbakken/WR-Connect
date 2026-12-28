@@ -154,7 +154,7 @@ fn session(on: &mut On, view_only: bool, script: impl FnOnce(Player) + Send + 's
         script(player);
     });
 
-    let connected = connect(&[address], &key(), false).unwrap();
+    let connected = connect(&[address], &key(), Request::Check).unwrap();
     let mut last = None;
     let mut total = 0;
     let mut hidden = false;
@@ -460,7 +460,7 @@ fn view_only(on: &mut On) {
 fn taken_over(on: &mut On) {
     let outcome = session(on, false, |mut player| {
         player.play(0..1);
-        let second = connect(&[player.host.address()], &key(), true).unwrap();
+        let second = connect(&[player.host.address()], &key(), Request::TakeOver).unwrap();
         // The first one is gone, and does not come back.
         player.wait_disconnected();
         player.wait(|event| matches!(event, HostEvent::Connected).then_some(()));

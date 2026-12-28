@@ -13,6 +13,7 @@ pub mod layout;
 pub mod manifest;
 pub mod source;
 pub mod state;
+pub mod status;
 pub mod version;
 
 pub use version::{VERSION, Version};

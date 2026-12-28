@@ -6,6 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use sdl3::sys::surface::SDL_SavePNG;
+use wr_connect_client::attempt::Waiting;
 use wr_connect_client::connect::{NOT_FOUND, save_key};
 use wr_connect_client::menu::{Menu, SIZE, Screen, TITLE, Wish};
 use wr_connect_client::session::End;
@@ -52,6 +53,8 @@ fn main() -> Result<(), String> {
         save("ready", &mut menu)?;
         menu.grant(Wish::Connect, || true);
         save("connecting", &mut menu)?;
+        menu.waiting = Some(Waiting::InUse);
+        save("updating-host", &mut menu)?;
         menu.grant(Wish::Back, || true);
         menu.grant(Wish::ChangeHost, || true);
         save("change-host", &mut menu)?;

@@ -7,7 +7,7 @@ use std::thread;
 
 use wr_connect_client::connect::{connect, explain, read_key};
 use wr_connect_net::{Host, NotConnected};
-use wr_connect_protocol::handshake::HostKey;
+use wr_connect_protocol::handshake::{HostKey, Request};
 
 /// Any free port on this PC only.
 const ANY: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
@@ -86,14 +86,14 @@ fn a_wrong_key_and_a_host_in_use() {
     let address = [host.address()];
 
     let wrong = HostKey::from_random([8; 32]);
-    let why = refusal(connect(&address, &wrong, false));
+    let why = refusal(connect(&address, &wrong, Request::Check));
     let wanted = "The host says that the host key is wrong. The key file was not changed.";
     assert_eq!(why, wanted);
 
-    let first = connect(&address, &key(), false).unwrap();
-    let why = refusal(connect(&address, &key(), false));
+    let first = connect(&address, &key(), Request::Check).unwrap();
+    let why = refusal(connect(&address, &key(), Request::Check));
     assert!(why.contains("--take-over"), "{why}");
-    let second = connect(&address, &key(), true);
+    let second = connect(&address, &key(), Request::TakeOver);
     assert!(second.is_ok());
     drop(first);
 }

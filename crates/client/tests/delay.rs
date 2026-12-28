@@ -21,7 +21,7 @@ use common::{ANY, clip, frame, key, split};
 /// Sends the frames at 60 a second and prints the times.
 fn measure(name: &str, frames: &[Vec<u8>], keyframe_every: usize) {
     let (host, mut events) = Host::listen(ANY, key()).unwrap();
-    let connected = connect(&[host.address()], &key(), false).unwrap();
+    let connected = connect(&[host.address()], &key(), Request::Check).unwrap();
     let (client, video) = (connected.client, connected.video);
     let start = Instant::now();
     let stats = Stats::new(start);

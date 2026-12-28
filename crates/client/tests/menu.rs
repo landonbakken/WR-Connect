@@ -19,14 +19,17 @@ use sdl3::sys::events::{
     SDL_TextInputEvent,
 };
 use wr_connect_client::args::{self, Begin, Command};
+use wr_connect_client::attempt::{Attempt, Newest, Trouble, Waiting};
 use wr_connect_client::connect::{KEY_FILE, read_key, save_key};
-use wr_connect_client::menu::{Menu, Screen, TITLE, Wish, run};
+use wr_connect_client::menu::{Menu, Screen, TITLE, Wish, run, wait_for};
 use wr_connect_client::settings::{SETTINGS_FILE, Settings};
 use wr_connect_client::ui::Ui;
 use wr_connect_client::update::{self, Found, Next, Progress, Updates};
 use wr_connect_client::window::Window;
 use wr_connect_net::{Host, HostEvent, HostEvents};
-use wr_connect_protocol::handshake::HostKey;
+use wr_connect_protocol::handshake::{HostKey, Request};
+use wr_connect_update::state::Failure;
+use wr_connect_update::status::UpdateStatus;
 
 mod common;
 use common::{ANY, clip, frame, key};
@@ -213,7 +216,7 @@ fn from_the_menu_to_a_session_and_back(sdl: &Sdl) {
     let clipboard = sdl.video().unwrap().clipboard();
     assert_eq!(sdl.video().unwrap().current_video_driver(), "dummy");
     clipboard.set_clipboard_text(&key().to_text()).unwrap();
-    run(sdl, Some(&folder), None, Begin::Fresh).unwrap();
+    run(sdl, Some(&folder), None, None, Begin::Fresh).unwrap();
     script.join().unwrap();
 }
 
@@ -353,7 +356,7 @@ fn updated(sdl: &Sdl, folder: &Path, at: u32, script: impl FnOnce(&User) + Send)
             // It ends by itself. Closing the window would be the user's doing.
             std::mem::forget(user);
         });
-        run(sdl, Some(folder), Some(fake.clone()), Begin::Fresh).unwrap();
+        run(sdl, Some(folder), Some(fake.clone()), None, Begin::Fresh).unwrap();
         script.join().unwrap();
     });
     assert_eq!(fake.looks.load(Ordering::Relaxed), at);
@@ -402,7 +405,7 @@ fn an_update_goes_on_by_itself(sdl: &Sdl) {
         user.press(Keycode::Return, Mod::NOMOD);
         std::mem::forget(user);
     });
-    run(sdl, Some(&folder), Some(fake.clone()), begin).unwrap();
+    run(sdl, Some(&folder), Some(fake.clone()), None, begin).unwrap();
     script.join().unwrap();
     assert_eq!(fake.looks.load(Ordering::Relaxed), 1);
     let words = format!("{:?}", fake.words.lock().unwrap());
@@ -424,12 +427,147 @@ fn an_update_goes_on_by_itself(sdl: &Sdl) {
         drop(user);
     });
     let fake = Arc::new(Fake::default());
-    run(sdl, Some(&folder), Some(fake.clone()), begin).unwrap();
+    run(sdl, Some(&folder), Some(fake.clone()), None, begin).unwrap();
     script.join().unwrap();
     assert_eq!(fake.looks.load(Ordering::Relaxed), 0);
     assert!(fake.proofs.load(Ordering::Relaxed) > 0);
     let saved = Settings::load(&folder.join(SETTINGS_FILE));
     assert_eq!(saved.host, Some(address));
+}
+
+/// The other version of a host in these tests.
+fn play(version: &str, at: SocketAddr) -> (Host, HostEvents) {
+    Host::listen_as(version.parse().unwrap(), at, key()).unwrap()
+}
+
+/// Runs the client with this host until the user closes the window.
+fn with_host(
+    sdl: &Sdl,
+    address: SocketAddr,
+    newest: Option<Newest>,
+    script: impl FnOnce(&User) + Send,
+) {
+    let folder = folder("menu-versions");
+    save_key(&folder.join(KEY_FILE), &key()).unwrap();
+    let user = User(sdl.event().unwrap().event_sender());
+    thread::scope(|scope| {
+        scope.spawn(move || script(&user));
+        let begin = Begin::Connect(address.to_string());
+        run(sdl, Some(&folder), None, newest, begin).unwrap();
+    });
+}
+
+/// The older host is asked once, goes away, and comes back with the same version. Then there is a
+/// session without the user.
+fn an_older_host_is_updated(sdl: &Sdl) {
+    let (host, mut events) = play("0.0.1", ANY);
+    let address = host.address();
+    with_host(sdl, address, None, move |_user| {
+        let mut checks = 0;
+        let end = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < end {
+            match events.wait().unwrap() {
+                HostEvent::Check => checks += 1,
+                HostEvent::Alive => {}
+                _ => panic!("something else came from a client of another version"),
+            }
+        }
+        assert_eq!(checks, 1);
+        drop(host);
+        drop(events);
+        let (host, mut events) = Host::listen(address, key()).unwrap();
+        connected(&mut events);
+        host.send_frame(frame(0, true, 0, &clip()[0]));
+        thread::sleep(Duration::from_millis(300));
+    });
+}
+
+/// *Try again* asks for the version that failed.
+fn try_again_reaches_the_host(sdl: &Sdl) {
+    let (host, mut events) = play("0.0.1", ANY);
+    host.set_update_status(UpdateStatus {
+        rolled_back: Some(Failure {
+            version: "9.0.0".parse().unwrap(),
+            reason: "It did not start.".into(),
+        }),
+        ..Default::default()
+    });
+    with_host(sdl, host.address(), None, move |user| {
+        let mut wait = |retry: bool| {
+            let end = Instant::now() + LIMIT;
+            loop {
+                match events.wait().unwrap() {
+                    HostEvent::Check if !retry => break,
+                    HostEvent::Retry if retry => break,
+                    _ => assert!(Instant::now() < end, "it did not ask"),
+                }
+            }
+        };
+        wait(false);
+        thread::sleep(Duration::from_millis(500));
+        user.press(Keycode::Return, Mod::NOMOD);
+        wait(true);
+        // Escape cancels the waiting, or closing the window would take longer.
+        thread::sleep(Duration::from_millis(500));
+        user.press(Keycode::Escape, Mod::NOMOD);
+    });
+}
+
+/// From the command line there is no window before the host has to update.
+fn waiting_without_the_menu_can_be_closed(sdl: &Sdl) {
+    let (host, _events) = play("0.0.1", ANY);
+    let address = ("127.0.0.1".into(), host.address().port());
+    let key = Arc::new(key());
+    let (attempt, thread) = Attempt::start(address, key, Request::Check, None, None, || true);
+    let user = User(sdl.event().unwrap().event_sender());
+    let script = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(1500));
+        drop(user);
+    });
+    let result = wait_for(|| Ok(sdl.clone()), &attempt).unwrap();
+    assert!(matches!(result, Err(Trouble::Cancelled)));
+    assert_eq!(attempt.waiting(), Some(Waiting::Updating));
+    script.join().unwrap();
+    // It hears of that, and does not go on for minutes.
+    drop(attempt);
+    let start = Instant::now();
+    thread.join().unwrap();
+    assert!(start.elapsed() < Duration::from_secs(2));
+}
+
+/// Draws the screen that the menu is on after connecting, and returns why it failed.
+fn why_it_failed(menu: &mut Menu) -> String {
+    let end = Instant::now() + LIMIT;
+    while matches!(menu.screen, Screen::Connecting) {
+        assert!(menu.connected().is_none());
+        assert!(Instant::now() < end, "it still waits");
+        thread::sleep(PAUSE);
+    }
+    match &menu.screen {
+        Screen::Failed { why, .. } => why.clone(),
+        _ => panic!("it did not fail"),
+    }
+}
+
+fn a_newer_host_and_a_test_build_have_plain_words() {
+    let fail = |host: &Host, newest: Option<Newest>| {
+        let mut menu = Menu::new(None);
+        menu.newest = newest;
+        menu.address = host.address().to_string();
+        menu.key = key().to_text();
+        menu.grant(Wish::Connect, || true);
+        why_it_failed(&mut menu)
+    };
+    let (host, _events) = play("99.0.0", ANY);
+    let why = fail(&host, None);
+    assert!(
+        why.contains("newer version 99.0.0") && why.contains("Setup.exe"),
+        "{why}"
+    );
+
+    let (host, _events) = play("0.0.1", ANY);
+    let why = fail(&host, Some(|| "0.0.2".parse().ok()));
+    assert!(why.contains("newest release is 0.0.2"), "{why}");
 }
 
 // One test, because SDL must stay on the thread that started it.
@@ -439,10 +577,14 @@ fn the_menu() {
     sdl3::hint::set("SDL_AUDIO_DRIVER", "dummy");
     sdl3::hint::set("SDL_RENDER_DRIVER", "software");
     no_error_repeats_a_key();
+    a_newer_host_and_a_test_build_have_plain_words();
     let sdl = sdl3::init().unwrap();
     the_painter_draws(&sdl);
     a_key_does_not_come_back(&sdl);
     from_the_menu_to_a_session_and_back(&sdl);
     trouble_has_plain_words(&sdl);
     an_update_goes_on_by_itself(&sdl);
+    an_older_host_is_updated(&sdl);
+    try_again_reaches_the_host(&sdl);
+    waiting_without_the_menu_can_be_closed(&sdl);
 }

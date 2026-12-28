@@ -16,6 +16,7 @@ use wr_connect_protocol::handshake::{
 use wr_connect_protocol::messages::{Cursor, Input};
 use wr_connect_update::VERSION;
 use wr_connect_update::state::Failure;
+use wr_connect_update::status::{CheckResult, UpdateStatus};
 
 use super::*;
 use crate::NotConnected;
@@ -179,14 +180,18 @@ fn older_host() {
     let (host, mut events) = listen();
     let (status, text) = ask(&host, Request::Status);
     assert_eq!(status, Some(Status::Fine));
-    assert!(text.contains("has not updated"), "{text}");
+    assert!(text.contains("looking for an update"), "{text}");
     assert_eq!(ask(&host, Request::Check).0, Some(Status::Fine));
     assert!(matches!(next(&mut events), HostEvent::Check));
 
-    host.set_update_status(Some(Failure {
-        version: newer(),
-        reason: "It did not start.".into(),
-    }));
+    let rolled_back = |version, reason: &str| UpdateStatus {
+        rolled_back: Some(Failure {
+            version,
+            reason: reason.into(),
+        }),
+        ..Default::default()
+    };
+    host.set_update_status(rolled_back(newer(), "It did not start."));
     let (status, text) = ask(&host, Request::Status);
     assert_eq!(status, Some(Status::Failed));
     assert!(text.ends_with(": It did not start."), "{text}");
@@ -194,12 +199,63 @@ fn older_host() {
     assert!(matches!(next(&mut events), HostEvent::Retry));
 
     // An older version that failed says nothing about the client's.
-    host.set_update_status(Some(Failure {
-        version: VERSION,
-        reason: String::new(),
-    }));
-    assert_eq!(ask(&host, Request::TakeOver).0, Some(Status::Fine));
+    host.set_update_status(rolled_back(VERSION, ""));
+    assert_eq!(ask(&host, Request::Check).0, Some(Status::Fine));
     assert!(matches!(next(&mut events), HostEvent::Check));
+
+    // How the check went. A new request does not hear of the one before.
+    for (check, status, words) in [
+        (CheckResult::Installing, Status::Fine, "installing"),
+        (CheckResult::Nothing, Status::Failed, "no newer release"),
+        (
+            CheckResult::Failed("No disk.".into()),
+            Status::Failed,
+            "No disk.",
+        ),
+    ] {
+        host.set_update_status(UpdateStatus {
+            rolled_back: None,
+            check,
+        });
+        let (answer, text) = ask(&host, Request::Status);
+        assert_eq!(answer, Some(status));
+        assert!(text.contains(words), "{text}");
+        assert_eq!(ask(&host, Request::Check).0, Some(Status::Fine));
+        assert!(matches!(next(&mut events), HostEvent::Check));
+    }
+}
+
+/// The host is for several people, so nobody is disconnected for somebody else's update.
+#[test]
+fn an_update_never_ends_a_session() {
+    let (host, mut events) = listen();
+    let used = join(&host);
+    wait_connected(&mut events);
+    // An older client does not ask for anything.
+    let older = "0.0.1".parse().unwrap();
+    let why = error(connect_as(older, host.address(), &key(), Request::TakeOver));
+    let host_is_newer = NotConnected::OtherVersion {
+        host: VERSION,
+        answer: None,
+    };
+    assert_eq!(why, host_is_newer);
+    for request in [Request::Check, Request::Retry, Request::Status] {
+        let (status, text) = ask(&host, request);
+        assert_eq!(status, Some(Status::InUse));
+        assert!(text.contains("updates by itself"), "{text}");
+    }
+    assert!(matches!(next(&mut events), HostEvent::Check));
+    assert!(matches!(next(&mut events), HostEvent::Retry));
+    used.client.input(Input::ReleaseAll);
+    assert!(matches!(next(&mut events), HostEvent::Input(_)));
+    // Whoever has no key learns nothing, whatever the version.
+    let wrong = error(connect_as(
+        newer(),
+        host.address(),
+        &wrong_key(),
+        Request::Check,
+    ));
+    assert_eq!(wrong, NotConnected::Refused(Refused::WrongKey));
 }
 
 #[test]

@@ -2,6 +2,7 @@
 //! How it is done is in the system's own file.
 
 use std::ffi::OsString;
+use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{self, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -10,6 +11,7 @@ use std::time::Duration;
 
 use wr_connect_update::Version;
 
+use crate::attempt::Newest;
 use crate::menu::updating;
 use crate::session::closes;
 use crate::ui::Ui;
@@ -55,6 +57,13 @@ pub fn installed() -> Option<Arc<dyn Updates>> {
     None
 }
 
+/// The version of the newest release, for [`crate::attempt`]. Every client may ask, also one that was
+/// not installed: only that one can be newer than all releases.
+#[cfg(windows)]
+pub const NEWEST: Option<Newest> = Some(windows::newest);
+#[cfg(not(windows))]
+pub const NEWEST: Option<Newest> = None;
+
 /// Lets this version prove itself meanwhile, once its window was drawn.
 pub fn report(updates: Option<&Arc<dyn Updates>>) {
     if let Some(updates) = updates.cloned() {
@@ -74,6 +83,15 @@ pub struct Trouble {
     pub what: &'static str,
     pub why: String,
 }
+
+impl fmt::Display for Trouble {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{} {}", self.what, self.why)
+    }
+}
+
+/// For a client that was not installed and meets a newer host.
+pub const NEVER_UPDATES: &str = "It was not installed, so it does not update itself.";
 
 const NOT_LOOKED: &str = "WR-Connect could not look for an update.";
 const NOT_UPDATED: &str = "WR-Connect could not be updated.";

@@ -9,6 +9,8 @@ use wr_connect_host::link::messages::{
 use wr_connect_host::roles::main_loop::*;
 use wr_connect_protocol::messages::Input;
 use wr_connect_update::contract::{ALIVE_EVERY, ToKeeper};
+use wr_connect_update::state::Failure;
+use wr_connect_update::status::CheckResult;
 
 const SECOND: Duration = Duration::from_secs(1);
 
@@ -39,9 +41,9 @@ fn name(action: &Action) -> String {
             MainToNetwork::Clip(_) => "network: clip".into(),
             MainToNetwork::ClipTaken => "network: clip taken".into(),
             MainToNetwork::Stats { encode_us } => format!("network: stats {encode_us}"),
-            MainToNetwork::UpdateStatus(failure) => match failure {
+            MainToNetwork::UpdateStatus(status) => match &status.rolled_back {
                 Some(failure) => format!("network: rolled back {}", failure.reason),
-                None => "network: nothing rolled back".into(),
+                None => format!("network: update {:?}", status.check),
             },
             MainToNetwork::Stop => "network: stop".into(),
         },
@@ -209,6 +211,88 @@ fn stop_releases_everything_then_exits() {
     assert_eq!(test.ended(2), ["kill 2"]);
     assert_eq!(test.ended(1), ["kill 1", "exit"]);
     assert_eq!(test.event(Event::Tick), [""; 0]);
+}
+
+fn news(line: &str, result: CheckResult) -> Event {
+    Event::Keeper(KeeperNews {
+        last_check: Some((line.into(), result)),
+        ..Default::default()
+    })
+}
+
+#[test]
+fn clients_hear_how_the_check_went() {
+    let nothing = || news("12:00 nothing", CheckResult::Nothing);
+    let mut test = Test::running();
+    // From before anybody asked.
+    assert!(test.event(nothing()).is_empty());
+    let asked = test.network(1, NetworkToMain::Check);
+    assert_eq!(asked, ["keeper Check"]);
+    // The keeper says nothing when the result is the same again, so that takes a while.
+    assert!(test.wait(CHECKED_AFTER - SECOND, &[1, 2]).is_empty());
+    let told = test.wait(SECOND, &[1, 2]);
+    assert_eq!(told, ["network: update Nothing"]);
+
+    // The next request begins afresh, and a new line is a result at once.
+    test.wait(CHECK_AGAIN_AFTER, &[1, 2]);
+    let asked = test.network(1, NetworkToMain::Check);
+    assert_eq!(asked, ["keeper Check", "network: update Unknown"]);
+    let why = CheckResult::Failed("No disk.".into());
+    let told = test.event(news("12:01 failed", why));
+    assert_eq!(told, ["network: update Failed(\"No disk.\")"]);
+
+    // A download can be seen, and so can a version that was given up on.
+    let installing = Event::Keeper(KeeperNews {
+        installing: true,
+        ..Default::default()
+    });
+    assert_eq!(test.event(installing), ["network: update Installing"]);
+    let rolled_back = Event::Keeper(KeeperNews {
+        rolled_back: Some(Failure {
+            version: "9.0.0".parse().unwrap(),
+            reason: "it crashed".into(),
+        }),
+        ..Default::default()
+    });
+    assert_eq!(test.event(rolled_back), ["network: rolled back it crashed"]);
+}
+
+/// The keeper keeps the request until the session is over, so nothing from before is its result.
+#[test]
+fn a_check_waits_for_the_end_of_the_session() {
+    let mut test = Test::connected();
+    test.event(news("12:00 nothing", CheckResult::Nothing));
+    test.network(1, NetworkToMain::Check);
+    let told = test.wait(CHECKED_AFTER * 2, &[1, 2]);
+    assert!(told.contains(&"network: update Nothing".into()));
+    let ended = test.network(1, NetworkToMain::Disconnected);
+    assert!(ended.contains(&"keeper Alive".into()));
+    assert!(ended.contains(&"network: update Unknown".into()));
+    let told = test.wait(CHECKED_AFTER, &[1, 2]);
+    assert_eq!(told, ["network: update Nothing"]);
+}
+
+#[test]
+fn requests_that_come_too_often_never_reach_the_keeper() {
+    let mut test = Test::running();
+    let (mut checks, mut retries) = (0, 0);
+    for _ in 0..600 {
+        test.now += SECOND / 10;
+        test.network(1, NetworkToMain::Alive);
+        test.agent(2, AgentToMain::Alive);
+        for message in [NetworkToMain::Check, NetworkToMain::Retry] {
+            for word in test.network(1, message) {
+                checks += u32::from(word == "keeper Check");
+                retries += u32::from(word == "keeper Retry");
+            }
+        }
+    }
+    // In a minute.
+    assert_eq!((checks, retries), (6, 1));
+    // Trying again too soon at least looks for a newer version.
+    test.now += CHECK_AGAIN_AFTER;
+    let asked = test.network(1, NetworkToMain::Retry);
+    assert!(asked.contains(&"keeper Retry".into()) || asked.contains(&"keeper Check".into()));
 }
 
 /// A small fixed-seed generator, so a failure can be repeated.

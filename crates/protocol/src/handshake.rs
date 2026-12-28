@@ -73,8 +73,26 @@
 //!   in the certificate or the TLS server name.
 //! - Without a [`Ready`], allow no other stream or datagram. Close if a step takes too long,
 //!   also after the key check.
-//! - A host that is in use still answers other connections up to here. Only
-//!   [`Request::TakeOver`] may end a session before the versions match.
+//! - A host that is in use still answers other connections up to here. None of them may end a
+//!   session before the versions match.
+//! - Until then a client can only learn the host's version, ask how its update stands, and ask it to
+//!   check. What else it sends is never read, and the connection ends with the answer.
+//!
+//! # What all versions share
+//!
+//! **Everything on this page is hard to change**, because a client must be able to update a host of
+//! any age: the order, the lengths, the cryptography, and the numbers and meanings of [`Request`]
+//! and [`Status`]. Hosts since 0.1.2 are installed with it. Everything after the version check may
+//! change with each release.
+//!
+//! What a client can rely on, also from a host of version 0.1.6:
+//!
+//! - [`Request::Check`] once, and then [`Request::Status`] every few seconds on a new connection
+//!   each, until the versions match or the client gives up.
+//! - A host up to 0.1.6 answers [`Status::Failed`] only for a version that was rolled back, or if it
+//!   is overloaded. That it found nothing newer, or could not download it, looks like
+//!   [`Status::Fine`] there. Later ones answer [`Request::Status`] with `Failed` for these too.
+//! - After [`Request::Retry`], the next answers can still be about the failure before it.
 
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
@@ -396,9 +414,9 @@ impl Mismatch {
     }
 }
 
-/// All that a client may ask of a host with another version. Only `TakeOver` may disconnect
-/// another computer. While one is connected, the host answers the others with [`Status::InUse`],
-/// and the update that `Check` or `Retry` asks for waits until that computer is done.
+/// All that a client may ask of a host with another version. While a computer is connected, the host
+/// answers the others with [`Status::InUse`], and the update that `Check` or `Retry` asks for waits
+/// until that computer is done.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Request {
@@ -408,8 +426,8 @@ pub enum Request {
     Check = 2,
     /// Try again the version that was rolled back.
     Retry = 3,
-    /// End the session of the computer that is connected, if there is one, and tell it why. Then
-    /// do the same as `Check`, and nothing else. Send it only when the owner has agreed.
+    /// The same as `Check`. Hosts up to 0.1.6 also end the session of the computer that is
+    /// connected, so clients never send it to a host with another version.
     TakeOver = 4,
 }
 
@@ -419,15 +437,16 @@ pub enum Request {
 pub enum Status {
     /// Nothing is wrong. Connect again in a while to see whether the version has changed.
     Fine = 1,
-    /// The update failed or was rolled back. The text says why. Offer *Try again*.
+    /// The update failed or was rolled back, or there is nothing newer. The text says why. Offer
+    /// *Try again*.
     ///
-    /// Only for a failed version that is the client's own ([`Asked::theirs`]) or newer. After an
-    /// older one failed, the client's version may still work, so the answer is `Fine`.
+    /// A rolled back version counts only if it is the client's own ([`Asked::theirs`]) or newer.
+    /// After an older one failed, the client's version may still work.
     Failed = 2,
     /// The host is too old for this request.
     UnknownRequest = 3,
     /// Another computer is connected, which holds the update back. This goes before `Fine` and
-    /// `Failed`. Ask the owner whether to send [`Request::TakeOver`] on a new connection.
+    /// `Failed`.
     InUse = 4,
 }
 

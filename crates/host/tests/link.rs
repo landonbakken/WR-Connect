@@ -11,6 +11,7 @@ use wr_connect_protocol::handshake::HostKey;
 use wr_connect_protocol::messages::Input;
 use wr_connect_update::VERSION;
 use wr_connect_update::state::Failure;
+use wr_connect_update::status::{CheckResult, UpdateStatus};
 
 fn frame(data: Vec<u8>) -> Frame {
     Frame {
@@ -29,10 +30,13 @@ fn start(port: u16) -> MainToNetwork {
 }
 
 fn rolled_back(length: usize) -> MainToNetwork {
-    MainToNetwork::UpdateStatus(Some(Failure {
-        version: VERSION,
-        reason: "x".repeat(length),
-    }))
+    MainToNetwork::UpdateStatus(UpdateStatus {
+        rolled_back: Some(Failure {
+            version: VERSION,
+            reason: "x".repeat(length),
+        }),
+        check: CheckResult::Nothing,
+    })
 }
 
 /// The error for `bytes`, which must be about the message and not repeat it.

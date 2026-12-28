@@ -25,7 +25,7 @@ use wr_connect_protocol::messages::{
 };
 use wr_connect_protocol::sound::Packet;
 use wr_connect_protocol::video::{Frame, FrameInfo, KeyframeLimit};
-use wr_connect_update::state::Failure;
+use wr_connect_update::status::{CheckResult, UpdateStatus};
 use wr_connect_update::{VERSION, Version};
 
 use crate::clipboard;
@@ -126,7 +126,7 @@ pub(crate) type Given = (u32, Frame);
 
 /// What the caller tells and knows. It holds no sender of events, so they end with the work.
 pub(crate) struct Told {
-    rolled_back: Mutex<Option<Failure>>,
+    update: Mutex<UpdateStatus>,
     /// Only the newest of each matters.
     shape: watch::Sender<Option<Cursor>>,
     pub(crate) place: watch::Sender<Option<Cursor>>,
@@ -162,7 +162,9 @@ impl Host {
         Self::listen_as(VERSION, address, key)
     }
 
-    pub(crate) fn listen_as(
+    /// Plays a host with another version, for tests.
+    #[doc(hidden)]
+    pub fn listen_as(
         version: Version,
         address: SocketAddr,
         key: HostKey,
@@ -237,9 +239,9 @@ impl Host {
         self.told.clip_taken.notify_one();
     }
 
-    /// The version that was rolled back, if any, to tell clients about.
-    pub fn set_update_status(&self, rolled_back: Option<Failure>) {
-        *lock(&self.told.rolled_back) = rolled_back;
+    /// What to tell clients with another version.
+    pub fn set_update_status(&self, status: UpdateStatus) {
+        *lock(&self.told.update) = status;
     }
 }
 
@@ -256,7 +258,7 @@ pub(crate) fn parts(
     let (events, receiver) = mpsc::channel(EVENTS);
     let (frames, seat) = mpsc::unbounded_channel();
     let told = Arc::new(Told {
-        rolled_back: Mutex::default(),
+        update: Mutex::default(),
         shape: watch::Sender::new(None),
         place: watch::Sender::new(None),
         encode_us: watch::Sender::new(0),
@@ -467,59 +469,64 @@ impl Shared {
         }
     }
 
+    /// Never ends a session, whatever is asked: the host is for several people, and an update can
+    /// wait until whoever is connected is done.
     async fn answer(&self, asked: Asked) -> Vec<u8> {
         let request = asked.request();
-        // If it takes too long it must not happen later, when nobody expects it any more.
-        let in_time = timeout(STEP, async {
-            match request {
-                Request::Status => {}
-                Request::Check => self.emit(HostEvent::Check).await,
-                Request::Retry => self.emit(HostEvent::Retry).await,
-                Request::TakeOver => {
-                    drop(self.free_seat().await);
-                    self.emit(HostEvent::Check).await;
-                }
+        let event = match request {
+            Request::Status => None,
+            Request::Check | Request::TakeOver => Some(HostEvent::Check),
+            Request::Retry => Some(HostEvent::Retry),
+        };
+        let asks = event.is_some();
+        if let Some(event) = event {
+            // If it takes too long it must not happen later, when nobody expects it any more.
+            let in_time = timeout(STEP, self.emit(event)).await.is_ok();
+            if !in_time {
+                let text = "The host is too busy to look for an update. Try again in a minute.";
+                return asked.answer(Status::Failed, text);
             }
-        });
-        let in_time = in_time.await.is_ok();
+        }
         if self.seat.try_lock().is_err() {
-            let text = match in_time || request != Request::TakeOver {
-                true => {
-                    "A computer is connected to the host, or was until a few seconds ago, so the \
-                     host cannot update yet."
-                }
-                false => {
-                    "The host could not disconnect the other computer yet. Try again in a few \
-                     seconds."
-                }
-            };
+            let text = "Another computer is connected to the host, or was until a few seconds ago. \
+                        The host updates by itself once nobody is connected.";
             return asked.answer(Status::InUse, text);
         }
-        if !in_time {
-            let text = "The host is too busy to look for an update. Try again in a minute.";
-            return asked.answer(Status::Failed, text);
+        let status = lock(&self.told.update).clone();
+        if let Some(failure) = status.rolled_back
+            && failure.version >= asked.theirs()
+            && request != Request::Retry
+        {
+            let text = format!(
+                "The host could not update to version {}: {}",
+                failure.version, failure.reason
+            );
+            return asked.answer(Status::Failed, &text);
         }
-        let failure = lock(&self.told.rolled_back).clone();
-        match failure {
-            Some(failure) if failure.version >= asked.theirs() && request != Request::Retry => {
-                let text = format!(
-                    "The host could not update to version {}: {}",
-                    failure.version, failure.reason
-                );
-                asked.answer(Status::Failed, &text)
+        // What is known is from before this request.
+        if asks {
+            return asked.answer(Status::Fine, LOOKING);
+        }
+        let (status, text) = match status.check {
+            CheckResult::Unknown => (Status::Fine, LOOKING.into()),
+            CheckResult::Installing => {
+                let text = "The host is installing an update. Try again in a minute.";
+                (Status::Fine, text.into())
             }
-            // Whether there is an update, and how far it is, is not known here.
-            _ if request == Request::Status => asked.answer(
-                Status::Fine,
-                "The host has not updated yet. Try again in a minute.",
-            ),
-            _ => asked.answer(
-                Status::Fine,
-                "The host is looking for an update. Try again in a minute.",
-            ),
-        }
+            CheckResult::Nothing => {
+                let text = format!(
+                    "It found no newer release. Version {} may not be released yet.",
+                    asked.theirs()
+                );
+                (Status::Failed, text)
+            }
+            CheckResult::Failed(why) => (Status::Failed, format!("It could not update. {why}")),
+        };
+        asked.answer(status, &text)
     }
 }
+
+const LOOKING: &str = "The host is looking for an update. Try again in a minute.";
 
 /// The one client.
 struct Seated {
