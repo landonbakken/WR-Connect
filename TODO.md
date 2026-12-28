@@ -95,7 +95,7 @@ Until connecting before sign-in is confirmed, WR-Connect must not be the owner's
   Design: `crates/update/src/contract.rs`. Until then these need an installer run.
 - Give the owner a short summary of the host's security design and finish gaps: validate every message between roles; any dead role, service included, returns within 10 s. `[design]`
 - Owner try-out while connected: UAC, lock and unlock, sign out and in, switch users, each also with a key held. The code follows all of these; sessions that are not on the monitor, such as Remote Desktop, are not followed.
-- Write the owner's host setup guide. Done when it covers every host risk in §13 and keeping another way in.
+- Owner: go through *Set up the host* in [docs/HOST.md](docs/HOST.md) once at the host. Not checked on a real PC: names in the BIOS and in Windows' settings, a dummy plug, a monitor that is switched off.
 
 ### Heavy tests
 
