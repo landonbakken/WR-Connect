@@ -1,5 +1,5 @@
 use std::path::Path;
-use wr_connect_update::layout::{Layout, SERVICE_NAME};
+use wr_connect_update::layout::{ClientLayout, Layout, SERVICE_NAME};
 use wr_connect_update::source::{MANIFEST_FILE, latest_url, package_url};
 use wr_connect_update::{VERSION, Version, title};
 
@@ -40,6 +40,21 @@ fn install_folders() {
     assert_eq!(
         layout.state_file(),
         data.join("WR-Connect").join("state.json")
+    );
+}
+
+#[test]
+fn client_folders() {
+    let local = Path::new("local");
+    let layout = ClientLayout::new(local);
+    // Not `local\\WR-Connect`, which holds the settings and the host key.
+    let ours = local.join("Programs").join("WR-Connect");
+    assert_eq!(layout.starter_exe(), ours.join("WR-Connect.exe"));
+    assert_eq!(
+        layout.client_exe(VERSION),
+        ours.join("versions")
+            .join(env!("CARGO_PKG_VERSION"))
+            .join("wr-connect-client.exe")
     );
 }
 

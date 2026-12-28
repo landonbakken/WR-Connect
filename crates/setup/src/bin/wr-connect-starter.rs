@@ -1,0 +1,43 @@
+//! What the shortcut starts, installed as `WR-Connect.exe`. It stays the same when the client's
+//! version changes, so shortcuts and taskbar pins keep working. It also removes the client.
+
+#![windows_subsystem = "windows"]
+
+use std::process::ExitCode;
+use wr_connect_setup::install::{Places, remove_starter_after_exit, start};
+use wr_connect_setup::uninstall::{WORD, uninstall};
+use wr_connect_setup::windows_parts::{
+    ask, only_system_libraries, show_done, show_error, system32,
+};
+use wr_connect_update::Outcome;
+
+fn main() -> ExitCode {
+    let mut words = std::env::args_os().skip(1).peekable();
+    let run = || {
+        only_system_libraries()?;
+        let places = Places::real()?;
+        if words.peek().is_some_and(|word| word == WORD) {
+            remove(&places)
+        } else {
+            start(&places.layout, words)
+        }
+    };
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(why) => {
+            show_error(&why);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn remove(places: &Places) -> Outcome<()> {
+    let question = "WR-Connect will be removed from this computer.\n\n\
+                    Also delete your settings, the saved host key and files copied from the host?";
+    let Some(with_data) = ask(question) else {
+        return Ok(());
+    };
+    uninstall(places, with_data)?;
+    show_done("WR-Connect was removed.");
+    remove_starter_after_exit(&places.layout, &system32()?)
+}

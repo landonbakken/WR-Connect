@@ -1917,6 +1917,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "wr-connect-setup"
+version = "0.1.6"
+dependencies = [
+ "windows",
+ "wr-connect-update",
+]
+
+[[package]]
 name = "wr-connect-sound"
 version = "0.1.6"
 dependencies = [

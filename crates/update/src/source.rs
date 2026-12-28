@@ -15,6 +15,10 @@ pub const MANIFEST_FILE: &str = "release-manifest.json";
 pub const SIGNATURE_FILE: &str = "release-manifest.json.sig";
 /// The host program, both as a release file and once installed.
 pub const HOST_FILE: &str = "wr-connect-host.exe";
+/// The Windows client with its libraries, as one program that installs it.
+pub const CLIENT_SETUP_FILE: &str = "WR-Connect-Setup.exe";
+/// The licences of everything in the programs. Not in the manifest, because no program fetches it.
+pub const NOTICES_FILE: &str = "WR-Connect-Notices.txt";
 
 /// Largest downloads allowed. Stop reading as soon as one is passed.
 pub const MAX_MANIFEST_BYTES: u64 = 64 * 1024;

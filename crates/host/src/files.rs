@@ -67,7 +67,7 @@ pub fn check_tree(path: &Path) -> Outcome<()> {
 }
 
 /// Tries for about 5 seconds, because Windows or a virus scanner can hold a program for a moment.
-fn retry<T, E>(mut action: impl FnMut() -> Result<T, E>) -> Result<T, E> {
+pub fn retry<T, E>(mut action: impl FnMut() -> Result<T, E>) -> Result<T, E> {
     let mut result = action();
     for _ in 0..20 {
         if result.is_ok() {

@@ -1,0 +1,25 @@
+[package]
+name = "wr-connect-setup"
+description = "Installs, starts and removes the WR-Connect client on Windows, for one user"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# Published as WR-Connect-Setup.exe, with the client inside.
+[[bin]]
+name = "wr-connect-setup"
+test = false
+
+# Installed as WR-Connect.exe.
+[[bin]]
+name = "wr-connect-starter"
+test = false
+
+[dependencies]
+wr-connect-update.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true

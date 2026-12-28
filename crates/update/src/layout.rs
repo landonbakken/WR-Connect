@@ -1,4 +1,5 @@
-//! Where the host and keeper are installed. Hard to change after the first install.
+//! Where the programs are installed: [`ClientLayout`] for the Windows client, and the rest of this
+//! page for the host and keeper. Hard to change after the first install.
 //!
 //! ```text
 //! C:\Program Files\WR-Connect\
@@ -134,5 +135,70 @@ impl Layout {
 
     pub fn logs_folder(&self) -> PathBuf {
         self.data_folder.join("logs")
+    }
+}
+
+/// The fixed program that the client's shortcut starts.
+pub const STARTER_FILE: &str = "WR-Connect.exe";
+pub const CLIENT_FILE: &str = "wr-connect-client.exe";
+/// Lists the files of a client's version folder, in the form of `sha256sum`.
+pub const CONTENTS_FILE: &str = "contents.txt";
+
+/// Where the Windows client is installed, for one user and without administrator rights.
+///
+/// ```text
+/// %LOCALAPPDATA%\Programs\WR-Connect\
+///   WR-Connect.exe                           starts the version in current.txt, and uninstalls
+///   current.txt                              one version number and nothing else
+///   setup.lock                               only while something is installed or removed
+///   versions\0.1.7\wr-connect-client.exe     with its libraries and the licences
+///   versions\0.1.7\contents.txt              the names and hashes of the files beside it
+///   versions\0.1.7.new\                      a version that is not completely written yet
+/// ```
+///
+/// A version is written in its `.new` folder, `contents.txt` first, and flushed. Then the folder is
+/// renamed, so one without `.new` was written completely. Replacing `current.txt` as a whole is
+/// what changes the version, so going back is the same small step, and taskbar pins keep working.
+///
+/// Settings, the host key and copied files are not here but in `%LOCALAPPDATA%\WR-Connect`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientLayout {
+    pub program_folder: PathBuf,
+}
+
+impl ClientLayout {
+    /// Get the folder from Windows (`FOLDERID_LocalAppData`), not from an environment variable.
+    pub fn new(local_app_data: &Path) -> Self {
+        Self {
+            program_folder: local_app_data.join("Programs").join(PRODUCT),
+        }
+    }
+
+    pub fn starter_exe(&self) -> PathBuf {
+        self.program_folder.join(STARTER_FILE)
+    }
+
+    pub fn current_file(&self) -> PathBuf {
+        self.program_folder.join("current.txt")
+    }
+
+    pub fn lock_file(&self) -> PathBuf {
+        self.program_folder.join("setup.lock")
+    }
+
+    pub fn versions_folder(&self) -> PathBuf {
+        self.program_folder.join("versions")
+    }
+
+    pub fn version_folder(&self, version: Version) -> PathBuf {
+        self.versions_folder().join(version.to_string())
+    }
+
+    pub fn new_version_folder(&self, version: Version) -> PathBuf {
+        self.versions_folder().join(format!("{version}.new"))
+    }
+
+    pub fn client_exe(&self, version: Version) -> PathBuf {
+        self.version_folder(version).join(CLIENT_FILE)
     }
 }

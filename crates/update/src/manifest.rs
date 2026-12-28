@@ -16,6 +16,9 @@ pub const MANIFEST_FORMAT: u32 = 1;
 /// Name of the package holding the host's single `.exe`.
 pub const HOST_PACKAGE: &str = "host-windows-x64";
 
+/// Name of the package holding the Windows client's setup program.
+pub const CLIENT_PACKAGE: &str = "client-windows-x64";
+
 /// Longest [`Package::file`] in bytes.
 pub const MAX_FILE_NAME_BYTES: usize = 100;
 

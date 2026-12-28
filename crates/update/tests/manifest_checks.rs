@@ -5,9 +5,12 @@ use serde_json::{Value, json};
 use std::io::Read;
 use wr_connect_update::keys::{PUBLIC_KEYS, PublicKeys};
 use wr_connect_update::manifest::{
-    HOST_PACKAGE, Manifest, Package, sha256, verify_manifest, verify_package, verify_with_test_keys,
+    CLIENT_PACKAGE, HOST_PACKAGE, Manifest, Package, sha256, verify_manifest, verify_package,
+    verify_with_test_keys,
 };
-use wr_connect_update::source::{MAX_MANIFEST_BYTES, MAX_PACKAGE_BYTES, MAX_SIGNATURE_BYTES};
+use wr_connect_update::source::{
+    CLIENT_SETUP_FILE, MAX_MANIFEST_BYTES, MAX_PACKAGE_BYTES, MAX_SIGNATURE_BYTES,
+};
 
 struct TestKeys {
     main: KeyPair,
@@ -311,6 +314,26 @@ fn unknown_fields_and_packages_are_allowed_but_still_checked() {
         keys.verify_signed(json.to_string().as_bytes()),
         "mac arm64 /../",
     );
+}
+
+/// Installed hosts have exactly these parsing rules: they did not change since 0.1.6.
+#[test]
+fn a_host_finds_its_package_in_a_release_that_also_has_the_client() {
+    let keys = TestKeys::new();
+    let old = keys
+        .verify_signed(example().to_string().as_bytes())
+        .unwrap();
+    let mut both = old.clone();
+    let client = Package {
+        file: CLIENT_SETUP_FILE.into(),
+        ..package(b"the client")
+    };
+    both.packages.insert(CLIENT_PACKAGE.into(), client.clone());
+    let both = keys.verify_signed(&both.to_bytes().unwrap()).unwrap();
+    let host = both.package(HOST_PACKAGE).unwrap();
+    assert_eq!(host, old.package(HOST_PACKAGE).unwrap());
+    verify_package(host, &b"abc"[..]).unwrap();
+    assert_eq!(both.package(CLIENT_PACKAGE).unwrap(), &client);
 }
 
 fn package(content: &[u8]) -> Package {
