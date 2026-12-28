@@ -159,7 +159,10 @@ pub fn version_folders(versions: &Path) -> Outcome<Vec<(String, PathBuf)>> {
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
-        let version = name.strip_suffix(".new").unwrap_or(&name);
+        let version = name
+            .strip_suffix(".new")
+            .or_else(|| name.strip_suffix(".old"))
+            .unwrap_or(&name);
         if version.parse::<Version>().is_ok() {
             found.push((name, entry.path()));
         }
@@ -234,9 +237,25 @@ fn write_version(
         for file in files {
             write_flushed(&new.join(&file.name), &file.bytes)?;
         }
-        // Only there if it is damaged, or was built from other code.
-        remove_version(&folder)?;
-        retry(|| fs::rename(&new, &folder)).map_err(|e| blocked(e, &folder))
+        // Only there if it is damaged, or was built from other code. It is moved away as a whole, so
+        // that it stays if this fails, and so does a file in it that is not from here.
+        let old = layout.versions_folder().join(format!("{version}.old"));
+        remove_version(&old)?;
+        let replaces = check_folder(&folder)?;
+        if replaces {
+            retry(|| fs::rename(&folder, &old)).map_err(|e| blocked(e, &old))?;
+        }
+        if let Err(e) = retry(|| fs::rename(&new, &folder)) {
+            if replaces {
+                let _ = fs::rename(&old, &folder);
+            }
+            return Err(blocked(e, &folder));
+        }
+        // Its own list may be what is damaged. `install` deletes the rest.
+        for file in files.iter().filter(|_| replaces) {
+            let _ = remove_file_if_there(&old.join(&file.name));
+        }
+        Ok(())
     };
     write().inspect_err(|_| {
         let _ = remove_version(&new);
@@ -267,6 +286,9 @@ const NO_WINDOW: u32 = 0x0800_0000;
 
 /// Deletes the starter and its folder a moment after this program ended, because Windows does not
 /// let a program delete itself. It leaves the folder if something else is in it.
+///
+/// It may be installed again before that. So nothing is deleted while a setup program holds the lock,
+/// or once there is a current version again.
 pub fn remove_starter_after_exit(layout: &ClientLayout, system32: &Path) -> Outcome<()> {
     let folder = &layout.program_folder;
     let name = folder.file_name().and_then(|name| name.to_str());
@@ -278,8 +300,8 @@ pub fn remove_starter_after_exit(layout: &ClientLayout, system32: &Path) -> Outc
     let exe = format!("{name}\\{STARTER_FILE}");
     let ping = system32.join("ping.exe");
     let script = format!(
-        "for /l %i in (1,1,60) do @if exist {exe} \
-         (del /f /q {exe} & \"{}\" -n 2 127.0.0.1 >nul)",
+        "for /l %i in (1,1,60) do @if exist {exe} if not exist {name}\\current.txt \
+         ((if not exist {name}\\setup.lock del /f /q {exe}) & \"{}\" -n 2 127.0.0.1 >nul)",
         ping.display()
     );
     Command::new(system32.join("cmd.exe"))

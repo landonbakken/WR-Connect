@@ -154,6 +154,7 @@ pub const CONTENTS_FILE: &str = "contents.txt";
 ///   versions\0.1.7\wr-connect-client.exe     with its libraries and the licences
 ///   versions\0.1.7\contents.txt              the names and hashes of the files beside it
 ///   versions\0.1.7.new\                      a version that is not completely written yet
+///   versions\0.1.7.old\                      a damaged copy that was replaced, until it is deleted
 /// ```
 ///
 /// A version is written in its `.new` folder, `contents.txt` first, and flushed. Then the folder is

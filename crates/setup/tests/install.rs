@@ -350,6 +350,98 @@ fn the_starter_is_deleted_after_it_ends() {
 }
 
 #[test]
+fn installing_again_before_the_starter_is_deleted_keeps_it() {
+    let mut files = files(1);
+    files[0].bytes = ping();
+    // While its last message is open.
+    let pc = Pc::new();
+    let layout = &pc.places.layout;
+    install(&pc.places, version(1), &files).unwrap();
+    let mut starter = runs_for_seconds(&layout.starter_exe(), 3);
+    uninstall(&pc.places, false).unwrap();
+    remove_starter_after_exit(layout, &system32().unwrap()).unwrap();
+    install(&pc.places, version(1), &files).unwrap();
+    starter.wait().unwrap();
+
+    // While a setup program is between writing the starter and the current version.
+    let other = Pc::new();
+    let halfway = &other.places.layout;
+    install(&other.places, version(1), &files).unwrap();
+    uninstall(&other.places, false).unwrap();
+    let held = lock(halfway).unwrap();
+    remove_starter_after_exit(halfway, &system32().unwrap()).unwrap();
+
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(fs::read(layout.starter_exe()).unwrap() == files[0].bytes);
+    assert!(pc.has(1));
+    assert!(halfway.starter_exe().exists());
+    // That one gave up, so the starter goes after all.
+    drop(held);
+    let until = Instant::now() + Duration::from_secs(15);
+    while halfway.program_folder.exists() {
+        assert!(Instant::now() < until, "it was not deleted");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn a_repair_keeps_a_file_that_is_not_from_here() {
+    // Also when the list of our own files is what is damaged.
+    for damaged in ["library-1.dll", "contents.txt"] {
+        let pc = Pc::new();
+        pc.install(1).unwrap();
+        fs::write(pc.version(1).join(damaged), "damaged").unwrap();
+        fs::write(pc.version(1).join("mine.txt"), "mine").unwrap();
+        pc.install(1).unwrap();
+        assert!(pc.has(1), "{damaged}");
+        let old = pc.places.layout.versions_folder().join("1.0.0.old");
+        assert_eq!(names(&old), ["mine.txt"], "{damaged}");
+
+        // It is in the way of the next repair, which then changes nothing.
+        fs::write(pc.version(1).join("library-1.dll"), "damaged").unwrap();
+        let why = pc.install(1).unwrap_err();
+        assert!(
+            why.contains("1.0.0.old") && why.contains("not from"),
+            "{why}"
+        );
+        assert!(pc.version(1).join(CLIENT_FILE).exists());
+        assert_eq!(pc.versions(), ["1.0.0", "1.0.0.old"]);
+        fs::remove_file(old.join("mine.txt")).unwrap();
+        pc.install(1).unwrap();
+        assert!(pc.has(1));
+        assert_eq!(pc.versions(), ["1.0.0"]);
+    }
+}
+
+#[test]
+fn a_malformed_current_version_starts_nothing_and_is_repaired() {
+    let pc = Pc::new();
+    pc.install(1).unwrap();
+    let layout = &pc.places.layout;
+    // What the first one would start.
+    let outside = pc.folder.join("Programs").join("x");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join(CLIENT_FILE), ping()).unwrap();
+    let long = "1".repeat(5000);
+    let texts: [&[u8]; 6] = [
+        b"..\\..\\x",
+        b"1.0.0\\..\\1.0.0",
+        b"1.0.0\n1.0.0",
+        b"",
+        b"\xff\xfe\0",
+        long.as_bytes(),
+    ];
+    for text in texts {
+        fs::write(layout.current_file(), text).unwrap();
+        assert_eq!(pc.current(), None);
+        let why = start(layout, std::iter::empty()).unwrap_err();
+        assert!(why.contains("Install it again"), "{why}");
+    }
+    pc.install(1).unwrap();
+    assert!(pc.has(1));
+}
+
+#[test]
 fn a_package_comes_out_as_it_went_in_or_not_at_all() {
     let good = pack(&files(1)).unwrap();
     assert!(unpack(&good).unwrap() == files(1));
