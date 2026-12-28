@@ -83,3 +83,9 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+# Slow on purpose. Unoptimised, opening a signing key takes seconds, and the release tests do it often.
+[profile.dev.package.scrypt]
+opt-level = 3
+[profile.dev.package.salsa20]
+opt-level = 3
