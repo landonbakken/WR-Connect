@@ -67,7 +67,6 @@ Measure before and after each change.
 - Handle version mismatches. after: Update the client
   Follow §10. Between mismatched versions allow only the version check and "update now", after the host key check.
 - Finish host updates: no checks during a session, immediate check when a keyed client asks, rollback reported to the client (§10). A request never supplies a file, URL or version.
-- Update the owner's guide for client installs, including SmartScreen and Smart App Control.
 
 ### Client window and menus
 
