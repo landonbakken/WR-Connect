@@ -209,6 +209,7 @@ fn run(wanted: Wanted, notice: Option<&'static str>, again: Again) -> Result<End
         hardware_decoding: wanted.hardware_decoding,
         overlay: wanted.overlay,
         muted: false,
+        game_mouse: false,
         notice,
     };
     let mut window = Window::open(&sdl, TITLE, SESSION_SIZE)?;

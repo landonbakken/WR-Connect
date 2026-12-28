@@ -12,7 +12,7 @@ use wr_connect_client::connect::{NOT_FOUND, save_key};
 use wr_connect_client::menu::{Menu, SIZE, Screen, TITLE, Wish};
 use wr_connect_client::picture::Picture;
 use wr_connect_client::session::{End, SESSION_SIZE};
-use wr_connect_client::session_menu::Entry;
+use wr_connect_client::session_menu::{Entry, Look};
 use wr_connect_client::ui::Ui;
 use wr_connect_client::window::Window;
 use wr_connect_net::NotConnected;
@@ -121,7 +121,10 @@ fn session_menu(window: &mut Window, scale: f32, file: &Path) -> Result<(), Stri
                 .unwrap_or_default()
                 .min(Duration::from_millis(20)),
         );
-        menu.draw(window, |entry| entry == Entry::Statistics)?;
+        menu.draw(window, |entry| Look {
+            ticked: entry == Entry::Statistics,
+            enabled: entry != Entry::GameMouse,
+        })?;
     }
     save_picture(window, file)?;
     window.keep_menu(menu);

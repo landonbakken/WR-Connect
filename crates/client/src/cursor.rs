@@ -2,14 +2,15 @@
 //! network delay.
 //!
 //! Only the shape and whether it is hidden are used. The host's place for it is not: the cursor
-//! stays under this computer's mouse even if a program on the host moves the host's pointer.
+//! stays under this computer's mouse even if a program on the host moves the host's pointer. In
+//! game mouse mode it is the other way round, and `window` draws the shape at the host's place.
 //!
 //! Nothing here touches SDL; `window` does that.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use wr_connect_protocol::framing::Message;
-use wr_connect_protocol::messages::{Cursor, CursorShape};
+use wr_connect_protocol::messages::{Cursor, CursorShape, Place};
 
 /// The widest and tallest cursor that is made for this computer, in pixels. A large host cursor
 /// in a large window is shrunk to this.
@@ -20,6 +21,7 @@ pub const MAX_BUILT: u32 = 512;
 pub struct HostCursor {
     shape: Option<CursorShape>,
     hidden: bool,
+    place: Option<Place>,
     /// Goes up when the shape changes.
     version: u64,
 }
@@ -36,7 +38,10 @@ impl HostCursor {
                 self.version += 1;
             }
             Cursor::Shape(_) => {}
-            Cursor::Place(place) => self.hidden = place.is_none(),
+            Cursor::Place(place) => {
+                self.hidden = place.is_none();
+                self.place = *place;
+            }
         }
         Ok(())
     }
@@ -44,6 +49,12 @@ impl HostCursor {
     /// The last good shape.
     pub fn shape(&self) -> Option<&CursorShape> {
         self.shape.as_ref()
+    }
+
+    /// Where the host shows its cursor, on the picture that the shape is measured on. `None` if it
+    /// shows none.
+    pub fn place(&self) -> Option<Place> {
+        self.place.filter(|_| self.choose(true) == Shown::Host)
     }
 
     /// Differs whenever `shape` does.

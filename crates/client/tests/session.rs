@@ -2,6 +2,7 @@
 //! SDL's dummy video driver. Events go in SDL's own queue, so no real input is made or read.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -11,16 +12,18 @@ use sdl3::event::{Event, EventSender, WindowEvent};
 use sdl3::keyboard::{Keycode, Mod, Scancode};
 use sdl3::mouse::{MouseButton, MouseState};
 use sdl3::pixels::PixelFormat;
-use sdl3::sys::mouse::SDL_CursorVisible;
+use sdl3::sys::keyboard::SDL_GetKeyboardFocus;
+use sdl3::sys::mouse::{SDL_CursorVisible, SDL_GetWindowRelativeMouseMode};
 use wr_connect_client::connect::connect;
 use wr_connect_client::menu::{self, Menu};
+use wr_connect_client::picture::Picture;
 use wr_connect_client::session::{End, Options, SESSION_SIZE, run};
 use wr_connect_client::settings::Settings;
 use wr_connect_client::stats::Report;
 use wr_connect_client::window::Window;
 use wr_connect_net::{Host, HostEvent, HostEvents};
 use wr_connect_protocol::handshake::Request;
-use wr_connect_protocol::messages::{Button, Cursor, Input, Key};
+use wr_connect_protocol::messages::{Button, Cursor, CursorShape, Input, Key, Place};
 
 mod common;
 use common::{ANY, clip, frame, key};
@@ -37,6 +40,8 @@ struct Player {
     /// Makes the client's loop stop for a while with these events waiting, as dragging the
     /// window does on Windows.
     stall: Sender<Vec<Event>>,
+    /// Whether the mouse is locked in the window.
+    locked: Arc<AtomicBool>,
 }
 
 impl Player {
@@ -77,6 +82,14 @@ impl Player {
             if shown == count {
                 return;
             }
+        }
+    }
+
+    fn wait_locked(&self, wanted: bool) {
+        let end = Instant::now() + Duration::from_secs(5);
+        while self.locked.load(Ordering::Relaxed) != wanted {
+            assert!(Instant::now() < end, "the mouse was not locked or freed");
+            thread::sleep(Duration::from_millis(5));
         }
     }
 
@@ -125,6 +138,7 @@ struct Outcome {
     /// What the user turned on.
     overlay: bool,
     muted: bool,
+    game_mouse: bool,
 }
 
 /// The window is the same for all sessions, as in the program.
@@ -146,6 +160,7 @@ fn session(on: &mut On, view_only: bool, script: impl FnOnce(Player) + Send + 's
     let (tell, shown) = mpsc::channel();
     let (stall, stalls) = mpsc::channel::<Vec<Event>>();
     let queue = sdl.event().unwrap().event_sender();
+    let locked = Arc::new(AtomicBool::new(false));
     let player = Player {
         host,
         events,
@@ -154,6 +169,7 @@ fn session(on: &mut On, view_only: bool, script: impl FnOnce(Player) + Send + 's
         clip: clip(),
         next: 0,
         stall,
+        locked: locked.clone(),
     };
     let script = thread::spawn(move || {
         let mut player = player;
@@ -169,6 +185,9 @@ fn session(on: &mut On, view_only: bool, script: impl FnOnce(Player) + Send + 's
         total += report.shown;
         // SAFETY: it only reads SDL's state, on its thread.
         hidden |= !unsafe { SDL_CursorVisible() };
+        // SAFETY: the same, and without a window it is false.
+        let now = unsafe { SDL_GetWindowRelativeMouseMode(SDL_GetKeyboardFocus()) };
+        locked.store(now, Ordering::Relaxed);
         // The script may be done already.
         let _ = tell.send(total);
         last = Some(report);
@@ -190,6 +209,7 @@ fn session(on: &mut On, view_only: bool, script: impl FnOnce(Player) + Send + 's
         hardware_decoding: false,
         overlay: false,
         muted: false,
+        game_mouse: false,
         notice: None,
     };
     let end = run(sdl, window, connected, &mut options).unwrap();
@@ -201,6 +221,7 @@ fn session(on: &mut On, view_only: bool, script: impl FnOnce(Player) + Send + 's
         end,
         overlay: options.overlay,
         muted: options.muted,
+        game_mouse: options.game_mouse,
         last: last.unwrap(),
         hidden,
     }
@@ -249,6 +270,37 @@ fn mouse_move(x: f32, y: f32) -> Event {
         xrel: 0.0,
         yrel: 0.0,
     }
+}
+
+/// As from a locked mouse, whose place says nothing.
+fn motion(xrel: f32, yrel: f32) -> Event {
+    let mut event = mouse_move(0.0, 0.0);
+    if let Event::MouseMotion {
+        xrel: x, yrel: y, ..
+    } = &mut event
+    {
+        (*x, *y) = (xrel, yrel);
+    }
+    event
+}
+
+fn shortcut(scancode: Scancode) -> Event {
+    key_event(scancode, Mod::LCTRLMOD | Mod::LSHIFTMOD, true)
+}
+
+/// Chooses the entry of the open menu that is so far below the first one.
+fn choose(player: &Player, downs: u32) {
+    // Until it is drawn.
+    let pause = || thread::sleep(Duration::from_millis(300));
+    for keycode in (0..downs).map(|_| Keycode::Down).chain([Keycode::Return]) {
+        pause();
+        let mut event = press(Scancode::Return);
+        if let Event::KeyDown { keycode: code, .. } = &mut event {
+            *code = Some(keycode);
+        }
+        player.push(event);
+    }
+    pause();
 }
 
 fn click(x: f32, y: f32) -> Event {
@@ -331,20 +383,6 @@ fn pictures_and_input(on: &mut On) {
 fn the_menu(on: &mut On) {
     let title_bar = on.window.menu_asker();
     let outcome = session(on, false, move |mut player| {
-        // Until it is drawn.
-        let pause = || thread::sleep(Duration::from_millis(300));
-        let shortcut = |scancode| key_event(scancode, Mod::LCTRLMOD | Mod::LSHIFTMOD, true);
-        let choose = |player: &Player, downs: u32| {
-            for keycode in (0..downs).map(|_| Keycode::Down).chain([Keycode::Return]) {
-                pause();
-                let mut event = press(Scancode::Return);
-                if let Event::KeyDown { keycode: code, .. } = &mut event {
-                    *code = Some(keycode);
-                }
-                player.push(event);
-            }
-            pause();
-        };
         player.play(0..1);
         player.wait_shown(1);
 
@@ -360,7 +398,7 @@ fn the_menu(on: &mut On) {
         player.push(mouse_move(600.0, 300.0));
         player.push(key_event(Scancode::A, Mod::NOMOD, false));
         // Statistics.
-        choose(&player, 0);
+        choose(&player, 1);
         player.push(key_event(Scancode::Return, Mod::NOMOD, false));
         player.push(press(Scancode::B));
         player.expect(down(B));
@@ -368,13 +406,13 @@ fn the_menu(on: &mut On) {
         // Mute.
         assert!(title_bar());
         player.expect(Input::ReleaseAll);
-        choose(&player, 1);
+        choose(&player, 2);
 
         player.push(shortcut(Scancode::I));
         player.expect(Input::ReleaseAll);
         player.push(shortcut(Scancode::M));
         player.expect(Input::ReleaseAll);
-        pause();
+        thread::sleep(Duration::from_millis(300));
         // The click beside it only closes it.
         player.push(click(640.0, 360.0));
         player.push(press(Scancode::B));
@@ -383,12 +421,119 @@ fn the_menu(on: &mut On) {
         player.push(shortcut(Scancode::M));
         player.expect(Input::ReleaseAll);
         // Disconnect.
-        choose(&player, 2);
+        choose(&player, 3);
         player.expect(Input::ReleaseAll);
         player.wait_disconnected();
     });
     assert_eq!(outcome.end, End::Disconnected);
     assert!(outcome.overlay && outcome.muted);
+}
+
+fn game_mouse(on: &mut On) {
+    let outcome = session(on, false, |mut player| {
+        player.play(0..1);
+        player.wait_shown(1);
+        player.push(shortcut(Scancode::M));
+        player.expect(Input::ReleaseAll);
+        assert!(!player.locked.load(Ordering::Relaxed));
+        choose(&player, 0);
+        player.expect(Input::ReleaseAll);
+        player.wait_locked(true);
+        // Clicks act wherever the mouse seems to be.
+        player.push(motion(5.0, -3.0));
+        player.push(click(-9.0, 0.0));
+        player.expect(Input::MouseMotion { dx: 5, dy: -3 });
+        player.expect(Input::Button {
+            button: Button::Left,
+            down: true,
+        });
+
+        // The menu frees the mouse, and closing it locks it again.
+        player.push(shortcut(Scancode::M));
+        player.expect(Input::ReleaseAll);
+        player.wait_locked(false);
+        player.push(motion(50.0, 50.0));
+        player.push(shortcut(Scancode::M));
+        player.wait_locked(true);
+        player.push(motion(1.0, 1.0));
+        player.expect(Input::MouseMotion { dx: 1, dy: 1 });
+
+        player.push(shortcut(Scancode::M));
+        player.expect(Input::ReleaseAll);
+        choose(&player, 0);
+        player.expect(Input::ReleaseAll);
+        player.wait_locked(false);
+        player.push(mouse_move(0.0, 0.0));
+        player.expect(Input::MouseMove { x: 0, y: 0 });
+        // It ends with it on.
+        player.push(shortcut(Scancode::M));
+        player.expect(Input::ReleaseAll);
+        choose(&player, 0);
+        player.push(QUIT);
+        player.wait_disconnected();
+    });
+    // For a reconnect, but the window is free.
+    assert!(outcome.game_mouse);
+    assert!(!on.sdl.mouse().relative_mouse_mode(on.window.sdl_window()));
+
+    // The first entry is grey, so the first choice is the second one.
+    let outcome = session(on, true, |mut player| {
+        player.play(0..1);
+        player.wait_shown(1);
+        player.push(shortcut(Scancode::M));
+        choose(&player, 0);
+        player.push(QUIT);
+        player.wait_disconnected();
+    });
+    assert!(!outcome.game_mouse && outcome.overlay);
+}
+
+/// Where the host has it, and only in game mouse mode and while the host shows it.
+fn the_hosts_cursor_is_drawn(on: &mut On) {
+    let window = &mut on.window;
+    window.show("Test", (400, 200));
+    let mut pictures = window.clear().unwrap();
+    pictures.send(&Picture {
+        width: 200,
+        height: 100,
+        y: &[16; 200 * 100],
+        u: &[128; 100 * 50],
+        v: &[128; 100 * 50],
+        y_stride: 200,
+        uv_stride: 100,
+    });
+    while window.shown() == 0 {
+        window.wait(Duration::from_secs(1)).unwrap();
+    }
+    // The left and top edge of what is red.
+    let red = |window: &mut Window| {
+        let picture = window.read_back().unwrap();
+        let picture = picture.convert_format(PixelFormat::RGBA32).unwrap();
+        let (width, pitch) = (picture.width() as usize, picture.pitch() as usize);
+        assert_eq!((width, picture.height()), (400, 200));
+        picture.with_lock(|bytes| {
+            let is_red = |at: &usize| bytes[at / width * pitch + at % width * 4] > 200;
+            let first = (0..width * 200).find(is_red);
+            first.map(|at| (at % width, at / width))
+        })
+    };
+    let shape = CursorShape {
+        width: 4,
+        height: 4,
+        hot_x: 0,
+        hot_y: 0,
+        picture: (200, 100),
+        rgba: [255, 0, 0, 255].repeat(16),
+    };
+    window.set_cursor(&Cursor::Shape(shape)).unwrap();
+    let place = Some(Place { x: 50, y: 20 });
+    window.set_cursor(&Cursor::Place(place)).unwrap();
+    assert_eq!(red(window), None);
+    assert!(window.set_game_mouse(true).unwrap());
+    assert_eq!(red(window), Some((100, 40)));
+    window.set_cursor(&Cursor::Place(None)).unwrap();
+    assert_eq!(red(window), None);
+    window.let_go();
 }
 
 fn a_damaged_frame(on: &mut On) {
@@ -563,7 +708,7 @@ fn the_host_stops(on: &mut On) {
     assert!(outcome.hidden);
 }
 
-/// Lost in immersive mode with a key and a button held, then back, then lost and cancelled. The
+/// Lost in immersive and game mouse mode with a key and a button held, then back, then lost and cancelled. The
 /// window is the one of a connection from the command line.
 fn a_lost_connection(on: &mut On) {
     let On { sdl, window } = on;
@@ -583,6 +728,7 @@ fn a_lost_connection(on: &mut On) {
         clip: clip(),
         next: 0,
         stall: mpsc::channel().0,
+        locked: Arc::default(),
     };
     let (cancelled, at_cancel) = mpsc::channel();
     let (dimmed, at_dimmed) = mpsc::channel();
@@ -592,6 +738,8 @@ fn a_lost_connection(on: &mut On) {
         player.play(0..1);
         player.wait_shown(1);
         player.push(key_event(Scancode::I, Mod::LCTRLMOD | Mod::LSHIFTMOD, true));
+        // For game mouse mode and for this.
+        player.expect(Input::ReleaseAll);
         player.expect(Input::ReleaseAll);
         player.push(press(Scancode::A));
         player.push(click(640.0, 360.0));
@@ -690,14 +838,16 @@ fn a_lost_connection(on: &mut On) {
         hardware_decoding: false,
         overlay: false,
         muted: false,
+        game_mouse: true,
         notice: None,
     };
     for round in 0..2 {
         let end = run(sdl, window, connected, &mut options).unwrap();
         assert!(matches!(end, End::Lost(_)));
-        assert!(options.settings.immersive);
+        assert!(options.settings.immersive && options.game_mouse);
         // The last picture stays in the window, which keeps nothing of this computer's.
         assert!(!window.sdl_window().keyboard_grab() && !window.sdl_window().mouse_grab());
+        assert!(!sdl.mouse().relative_mouse_mode(window.sdl_window()));
         assert!(window.letterbox().is_none());
         let picture = window.read_back().unwrap();
         let picture = picture.convert_format(PixelFormat::RGBA32).unwrap();
@@ -733,6 +883,8 @@ fn sessions() {
     let on = &mut On { sdl, window };
     pictures_and_input(on);
     the_menu(on);
+    game_mouse(on);
+    the_hosts_cursor_is_drawn(on);
     no_typing_before_the_first_picture(on);
     a_stalled_loop(on);
     video_that_cannot_be_decoded(on);

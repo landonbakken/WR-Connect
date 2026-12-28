@@ -9,7 +9,7 @@ use sdl3::event::{Event, WindowEvent};
 use sdl3::keyboard::{Mod, Scancode};
 use sdl3::mouse::MouseButton;
 use wr_connect_protocol::messages::{
-    Button, FIRST_KEY, Input, InputQueue, Key, LAST_KEY, MAX_HELD_KEYS, MAX_SCROLL,
+    Button, FIRST_KEY, Input, InputQueue, Key, LAST_KEY, MAX_HELD_KEYS, MAX_MOTION, MAX_SCROLL,
 };
 
 use crate::immersive::stays_here;
@@ -53,15 +53,15 @@ fn button_for(button: MouseButton) -> Option<Button> {
     }
 }
 
-/// Whole 120ths of a notch out of `saved` plus `notches`. The fraction stays in `saved`.
-fn steps(saved: &mut f64, notches: f32) -> i16 {
-    if !notches.is_finite() {
+/// Whole steps out of `saved` plus `more`, at most `most`. The fraction stays in `saved`.
+fn steps(saved: &mut f64, more: f64, most: i16) -> i16 {
+    if !more.is_finite() {
         return 0;
     }
-    *saved += f64::from(notches) * 120.0;
+    *saved += more;
     let whole = saved.trunc();
     *saved -= whole;
-    whole.clamp(-f64::from(MAX_SCROLL), f64::from(MAX_SCROLL)) as i16
+    whole.clamp(-f64::from(most), f64::from(most)) as i16
 }
 
 /// One connection's keyboard and mouse. Positions are in window points, as SDL gives them, and
@@ -74,6 +74,10 @@ pub struct Controls {
     /// host has not been told about.
     waiting: Vec<Key>,
     immersive: bool,
+    /// Game mouse mode: only how far the mouse goes counts, not where it is.
+    game: bool,
+    /// Motion not yet sent, to the right and down.
+    motion: (f64, f64),
     /// Scrolling not yet sent, sideways and up.
     scroll: (f64, f64),
     focused: bool,
@@ -87,13 +91,15 @@ fn is_modifier(key: Key) -> bool {
 }
 
 impl Controls {
-    /// Immersive mode starts off.
+    /// Immersive mode and game mouse mode start off.
     pub fn new(now: Instant) -> Self {
         Self {
             keys: Vec::new(),
             buttons: Vec::new(),
             waiting: Vec::new(),
             immersive: false,
+            game: false,
+            motion: (0.0, 0.0),
             scroll: (0.0, 0.0),
             focused: true,
             heartbeat_at: now,
@@ -113,6 +119,9 @@ impl Controls {
                 scancode: Some(scancode),
                 ..
             } => self.key(scancode, false, false, queue),
+            Event::MouseMotion { xrel, yrel, .. } if self.game => {
+                self.motion((xrel, yrel), map, queue);
+            }
             Event::MouseMotion { x, y, .. } => self.mouse_move((x, y), map, queue),
             Event::MouseButtonDown {
                 mouse_btn, x, y, ..
@@ -159,6 +168,12 @@ impl Controls {
     /// it is pressed again.
     pub fn set_immersive(&mut self, on: bool, queue: &mut InputQueue) {
         self.immersive = on;
+        self.release_all(queue);
+    }
+
+    /// Everything is released on the host.
+    pub fn set_game(&mut self, on: bool, queue: &mut InputQueue) {
+        self.game = on;
         self.release_all(queue);
     }
 
@@ -215,10 +230,28 @@ impl Controls {
         queue.push(Input::Key { key, down });
     }
 
+    /// Whether the mouse acts on the host. In game mode it does wherever it is.
+    fn on_picture(&self, at: (f32, f32), map: Option<Letterbox>) -> bool {
+        map.is_some_and(|map| self.game || map.to_host(at.0, at.1).is_some())
+    }
+
+    fn motion(&mut self, by: (f32, f32), map: Option<Letterbox>, queue: &mut InputQueue) {
+        // Nobody should move what they cannot see.
+        if !self.focused || map.is_none() {
+            return;
+        }
+        let dx = steps(&mut self.motion.0, by.0.into(), MAX_MOTION);
+        let dy = steps(&mut self.motion.1, by.1.into(), MAX_MOTION);
+        if (dx, dy) != (0, 0) {
+            queue.push(Input::MouseMotion { dx, dy });
+        }
+    }
+
     /// Moves over the black bars are only sent during a drag, which stops at the picture's edge.
+    /// Nothing is sent in game mode.
     pub fn mouse_move(&mut self, at: (f32, f32), map: Option<Letterbox>, queue: &mut InputQueue) {
         let Some(map) = map else { return };
-        if !self.focused {
+        if !self.focused || self.game {
             return;
         }
         let place = if self.buttons.is_empty() {
@@ -242,7 +275,7 @@ impl Controls {
     ) {
         let held = self.buttons.contains(&button);
         if down {
-            let on_picture = map.and_then(|map| map.to_host(at.0, at.1)).is_some();
+            let on_picture = self.on_picture(at, map);
             if !self.focused || held || !on_picture {
                 return;
             }
@@ -268,12 +301,12 @@ impl Controls {
         map: Option<Letterbox>,
         queue: &mut InputQueue,
     ) {
-        let on_picture = map.and_then(|map| map.to_host(at.0, at.1)).is_some();
+        let on_picture = self.on_picture(at, map);
         if !self.focused || (self.buttons.is_empty() && !on_picture) {
             return;
         }
-        let x = steps(&mut self.scroll.0, notches.0);
-        let y = steps(&mut self.scroll.1, notches.1);
+        let x = steps(&mut self.scroll.0, f64::from(notches.0) * 120.0, MAX_SCROLL);
+        let y = steps(&mut self.scroll.1, f64::from(notches.1) * 120.0, MAX_SCROLL);
         if (x, y) != (0, 0) {
             self.send_waiting(queue);
             self.mouse_move(at, map, queue);
@@ -293,6 +326,7 @@ impl Controls {
         self.keys.clear();
         self.buttons.clear();
         self.waiting.clear();
+        self.motion = (0.0, 0.0);
         self.scroll = (0.0, 0.0);
         queue.push(Input::ReleaseAll);
     }

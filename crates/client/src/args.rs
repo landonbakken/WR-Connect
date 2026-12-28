@@ -27,7 +27,8 @@ Without a host, it opens a window to connect from.
   --help        show this
 Ctrl+Shift+I turns immersive mode on or off. While it is on, the window fills the screen, and
 shortcuts such as Alt+Tab act on the host. The volume keys always act on this computer.
-Ctrl+Shift+M, or a right-click on the title bar, opens the menu of the session.
+Ctrl+Shift+M, or a right-click on the title bar, opens the menu of the session. Its
+*Game mouse* is for games that turn the view with the mouse.
 Exit codes: 0 window closed or disconnected, 1 could not start or connect, 2 unknown words,
 3 connection lost, 4 another computer took over, 5 the video cannot be decoded.";
 

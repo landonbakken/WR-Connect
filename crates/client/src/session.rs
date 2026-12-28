@@ -24,7 +24,7 @@ use crate::cursor::CursorSender;
 use crate::decode::{Decoder, Fallback};
 use crate::immersive::{MESSAGE_TIME, is_menu, is_toggle, message};
 use crate::input::Controls;
-use crate::session_menu::{Entry, SessionMenu};
+use crate::session_menu::{Entry, Look, SessionMenu};
 use crate::settings::Settings;
 use crate::sound;
 use crate::stats::{Report, Stats};
@@ -49,6 +49,7 @@ const KEYFRAMES_TRIED: u32 = 3;
 const OVERLAY_EVERY: Duration = Duration::from_secs(1);
 /// How large the window is when a session starts.
 pub const SESSION_SIZE: (u32, u32) = (1280, 720);
+const GAME_MOUSE: &str = "Game mouse on. To turn it off: Ctrl+Shift+M";
 const RELAYED: &str = "Tailscale is relaying, so it is slower";
 
 pub struct Options<'a> {
@@ -67,6 +68,9 @@ pub struct Options<'a> {
     pub overlay: bool,
     /// Whether the host's sound is silent on this computer. The user can change it.
     pub muted: bool,
+    /// Whether the mouse is locked in the window and only its motion is sent. The user can change
+    /// it. Never with `view_only`.
+    pub game_mouse: bool,
     /// Something to tell the user when it starts.
     pub notice: Option<&'static str>,
 }
@@ -309,11 +313,15 @@ type News<'a> = (&'a Receiver<End>, &'a Receiver<&'static str>);
 
 /// `waiting` is before the first picture.
 fn title(options: &Options, waiting: bool) -> String {
-    let state = match (options.view_only, options.muted) {
-        (true, true) => " (view only, muted)",
-        (true, false) => " (view only)",
-        (false, true) => " (muted)",
-        (false, false) => "",
+    let states = [
+        (options.view_only, "view only"),
+        (options.game_mouse, "game mouse"),
+        (options.muted, "muted"),
+    ];
+    let states: Vec<_> = states.iter().filter(|(on, _)| *on).map(|it| it.1).collect();
+    let state = match states.is_empty() {
+        true => String::new(),
+        false => format!(" ({})", states.join(", ")),
     };
     let rest = match waiting {
         true => "waiting for the first picture",
@@ -361,6 +369,11 @@ fn show(
     // Said when no other message is up. That it is relayed is said once each time it becomes so.
     let mut notice = options.notice.take();
     let mut relayed = false;
+    if options.game_mouse {
+        // After a lost connection.
+        set_game_mouse(true, window, &mut controls, &mut queue, options)?;
+        notice = notice.or(options.game_mouse.then_some(GAME_MOUSE));
+    }
     let end = 'session: loop {
         match ended.try_recv() {
             // Nobody is left to send a release to, or nothing was ever pressed.
@@ -405,12 +418,29 @@ fn show(
             window.show_message(text, now + 2 * MESSAGE_TIME)?;
         }
         window.expire_message(now)?;
-        let ticked = |entry| match entry {
-            Entry::Statistics => options.overlay,
-            Entry::Mute => options.muted,
-            Entry::Disconnect => false,
+        let look = |entry| Look {
+            ticked: match entry {
+                Entry::GameMouse => options.game_mouse,
+                Entry::Statistics => options.overlay,
+                Entry::Mute => options.muted,
+                Entry::Disconnect => false,
+            },
+            enabled: entry != Entry::GameMouse || !view_only,
         };
-        match menu.draw(window, ticked)? {
+        match menu.draw(window, look)? {
+            Some(Entry::GameMouse) => {
+                let on = !options.game_mouse;
+                set_game_mouse(on, window, &mut controls, &mut queue, options)?;
+                send(&mut queue);
+                if on {
+                    let text = match options.game_mouse {
+                        true => GAME_MOUSE,
+                        false => "The mouse could not be locked in the window.",
+                    };
+                    window.show_message(text, now + 2 * MESSAGE_TIME)?;
+                }
+                let _ = window.sdl_window().set_title(&title(options, waiting));
+            }
             Some(Entry::Statistics) => {
                 options.overlay = !options.overlay;
                 overlaid = None;
@@ -518,6 +548,19 @@ fn set_immersive(
     controls.set_immersive(on, queue);
     window.set_immersive(on);
     window.show_message(message(on), Instant::now() + MESSAGE_TIME)
+}
+
+/// Stays off if the mouse cannot be locked.
+fn set_game_mouse(
+    on: bool,
+    window: &mut Window,
+    controls: &mut Controls,
+    queue: &mut InputQueue,
+    options: &mut Options,
+) -> Result<(), String> {
+    options.game_mouse = window.set_game_mouse(on)?;
+    controls.set_game(options.game_mouse, queue);
+    Ok(())
 }
 
 /// Whether the user closes the window.

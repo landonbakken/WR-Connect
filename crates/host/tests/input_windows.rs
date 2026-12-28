@@ -50,6 +50,14 @@ fn pixel(place: i32, size: i32) -> i32 {
 }
 
 #[test]
+fn motion_is_relative_and_passed_on_as_it_is() {
+    let mouse = mouse_part(Event::MoveBy { dx: -7, dy: 300 });
+    assert_eq!((mouse.dx, mouse.dy), (-7, 300));
+    // Moved, and not absolute.
+    assert_eq!((mouse.dwFlags.0, mouse.mouseData), (0x0001, 0));
+}
+
+#[test]
 fn places_reach_every_pixel_and_exactly_the_corners() {
     for size in [1, 720, 768, 1080, 1366, 1440, 1920, 2160, 2560, 3440, 3840] {
         let went = |place| {
