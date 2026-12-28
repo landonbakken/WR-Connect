@@ -65,9 +65,6 @@ Measure before and after each change.
 
 ## Stage 4: Quality of life
 
-### Client window and menus
-
-
 ### Guests
 
 Other people reach the owner's host. The owner's wish (2026-12-27): install WR-Connect, sign in to Tailscale, enter a key from the owner, connect, and nothing else. Fewer steps are better.
