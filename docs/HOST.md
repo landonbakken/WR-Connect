@@ -147,7 +147,7 @@ To remove it, use **Settings** > **Apps** > **Installed apps**. It keeps the set
 
 **Logs** (administrator) are in `C:\ProgramData\WR-Connect\logs`: `keeper.log` for updates, `host.log` for connections. If missing or old, look in `C:\Program Files\WR-Connect\data\logs`. Service failures are in Event Viewer > Application, source `WR-Connect`.
 
-**The host key controls the whole PC** for anyone who can reach the host. Treat it like the administrator password. Choose **Show the host key** in the program. On each client, start WR-Connect, enter the host's address and the 72 digits, and choose **Connect**. The client saves the key once the host has accepted it, for that Windows user alone. Do not send or photograph it. **If it may have leaked,** or the host says this installation did not make it: delete `C:\ProgramData\WR-Connect\host.key` as administrator, restart, and enter the new key on each client with **Change host**.
+**The host key controls the whole PC** for anyone who can reach the host. Treat it like the administrator password. Choose **Show the host key** in the program. On each client, start WR-Connect, choose **Enter an address**, enter the host's address and the 72 digits, and choose **Connect**. The client saves the key once the host has accepted it, for that Windows user alone. Do not send or photograph it. **If it may have leaked,** or the host says this installation did not make it: delete `C:\ProgramData\WR-Connect\host.key` as administrator, restart, and enter the new key on each client with **Change host**.
 
 **Who can connect:** your computers in Tailscale. To allow the local network too, make `C:\ProgramData\WR-Connect\host.json` as administrator containing `{"lan": true}`. A `"port"` can be there too (default 47850).
 
@@ -157,7 +157,7 @@ The guest needs no Tailscale and no account, only `WR-Connect-Setup.exe` and one
 
 1. On your client, choose **Invite someone**. It links to Tailscale's Keys page and says what to choose there: 1 day, the tag `tag:wr-guest`, not reusable, not ephemeral.
 2. Paste the new key and choose **Copy invite**. Send the invite privately: it holds the host key, and until it is used, whoever has it can control the host. If it went to the wrong person, revoke the key on the Keys page at once and make a new host key.
-3. The guest starts WR-Connect, chooses **I have an invite**, pastes it and chooses **Connect**. From then on, **Connect** is enough.
+3. The guest starts WR-Connect, which asks for the invite, pastes it and chooses **Connect**. From then on, **Connect** is enough.
 
 To remove a guest, choose **Remove** for their `wr-guest` under **Machines** in Tailscale's console. They still have the host key, but no way to the host.
 

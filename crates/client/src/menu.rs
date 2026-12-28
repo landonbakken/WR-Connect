@@ -278,14 +278,21 @@ impl Menu {
         // It ends once connecting has stopped too, so that the host still hears of that.
         self.guest = None;
         self.key_is_saved = self.file(KEY_FILE).is_some_and(|file| file.exists());
-        self.go(match self.is_ready() && !self.changing {
-            true => Screen::Ready,
-            false => Screen::Host,
+        self.go(match () {
+            _ if self.changing => Screen::Host,
+            _ if self.is_ready() => Screen::Ready,
+            _ if self.is_new() => Screen::Invite,
+            _ => Screen::Host,
         });
     }
 
     fn is_ready(&self) -> bool {
         self.settings.host.is_some() && self.key_is_saved
+    }
+
+    /// Nothing is saved yet. Most who are new are guests, so they begin with the invite.
+    fn is_new(&self) -> bool {
+        self.folder.is_some() && self.settings.host.is_none() && !self.key_is_saved
     }
 
     /// Does what the user asked for. `wake` is called when the result of connecting is there.
@@ -311,7 +318,11 @@ impl Menu {
                 self.go_home();
             }
             Wish::Settings => self.go(Screen::Settings),
-            Wish::Invite => self.go(Screen::Invite),
+            Wish::Invite => {
+                // Then this is the first screen again, and connecting comes back to it.
+                self.changing &= !self.is_new();
+                self.go(Screen::Invite);
+            }
             Wish::NewInvite => {
                 self.look_up();
                 self.go(Screen::NewInvite);
@@ -743,13 +754,22 @@ impl Menu {
     }
 
     fn paste_invite(&mut self, ui: &mut egui::Ui) -> Option<Wish> {
-        heading(ui, "Connect with an invite");
+        // As the first screen it has nothing to go back to, only another way on.
+        let new = self.is_new();
+        let mut wish = None;
+        let text = "Connect with an invite";
+        if !new {
+            heading(ui, text);
+        } else if heading_beside(ui, text, "Enter an address") {
+            wish = Some(Wish::ChangeHost);
+        }
         let mut entered = false;
         let shown = hidden_box(ui, &mut self.secret, "Invite", SECRET_BOX, &mut entered);
         if self.entered {
             shown.request_focus();
         }
-        self.finish_boxes(ui, "Connect", Wish::Connect, entered, true)
+        let done = self.finish_boxes(ui, "Connect", Wish::Connect, entered, !new);
+        wish.or(done)
     }
 
     fn new_invite(&mut self, ui: &mut egui::Ui) -> Option<Wish> {
@@ -805,14 +825,9 @@ impl Menu {
         // A hand-made key file is enough for the first start.
         let asks_key = self.changing || !self.key_is_saved;
         let mut wish = None;
-        ui.horizontal(|ui| {
-            heading(ui, "Connect to a computer");
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("I have an invite").clicked() {
-                    wish = Some(Wish::Invite);
-                }
-            });
-        });
+        if heading_beside(ui, "Connect to a computer", "I have an invite") {
+            wish = Some(Wish::Invite);
+        }
         let mut entered = false;
         let address = TextEdit::singleline(&mut self.address).char_limit(MAX_ADDRESS);
         let mut first = text_box(ui, address, "Host address", ADDRESS_BOX, &mut entered);
@@ -1184,6 +1199,17 @@ pub(crate) fn style(ui: &mut egui::Ui) {
 fn heading(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).size(22.0));
     ui.add_space(10.0);
+}
+
+/// With a small button at the right. True if that was clicked.
+fn heading_beside(ui: &mut egui::Ui, text: &str, button: &str) -> bool {
+    let shown = ui.horizontal(|ui| {
+        heading(ui, text);
+        let right = Layout::right_to_left(Align::Center);
+        ui.with_layout(right, |ui| ui.button(button).clicked())
+            .inner
+    });
+    shown.inner
 }
 
 /// Large, and cut off rather than wider than the window.
