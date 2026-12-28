@@ -7,6 +7,7 @@ use windows::Win32::UI::HiDpi::{
 };
 use wr_connect_update::Outcome;
 
+use super::awake::{Awake, wake_display};
 use super::video::{Change, Screen};
 use crate::roles::desktop::ThreadDesktop;
 use crate::video::capture::Capture;
@@ -27,6 +28,7 @@ pub struct RealScreen {
     capture: Capture,
     converter: Converter,
     encoder: MediaFoundation,
+    awake: Option<Awake>,
 }
 
 impl RealScreen {
@@ -38,6 +40,7 @@ impl RealScreen {
             capture: Capture::new(),
             converter: Converter::new(),
             encoder: MediaFoundation::new(),
+            awake: None,
         }
     }
 
@@ -110,6 +113,18 @@ impl Screen for RealScreen {
             self.capture.restart();
         }
         result
+    }
+
+    fn keep_awake(&mut self, on: bool) -> Outcome<()> {
+        if !on {
+            self.awake = None;
+            return Ok(());
+        }
+        wake_display();
+        if self.awake.is_none() {
+            self.awake = Some(Awake::new()?);
+        }
+        Ok(())
     }
 
     fn set_bitrate(&mut self, kbps: u32) {

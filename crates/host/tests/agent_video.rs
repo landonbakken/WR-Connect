@@ -6,6 +6,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use wr_connect_host::link::messages::{AgentToMain, MainToAgent};
+use wr_connect_host::roles::agent::awake::Awake;
 use wr_connect_host::roles::agent::video::{
     Change, EXTRA_EVERY, EXTRA_FRAMES, PROBLEM_AFTER, STILL_AFTER, Screen, Video,
 };
@@ -23,6 +24,7 @@ const BEGIN: MainToAgent = MainToAgent::Begin {
 /// A screen whose picture is a number. The video is that number too.
 #[derive(Default)]
 struct Pc {
+    awake: bool,
     shows: u8,
     /// The picture that the capture has, once it runs.
     taken: Option<u8>,
@@ -80,6 +82,11 @@ impl Screen for Fake {
             captured_us: again.into(),
             encode_time: 3 * MS,
         })
+    }
+
+    fn keep_awake(&mut self, on: bool) -> Outcome<()> {
+        self.0.borrow_mut().awake = on;
+        Ok(())
     }
 
     fn set_bitrate(&mut self, kbps: u32) {
@@ -191,6 +198,22 @@ fn name(message: &AgentToMain) -> String {
 }
 
 const NOTHING: [&str; 0] = [];
+
+#[test]
+fn the_pc_is_kept_awake_while_a_client_is_connected() {
+    let mut test = Test::new();
+    assert!(!test.pc.borrow().awake);
+    test.tell(BEGIN);
+    assert!(test.pc.borrow().awake);
+    test.tell(MainToAgent::End);
+    assert!(!test.pc.borrow().awake);
+}
+
+/// For real, and only for this moment.
+#[test]
+fn windows_takes_the_request_to_stay_awake() {
+    drop(Awake::new().unwrap());
+}
 
 #[test]
 fn one_frame_for_each_permission_and_always_the_newest_picture() {

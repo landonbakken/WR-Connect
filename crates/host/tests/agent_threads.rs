@@ -111,6 +111,10 @@ impl Screen for FakeScreen {
         Err("no picture".into())
     }
 
+    fn keep_awake(&mut self, _: bool) -> Outcome<()> {
+        Ok(())
+    }
+
     fn set_bitrate(&mut self, _: u32) {}
 
     fn stays_blurred(&self) -> bool {

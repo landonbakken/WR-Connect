@@ -5,6 +5,7 @@
 //! third reads main's messages. The video thread tells main that both are well. When any of them ends, everything is released and the process ends:
 //! main starts another if it wants one.
 
+pub mod awake;
 pub mod input;
 pub mod pointer;
 pub mod problems;

@@ -81,6 +81,9 @@ pub trait Screen {
     /// before. Another size than before gives a keyframe.
     fn encode(&mut self, keyframe: bool, again: bool, limit: (u32, u32)) -> Outcome<Encoded>;
 
+    /// Keeps the PC awake with its display on, until it is called with `false` or this is dropped.
+    fn keep_awake(&mut self, on: bool) -> Outcome<()>;
+
     /// What to give the encoder.
     fn set_bitrate(&mut self, kbps: u32);
 
@@ -131,6 +134,8 @@ struct Session {
     attempts: Attempts,
     trouble_since: Option<Instant>,
     refused_since: Option<Instant>,
+    /// Why the PC may not stay awake, until it is said.
+    awake_problem: Option<String>,
     /// For the encoder.
     _timers: PreciseTimers,
 }
@@ -150,6 +155,7 @@ impl Session {
             attempts: Attempts::default(),
             trouble_since: None,
             refused_since: None,
+            awake_problem: None,
             _timers: PreciseTimers::start(),
         }
     }
@@ -185,10 +191,14 @@ impl<S: Screen> Video<S> {
             (MainToAgent::Begin { bitrate_kbps }, session) => {
                 self.screen.stop();
                 self.screen.set_bitrate(encoder_kbps(bitrate_kbps));
-                *session = Some(Session::new(bitrate_kbps, now));
+                let mut new = Session::new(bitrate_kbps, now);
+                new.awake_problem = self.screen.keep_awake(true).err();
+                *session = Some(new);
             }
             (MainToAgent::End, session) => {
                 self.screen.stop();
+                // Ending it cannot fail.
+                let _ = self.screen.keep_awake(false);
                 *session = None;
             }
             (MainToAgent::Keyframe, Some(session)) => session.keyframe = true,
@@ -235,6 +245,9 @@ impl<S: Screen> Video<S> {
         let Some(session) = &mut self.session else {
             return;
         };
+        if let Some(why) = session.awake_problem.take() {
+            self.problems.say(&why, now, send);
+        }
         let wait =
             if session.permit.is_none() || (session.is_due(now) && self.screen.size().is_some()) {
                 Duration::ZERO

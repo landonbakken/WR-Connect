@@ -18,7 +18,7 @@ wr-connect-sound = { path = "../sound" }
 wr-connect-update.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows.workspace = true
+windows = { workspace = true, features = ["Win32_System_Power"] }
 # What `implement` makes for COM objects refers to it by name.
 windows-core = "0.101.0"
 wr-connect-winproc.workspace = true
