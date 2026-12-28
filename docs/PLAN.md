@@ -90,8 +90,8 @@ Built: Opus, about 30-60 ms client buffer. Keep within about 80 ms of video; nev
 - Keys are sent as physical positions; the host layout picks characters. Volume and mute change only the client. Play/pause, stop, next and previous reach the host only when immersive.
 - **Mouse:** desktop mode (default) sends absolute positions and draws the host cursor locally. Game mode (session menu only, never automatic) sends relative motion with a locked pointer.
 - **Immersive mode:** borderless fullscreen, mouse confined, system shortcuts (Alt+Tab, Win, Alt+F4, Ctrl+Shift+Esc etc.) go to the host. Off: they stay on the client. On by default; remember the choice; show a short message on change.
-- **Ctrl+Shift+I** toggles it and is the only hotkey. Ubuntu: Wayland; explain a refused shortcut inhibit.
-- **Session menu** (immersive off): Ctrl+Alt+Del, lock host, desktop/game mouse, statistics, mute, disconnect. The service sends Ctrl+Alt+Del with `SendSAS`; the installer sets the needed Windows policy after telling the owner.
+- **Ctrl+Shift+I** toggles it. The only other hotkey is **Ctrl+Shift+M** for the session menu. Ubuntu: Wayland; explain a refused shortcut inhibit.
+- **Session menu** (title bar or Ctrl+Shift+M, also in immersive mode): Ctrl+Alt+Del, lock host, desktop/game mouse, statistics, mute, disconnect. The service sends Ctrl+Alt+Del with `SendSAS`; the installer sets the needed Windows policy after telling the owner.
 - **No stuck keys:** release all on focus loss, disconnect, toggle, takeover or 1 s without heartbeat. Heartbeats carry held keys, which are pressed again. Tested automatically.
 
 ## 8. Clipboard
