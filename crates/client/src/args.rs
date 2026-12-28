@@ -6,6 +6,8 @@ use std::ffi::OsString;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
+use wr_connect_update::client::{ASK_KEY_WORD, CONNECT_WORD, UPDATED_WORD};
+
 /// The same as in the host's `config.rs`, which Linux clients cannot use.
 pub const DEFAULT_PORT: u16 = 47850;
 
@@ -32,8 +34,21 @@ Exit codes: 0 window closed, 1 could not start or connect, 2 unknown words,
 pub enum Command {
     Help,
     /// No words: connect from the window.
-    Window,
+    Window(Begin),
     Connect(Wanted),
+}
+
+/// How the window begins.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Begin {
+    /// The user started it, so look for an update first.
+    Fresh,
+    /// After an update.
+    Updated,
+    /// After an update, go on to this host with the saved key.
+    Connect(String),
+    /// After an update, ask for the key of this host.
+    AskKey(String),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -47,12 +62,29 @@ pub struct Wanted {
     pub stats: bool,
     pub overlay: bool,
     pub hardware_decoding: bool,
+    /// An update was just tried.
+    pub updated: bool,
 }
 
 pub fn parse(words: impl IntoIterator<Item = OsString>) -> Result<Command, String> {
     let mut words = words.into_iter().peekable();
-    if words.peek().is_none() {
-        return Ok(Command::Window);
+    let updated = words.next_if(|word| word == UPDATED_WORD).is_some();
+    let Some(first) = words.peek() else {
+        return Ok(Command::Window(match updated {
+            true => Begin::Updated,
+            false => Begin::Fresh,
+        }));
+    };
+    if updated && let Some(word @ (CONNECT_WORD | ASK_KEY_WORD)) = first.to_str() {
+        let begin = match word {
+            CONNECT_WORD => Begin::Connect,
+            _ => Begin::AskKey,
+        };
+        words.next();
+        let host = words.next().and_then(|host| host.into_string().ok());
+        let host = host.filter(|host| address(host).is_ok() && words.next().is_none());
+        // Without it, the window is still as useful as after a normal start.
+        return Ok(Command::Window(host.map_or(Begin::Updated, begin)));
     }
     let (mut host, mut key_file) = (None, None);
     let (mut take_over, mut view_only) = (false, false);
@@ -97,6 +129,7 @@ pub fn parse(words: impl IntoIterator<Item = OsString>) -> Result<Command, Strin
         stats,
         overlay,
         hardware_decoding,
+        updated,
     }))
 }
 

@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod client;
 pub mod contract;
 pub mod installed;
 pub mod keys;

@@ -11,9 +11,9 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use wr_connect_update::client::{Trial, Tried};
 use wr_connect_update::layout::{CLIENT_FILE, CONTENTS_FILE, ClientLayout, STARTER_FILE};
 use wr_connect_update::manifest::sha256;
-use wr_connect_update::source::CLIENT_SETUP_FILE;
 use wr_connect_update::{Outcome, PRODUCT, Version};
 
 /// Everything that is changed on this computer. Tests give others.
@@ -30,7 +30,16 @@ pub struct Places {
 /// `ERROR_SHARING_VIOLATION`: another program has the file open, or Windows runs it.
 const IN_USE: i32 = 32;
 
-pub fn install(places: &Places, version: Version, package: &[File]) -> Outcome<()> {
+/// Who wants it installed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum By {
+    /// The user started the setup program.
+    Hand,
+    /// The client. It leaves the starter as it is, see [`wr_connect_update::client`].
+    Update,
+}
+
+pub fn install(places: &Places, version: Version, package: &[File], by: By) -> Outcome<()> {
     let layout = &places.layout;
     let versions = layout.versions_folder();
     // Before anything is made in them, and after.
@@ -39,7 +48,14 @@ pub fn install(places: &Places, version: Version, package: &[File]) -> Outcome<(
     fs::create_dir_all(&versions)
         .map_err(|e| format!("Could not create {}: {e}.", versions.display()))?;
     let _lock = lock(layout)?;
-    refuse_if_open(layout)?;
+    match by {
+        By::Hand => refuse_if_open(layout)?,
+        // It is just ending, which can take long on a busy computer.
+        By::Update => (0..3)
+            .map(|_| refuse_if_open(layout))
+            .find(Result::is_ok)
+            .unwrap_or_else(|| refuse_if_open(layout))?,
+    }
     let before = current(layout).filter(|version| layout.client_exe(*version).is_file());
     if let Some(newer) = before.filter(|before| *before > version) {
         return Err(format!(
@@ -47,6 +63,13 @@ pub fn install(places: &Places, version: Version, package: &[File]) -> Outcome<(
              was changed. Start it from the Start menu."
         ));
     }
+    // Never one that has not shown yet that it starts, if there is a better one.
+    let previous = trial(layout)
+        .filter(|trial| Some(trial.version) == current(layout))
+        .map(|trial| trial.previous)
+        .filter(|previous| layout.client_exe(*previous).is_file())
+        .or(before)
+        .filter(|previous| *previous != version);
 
     let (starter, files): (Vec<_>, Vec<_>) =
         package.iter().partition(|file| file.name == STARTER_FILE);
@@ -56,8 +79,19 @@ pub fn install(places: &Places, version: Version, package: &[File]) -> Outcome<(
         write_version(layout, version, &files, &contents)?;
     }
     let exe = layout.starter_exe();
-    if !holds(&exe, &starter.bytes) {
+    let keep = by == By::Update && exe.is_file();
+    if !keep && !holds(&exe, &starter.bytes) {
         write_and_replace(&exe, &starter.bytes)?;
+    }
+    if let Some(previous) = previous {
+        let trial = Trial {
+            version,
+            previous,
+            tries: 0,
+        };
+        write_and_replace(&layout.trial_file(), trial.to_string().as_bytes())?;
+    } else {
+        remove_file_if_there(&layout.trial_file())?;
     }
     write_and_replace(&layout.current_file(), version.to_string().as_bytes())?;
 
@@ -76,7 +110,8 @@ pub fn install(places: &Places, version: Version, package: &[File]) -> Outcome<(
 
     // One that cannot be deleted now is deleted the next time.
     for (name, folder) in version_folders(&versions).unwrap_or_default() {
-        if name != version.to_string() {
+        let mut keep = [Some(version), previous].into_iter().flatten();
+        if !keep.any(|version| name == version.to_string()) {
             let _ = remove_version(&folder);
         }
     }
@@ -123,28 +158,28 @@ pub fn refuse_if_open(layout: &ClientLayout) -> Outcome<()> {
 
 /// The version that the starter starts.
 pub fn current(layout: &ClientLayout) -> Option<Version> {
-    let mut text = String::new();
-    let file = fs::File::open(layout.current_file()).ok()?;
-    file.take(100).read_to_string(&mut text).ok()?;
-    text.trim().parse().ok()
+    read(&layout.current_file())
 }
 
-/// Starts the client with these words.
-pub fn start(
-    layout: &ClientLayout,
-    words: impl Iterator<Item = std::ffi::OsString>,
-) -> Outcome<()> {
-    let exe = current(layout)
-        .map(|version| layout.client_exe(version))
-        .filter(|exe| exe.is_file())
-        .ok_or_else(|| {
-            format!("Files of {PRODUCT} are missing. Install it again with {CLIENT_SETUP_FILE}.")
-        })?;
-    Command::new(exe)
-        .args(words)
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("Could not start {PRODUCT}: {e}."))
+pub fn trial(layout: &ClientLayout) -> Option<Trial> {
+    read(&layout.trial_file())
+}
+
+/// `None` also if it is damaged. Then the version may be tried once more.
+pub fn refused(layout: &ClientLayout) -> Option<Version> {
+    read(&layout.refused_file())
+}
+
+/// The version whose setup program was started and did not say that it was done.
+pub fn tried(layout: &ClientLayout) -> Option<Tried> {
+    read(&layout.tried_file())
+}
+
+fn read<T: std::str::FromStr>(file: &Path) -> Option<T> {
+    let mut text = String::new();
+    let file = fs::File::open(file).ok()?;
+    file.take(100).read_to_string(&mut text).ok()?;
+    text.trim().parse().ok()
 }
 
 /// The folders of versions, also of half-written ones, with their names. Skips all else.
@@ -200,7 +235,7 @@ pub fn remove_version(folder: &Path) -> Outcome<()> {
 }
 
 /// Puts it beside the file, then replaces that as a whole.
-fn write_and_replace(path: &Path, bytes: &[u8]) -> Outcome<()> {
+pub fn write_and_replace(path: &Path, bytes: &[u8]) -> Outcome<()> {
     let new = new_file(path);
     // Not written through a link that may be there.
     remove_file_if_there(&new)?;

@@ -1836,8 +1836,10 @@ dependencies = [
  "serde_json",
  "windows",
  "wr-connect-clipboard",
+ "wr-connect-keeper",
  "wr-connect-net",
  "wr-connect-protocol",
+ "wr-connect-setup",
  "wr-connect-sound",
  "wr-connect-update",
 ]
@@ -1921,7 +1923,9 @@ dependencies = [
 name = "wr-connect-setup"
 version = "0.1.6"
 dependencies = [
+ "minisign",
  "windows",
+ "wr-connect-keeper",
  "wr-connect-update",
 ]
 

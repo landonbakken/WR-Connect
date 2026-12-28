@@ -109,7 +109,13 @@ Windows 10 or 11, 64-bit. It needs no administrator rights.
 2. Windows does not know the program, because it has no paid certificate. At **Windows protected your PC**, choose **More info** > **Run anyway**. If there is no **Run anyway**, Smart App Control or a rule of the PC's owner blocks it: stop, and do not turn protection off.
 3. WR-Connect opens after some seconds, and is in the Start menu from then on.
 
-To update, close WR-Connect and do the same with the new file. To remove it, use **Settings** > **Apps** > **Installed apps**. It keeps the settings and the host key unless you answer **Yes**.
+It updates itself, when it starts and at **Connect**: it shows the progress, closes, opens again and goes on to the same host. A host key that was typed and not used yet has to be typed again. If GitHub does not answer within 5 seconds, it connects without looking. While another WR-Connect window is open, it does not update.
+
+If a new version does not start after 3 tries, WR-Connect says so and uses the one before again. It leaves that version out and takes the next one. To try the same version again, close WR-Connect and run its `WR-Connect-Setup.exe`. That is also the only way to replace `WR-Connect.exe` itself, which starts the others.
+
+If it could not look for an update or install one, it says so and connects with the version that is there. If installing a version is cut off twice, it leaves that version out too. **If WR-Connect no longer updates itself, run the newest `WR-Connect-Setup.exe` by hand:** that repairs it, and keeps the settings and the host key.
+
+To remove it, use **Settings** > **Apps** > **Installed apps**. It keeps the settings and the host key unless you answer **Yes**.
 
 ## 4. Restart and login-screen test
 

@@ -1,10 +1,12 @@
 //! The menu in memory, with SDL's dummy drivers, which also have a clipboard of their own. Events go
 //! in SDL's own queue, and the settings and the key are in a folder of the test's own.
 
-use std::ffi::CString;
+use std::ffi::{CString, OsString};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -16,10 +18,12 @@ use sdl3::sys::events::{
     SDL_EVENT_RENDER_DEVICE_RESET, SDL_EVENT_TEXT_INPUT, SDL_Event, SDL_PushEvent,
     SDL_TextInputEvent,
 };
+use wr_connect_client::args::{self, Begin, Command};
 use wr_connect_client::connect::{KEY_FILE, read_key, save_key};
 use wr_connect_client::menu::{Menu, Screen, TITLE, Wish, run};
 use wr_connect_client::settings::{SETTINGS_FILE, Settings};
 use wr_connect_client::ui::Ui;
+use wr_connect_client::update::{self, Found, Next, Progress, Updates};
 use wr_connect_client::window::Window;
 use wr_connect_net::{Host, HostEvent, HostEvents};
 use wr_connect_protocol::handshake::HostKey;
@@ -209,7 +213,7 @@ fn from_the_menu_to_a_session_and_back(sdl: &Sdl) {
     let clipboard = sdl.video().unwrap().clipboard();
     assert_eq!(sdl.video().unwrap().current_video_driver(), "dummy");
     clipboard.set_clipboard_text(&key().to_text()).unwrap();
-    run(sdl, Some(&folder)).unwrap();
+    run(sdl, Some(&folder), None, Begin::Fresh).unwrap();
     script.join().unwrap();
 }
 
@@ -266,6 +270,168 @@ fn play_user(user: User, folder: &Path) {
     thread::sleep(Duration::from_millis(500));
 }
 
+/// Finds an update at the given look, the first being 1, and remembers the words for the new client.
+#[derive(Default)]
+struct Fake {
+    at: u32,
+    no_answer: bool,
+    looks: AtomicU32,
+    proofs: AtomicU32,
+    words: Arc<Mutex<Vec<OsString>>>,
+}
+
+impl Updates for Fake {
+    fn on_trial(&self) -> bool {
+        false
+    }
+
+    fn prove(&self) {
+        self.proofs.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn look(&self, show: &dyn Fn(Progress)) -> Found {
+        show(Some(("9.0.0".parse().unwrap(), 50)));
+        thread::sleep(PAUSE);
+        if self.looks.fetch_add(1, Ordering::Relaxed) + 1 != self.at {
+            return match self.no_answer {
+                true => Found::NoAnswer("GitHub did not answer in time.".into()),
+                false => Found::Nothing,
+            };
+        }
+        let words = self.words.clone();
+        Found::Ready(Box::new(move |given| {
+            *words.lock().unwrap() = given.to_vec();
+            Ok(())
+        }))
+    }
+}
+
+/// The user is told why there is no update, and no answer sounds different from a bad one.
+fn trouble_has_plain_words(sdl: &Sdl) {
+    struct Bad;
+    impl Updates for Bad {
+        fn on_trial(&self) -> bool {
+            false
+        }
+        fn prove(&self) {}
+        fn look(&self, _: &dyn Fn(Progress)) -> Found {
+            Found::Failed("The release is not signed.".into())
+        }
+    }
+    let silent = Fake {
+        no_answer: true,
+        ..Default::default()
+    };
+    let cases: [(Arc<dyn Updates>, &str, &str); 2] = [
+        (Arc::new(silent), "could not look", "did not answer"),
+        (Arc::new(Bad), "could not be updated", "not signed"),
+    ];
+    let mut window = Window::open(sdl, TITLE, (480, 420)).unwrap();
+    for (updates, what, why) in cases {
+        let mut ui = Ui::new(&window);
+        match update::run(&mut window, &mut ui, &updates, &[]).unwrap() {
+            Next::GoOn(Some(trouble)) => {
+                assert!(trouble.what.contains(what) && trouble.why.contains(why));
+            }
+            _ => panic!("no trouble"),
+        }
+    }
+}
+
+/// Runs the client until it is updated while somebody does `script`. Returns how the new one begins.
+fn updated(sdl: &Sdl, folder: &Path, at: u32, script: impl FnOnce(&User) + Send) -> Begin {
+    let fake = Arc::new(Fake {
+        at,
+        no_answer: true,
+        ..Default::default()
+    });
+    let user = User(sdl.event().unwrap().event_sender());
+    thread::scope(|scope| {
+        let script = scope.spawn(move || {
+            thread::sleep(Duration::from_millis(900));
+            script(&user);
+            // It ends by itself. Closing the window would be the user's doing.
+            std::mem::forget(user);
+        });
+        run(sdl, Some(folder), Some(fake.clone()), Begin::Fresh).unwrap();
+        script.join().unwrap();
+    });
+    assert_eq!(fake.looks.load(Ordering::Relaxed), at);
+    // At launch, looking is the proof.
+    assert!(at == 1 || fake.proofs.load(Ordering::Relaxed) > 0);
+    let words = fake.words.lock().unwrap().clone();
+    assert!(!format!("{words:?}").contains(&key().to_text()[..8]));
+    match args::parse(words) {
+        Ok(Command::Window(begin)) => begin,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// At launch, and on Connect with a saved and with a typed key.
+fn an_update_goes_on_by_itself(sdl: &Sdl) {
+    let folder = folder("menu-update");
+    assert_eq!(updated(sdl, &folder, 1, |_| {}), Begin::Updated);
+
+    let (host, mut events) = Host::listen(ANY, key()).unwrap();
+    let address = host.address().to_string();
+    // The key is typed and not saved, so it has to be typed again.
+    let begin = updated(sdl, &folder, 2, |user| {
+        user.write(&address);
+        user.press(Keycode::Tab, Mod::NOMOD);
+        user.write(&key().to_text());
+        user.press(Keycode::Return, Mod::NOMOD);
+    });
+    assert_eq!(begin, Begin::AskKey(address.clone()));
+    let mut menu = Menu::new(Some(folder.clone()));
+    menu.resume(address.clone(), true);
+    assert!(menu.address == address && menu.note().unwrap().contains("once more"));
+
+    // It then connects without looking, which could fail again and ask for the key for ever. Only
+    // the next time it looks.
+    let user = User(sdl.event().unwrap().event_sender());
+    let fake = Arc::new(Fake {
+        at: 1,
+        ..Default::default()
+    });
+    let script = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(900));
+        user.write(&HostKey::from_random([8; 32]).to_text());
+        user.press(Keycode::Return, Mod::NOMOD);
+        // The host refuses that key. The button then is to try again.
+        thread::sleep(Duration::from_millis(1200));
+        user.press(Keycode::Return, Mod::NOMOD);
+        std::mem::forget(user);
+    });
+    run(sdl, Some(&folder), Some(fake.clone()), begin).unwrap();
+    script.join().unwrap();
+    assert_eq!(fake.looks.load(Ordering::Relaxed), 1);
+    let words = format!("{:?}", fake.words.lock().unwrap());
+    assert!(words.contains("--menu-ask-key"), "{words}");
+
+    save_key(&folder.join(KEY_FILE), &key()).unwrap();
+    let begin = updated(sdl, &folder, 2, |user| {
+        user.write(&address);
+        user.press(Keycode::Return, Mod::NOMOD);
+    });
+    assert_eq!(begin, Begin::Connect(address.clone()));
+
+    // The new client connects without looking for an update, and without the user.
+    let user = User(sdl.event().unwrap().event_sender());
+    let script = thread::spawn(move || {
+        connected(&mut events);
+        host.send_frame(frame(0, true, 0, &clip()[0]));
+        thread::sleep(Duration::from_millis(300));
+        drop(user);
+    });
+    let fake = Arc::new(Fake::default());
+    run(sdl, Some(&folder), Some(fake.clone()), begin).unwrap();
+    script.join().unwrap();
+    assert_eq!(fake.looks.load(Ordering::Relaxed), 0);
+    assert!(fake.proofs.load(Ordering::Relaxed) > 0);
+    let saved = Settings::load(&folder.join(SETTINGS_FILE));
+    assert_eq!(saved.host, Some(address));
+}
+
 // One test, because SDL must stay on the thread that started it.
 #[test]
 fn the_menu() {
@@ -277,4 +443,6 @@ fn the_menu() {
     the_painter_draws(&sdl);
     a_key_does_not_come_back(&sdl);
     from_the_menu_to_a_session_and_back(&sdl);
+    trouble_has_plain_words(&sdl);
+    an_update_goes_on_by_itself(&sdl);
 }
