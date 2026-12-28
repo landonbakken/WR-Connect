@@ -265,7 +265,7 @@ impl MainLoop {
         self.last_event = now;
         match event {
             Event::Tick => {}
-            Event::Console(session) => self.agent.wanted = session,
+            Event::Console(session) => self.agent.want_afresh(session, now),
             Event::User(session) => self.user = session,
             Event::Address(address) => {
                 if self.network.wanted != address {

@@ -200,6 +200,19 @@ fn a_new_agent_continues_the_session() {
     );
 }
 
+/// Windows ends the agent at sign-out, maybe a few times before the monitor has its new session.
+#[test]
+fn a_new_session_gets_its_agent_at_once() {
+    let mut test = Test::connected();
+    for run in 2..6 {
+        test.ended(run);
+        test.wait(4 * SECOND, &[1]);
+    }
+    assert_eq!(test.ended(6), ["kill 6"]);
+    let started = test.event(Event::Console(Some(8)));
+    assert_eq!(started[0], "start agent 7 in 8");
+}
+
 #[test]
 fn stop_releases_everything_then_exits() {
     let mut test = Test::connected();

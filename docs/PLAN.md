@@ -49,7 +49,7 @@ Reaching UAC, lock and login screens needs separate processes:
 
 - **Keeper** (service, SYSTEM): updates, starts and rolls back the host. A separate program, so a bad release cannot break the updater.
 - **Host main** (SYSTEM): holds key and settings, watches the other roles, passes everything between them.
-- **Network** (LocalService, no privileges, low integrity, cannot start programs): QUIC, key check, parsing. Taking it over reaches no files or key, but does give control of the PC.
+- **Network** (LocalService, no privileges, low integrity, cannot start programs): QUIC, key check, parsing. Taking it over reaches no files, but does give the host key, which it needs, and control of the PC.
 - **Session agent** (SYSTEM, console session): capture, encoding, cursor, input; follows the normal, UAC, lock and login desktops.
 - **User helper** (signed-in user): sound and clipboard. Video and input work without it.
 
