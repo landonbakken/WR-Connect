@@ -13,17 +13,30 @@ use crate::window::Window;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Entry {
+    GameMouse,
     Statistics,
     Mute,
     Disconnect,
 }
 
 /// From top to bottom, with a line between the groups.
-const GROUPS: [&[Entry]; 2] = [&[Entry::Statistics, Entry::Mute], &[Entry::Disconnect]];
+const GROUPS: [&[Entry]; 2] = [
+    &[Entry::GameMouse, Entry::Statistics, Entry::Mute],
+    &[Entry::Disconnect],
+];
+
+/// How an entry looks now.
+#[derive(Clone, Copy)]
+pub struct Look {
+    pub ticked: bool,
+    /// Otherwise it is grey and cannot be chosen.
+    pub enabled: bool,
+}
 
 impl Entry {
     fn name(self) -> &'static str {
         match self {
+            Self::GameMouse => "Game mouse",
             Self::Statistics => "Statistics",
             Self::Mute => "Mute",
             Self::Disconnect => "Disconnect",
@@ -48,7 +61,11 @@ impl SessionMenu {
     pub fn new(window: &mut Window) -> Result<Self, String> {
         let mut ui = Ui::new(window);
         let mut place = Rect::NOTHING;
-        ui.prepare(window, |ui| place = contents(ui, &|_| true, false).0)?;
+        const ALL: Look = Look {
+            ticked: true,
+            enabled: true,
+        };
+        ui.prepare(window, |ui| place = contents(ui, &|_| ALL, false).0)?;
         Ok(Self {
             ui,
             open: false,
@@ -92,19 +109,19 @@ impl SessionMenu {
         Ok(())
     }
 
-    /// Draws it if it is open and has changed. It closes with what the user chose. `ticked` says
-    /// which entries have a tick.
+    /// Draws it if it is open and has changed. It closes with what the user chose. `look` says
+    /// how each entry looks.
     pub fn draw(
         &mut self,
         window: &mut Window,
-        ticked: impl Fn(Entry) -> bool,
+        look: impl Fn(Entry) -> Look,
     ) -> Result<Option<Entry>, String> {
         if !self.open || !self.ui.rest().is_zero() {
             return Ok(None);
         }
         let (mut chosen, mut leave) = (None, false);
         self.ui.draw(window, |ui| {
-            let (place, now) = contents(ui, &ticked, self.entered);
+            let (place, now) = contents(ui, &look, self.entered);
             self.place = place;
             chosen = chosen.or(now);
             leave |= escape(ui);
@@ -125,8 +142,8 @@ impl SessionMenu {
 /// Where it is, and what the user chose.
 fn contents(
     ui: &mut egui::Ui,
-    ticked: &dyn Fn(Entry) -> bool,
-    entered: bool,
+    look: &dyn Fn(Entry) -> Look,
+    mut entered: bool,
 ) -> (Rect, Option<Entry>) {
     style(ui);
     let mut chosen = None;
@@ -142,8 +159,9 @@ fn contents(
                 }
                 for entry in *group {
                     let button = Button::new(entry.name()).frame_when_inactive(false);
-                    let button = ui.add(button);
-                    if ticked(*entry) {
+                    let Look { ticked, enabled } = look(*entry);
+                    let button = ui.add_enabled(enabled, button);
+                    if ticked {
                         // egui's letters have no tick.
                         let at = button.rect.right_center() - Vec2::new(20.0, 0.0);
                         let corners = [(-5.0, 0.0), (-1.0, 4.0), (6.0, -5.0)];
@@ -151,7 +169,9 @@ fn contents(
                         let stroke = Stroke::new(2.0, Color32::WHITE);
                         ui.painter().line(corners.to_vec(), stroke);
                     }
-                    if entered && *entry == GROUPS[0][0] {
+                    // The first that can be chosen.
+                    if entered && enabled {
+                        entered = false;
                         button.request_focus();
                     }
                     if button.clicked() {

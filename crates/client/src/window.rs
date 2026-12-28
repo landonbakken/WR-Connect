@@ -186,6 +186,18 @@ impl Texture {
         }
     }
 
+    /// The renderer must outlive this too.
+    fn of(canvas: &WindowCanvas, image: &Image) -> Result<Self, String> {
+        let surface = to_surface(image)?;
+        // SAFETY: both are alive. SDL copies the surface, and blends one that has opacity.
+        let raw = unsafe { render::SDL_CreateTextureFromSurface(canvas.raw(), surface.raw()) };
+        Ok(Self {
+            raw: NonNull::new(raw).ok_or_else(|| sdl3::get_error().to_string())?,
+            width: image.width,
+            height: image.height,
+        })
+    }
+
     /// The picture must be one that `OwnedPicture` gave, of this texture's size.
     fn update(&mut self, picture: &Picture) -> Result<(), String> {
         // SAFETY: an `OwnedPicture`'s planes hold every row of its size, which is the
@@ -332,6 +344,9 @@ impl Drop for Pointer {
     }
 }
 
+/// The version of the host's shape, and its size in pixels.
+type CursorKey = (u64, (u32, u32));
+
 /// The client's window.
 pub struct Window {
     // Before `canvas`, so they are dropped before the renderer and the video system.
@@ -354,6 +369,11 @@ pub struct Window {
     immersive: bool,
     /// The session's menu is open, which needs the mouse.
     menu: bool,
+    /// Game mouse mode: the mouse is locked in the window while that has the keyboard, and the
+    /// host's cursor is drawn where the host has it.
+    game: bool,
+    /// The host's cursor for that, with the version and size it was made from.
+    host_cursor: Option<(CursorKey, Texture)>,
     /// Only while immersive mode is on and the window has the keyboard.
     #[cfg(windows)]
     media_keys: Option<MediaKeys>,
@@ -405,6 +425,8 @@ impl Window {
             stale: false,
             immersive: false,
             menu: false,
+            game: false,
+            host_cursor: None,
             #[cfg(windows)]
             media_keys: None,
             message: None,
@@ -479,6 +501,7 @@ impl Window {
         let at = self.pointer.at;
         self.pointer = Pointer::new(cursors, cursor_in);
         self.pointer.at = at;
+        self.host_cursor = None;
         self.pictures = pictures;
         self.shown = 0;
         self.menu = false;
@@ -496,6 +519,8 @@ impl Window {
     /// keyboard and the system's shortcuts back at once.
     pub fn dim(&mut self) -> Result<(), String> {
         self.immersive = false;
+        self.game = false;
+        self.lock_mouse();
         sdl3::hint::set("SDL_WINDOWS_CLOSE_ON_ALT_F4", "1");
         self.grab(false);
         self.stale = true;
@@ -578,6 +603,7 @@ impl Window {
     pub fn menu_opens(&mut self) {
         self.menu = true;
         self.sdl_window().set_mouse_grab(false);
+        self.lock_mouse();
         // It only shows the arrow, which cannot fail.
         let _ = self.show_cursor();
     }
@@ -587,6 +613,7 @@ impl Window {
         self.menu = false;
         let grab = self.immersive;
         self.sdl_window().set_mouse_grab(grab);
+        self.lock_mouse();
         // As in `wait`.
         let _ = self.show_cursor();
         self.menu_painter.clear();
@@ -686,9 +713,17 @@ impl Window {
     fn show_cursor(&mut self) -> Result<(), String> {
         let letterbox = self.letterbox();
         let over = self.pointer.at.zip(letterbox);
-        let over =
-            over.is_some_and(|((x, y), letterbox)| letterbox.to_host(x, y).is_some()) && !self.menu;
-        let sizes = letterbox
+        // SDL hides it while it is locked. Until then it is an arrow.
+        let over = over.is_some_and(|((x, y), letterbox)| letterbox.to_host(x, y).is_some())
+            && !self.menu
+            && !self.game;
+        let sizes = self.cursor_sizes();
+        self.pointer.show(over, sizes)
+    }
+
+    /// How large the host's cursor is on this picture. `None` if there is none.
+    fn cursor_sizes(&self) -> Option<Sizes> {
+        self.letterbox()
             .zip(self.pointer.host.shape())
             .zip(self.canvas.output_size().ok())
             .map(|((letterbox, shape), output)| {
@@ -700,8 +735,7 @@ impl Window {
                     self.canvas.window().size(),
                     output,
                 )
-            });
-        self.pointer.show(over, sizes)
+            })
     }
 
     fn handle(&mut self, event: Event) -> Result<Option<Event>, String> {
@@ -709,16 +743,21 @@ impl Window {
             Event::User {
                 type_, code: LOOK, ..
             } if type_ == self.wake => {
-                if self.pictures.take(&mut self.held) {
-                    self.stale = false;
-                    self.upload()?;
-                    self.draw()?;
-                    self.canvas.present();
-                    self.shown += 1;
-                }
+                let mut changed = false;
                 for cursor in self.pointer.messages.take() {
                     // The sender has checked it.
                     let _ = self.pointer.host.set(&cursor);
+                    changed = self.game;
+                }
+                if self.pictures.take(&mut self.held) {
+                    self.stale = false;
+                    self.upload()?;
+                    self.shown += 1;
+                    changed = true;
+                }
+                if changed {
+                    self.draw()?;
+                    self.canvas.present();
                 }
                 return Ok(None);
             }
@@ -744,6 +783,7 @@ impl Window {
             // The graphics driver restarted and the textures are gone.
             Event::RenderDeviceReset { .. } | Event::RenderTargetsReset { .. } => {
                 self.texture = None;
+                self.host_cursor = None;
                 self.painter.reset();
                 self.menu_painter.reset();
                 self.upload()?;
@@ -768,10 +808,35 @@ impl Window {
         }
     }
 
+    /// Turns game mouse mode on or off, and says whether it is on now. It stays off if the mouse
+    /// cannot be locked.
+    pub fn set_game_mouse(&mut self, on: bool) -> Result<bool, String> {
+        // Raw motion. The host's Windows applies its own pointer speed and acceleration to it, and
+        // doing that here too would do it twice.
+        sdl3::hint::set("SDL_MOUSE_RELATIVE_SYSTEM_SCALE", "0");
+        self.game = on;
+        self.game = self.lock_mouse() && on;
+        let _ = self.show_cursor();
+        // With the host's cursor, or without it.
+        self.draw()?;
+        self.canvas.present();
+        Ok(self.game)
+    }
+
+    /// Locks and hides the mouse if it should be now, or frees it. SDL frees it by itself while the
+    /// window does not have the keyboard, and then sends no jump for the way it went meanwhile.
+    fn lock_mouse(&mut self) -> bool {
+        let on = self.game && !self.menu;
+        // SAFETY: the window is alive.
+        unsafe { mouse::SDL_SetWindowRelativeMouseMode(self.canvas.window().raw(), on) }
+    }
+
     /// Hides the window and lets go of the mouse and keyboard, for when nobody handles its events
     /// any more.
     pub fn let_go(&mut self) {
         self.immersive = false;
+        self.game = false;
+        self.lock_mouse();
         self.grab(false);
         self.sdl_window().hide();
     }
@@ -887,11 +952,62 @@ impl Window {
 
     fn draw(&mut self) -> Result<(), String> {
         self.draw_picture()?;
+        if self.game {
+            self.draw_host_cursor()?;
+        }
         self.draw_overlay()
             .and_then(|()| self.draw_message())
             .map_err(|e| format!("Could not draw the text: {e}"))?;
         self.painter.draw(&self.canvas)?;
         self.menu_painter.draw(&self.canvas)
+    }
+
+    /// The host's cursor where the host has it, cut off at the picture's edge. One that cannot be
+    /// made is left out, which must not end the session.
+    fn draw_host_cursor(&mut self) -> Result<(), String> {
+        let host = &self.pointer.host;
+        let (Some(place), Some(shape), Some(letterbox), Some(sizes)) = (
+            host.place(),
+            host.shape(),
+            self.letterbox(),
+            self.cursor_sizes(),
+        ) else {
+            return Ok(());
+        };
+        let key = (host.version(), sizes.pixels);
+        if self.host_cursor.as_ref().map(|made| made.0) != Some(key) {
+            let image = cursor::resize(shape, sizes.pixels.0, sizes.pixels.1);
+            let made = image.and_then(|image| Texture::of(&self.canvas, &image).ok());
+            self.host_cursor = made.map(|made| (key, made));
+        }
+        let Some((_, texture)) = &self.host_cursor else {
+            return Ok(());
+        };
+        let rect = letterbox.rect();
+        let along = |at: i16, drawn: u32, picture: u16| {
+            (f32::from(at) * drawn as f32 / f32::from(picture)).round()
+        };
+        let to = rect::SDL_FRect {
+            x: rect.x as f32 + along(place.x, rect.width, shape.picture.0),
+            y: rect.y as f32 + along(place.y, rect.height, shape.picture.1),
+            w: texture.width as f32,
+            h: texture.height as f32,
+        };
+        let inside = rect::SDL_Rect {
+            x: rect.x as i32,
+            y: rect.y as i32,
+            w: rect.width as i32,
+            h: rect.height as i32,
+        };
+        // SAFETY: the texture belongs to this renderer, and both are alive.
+        let done = unsafe {
+            let canvas = self.canvas.raw();
+            render::SDL_SetRenderClipRect(canvas, &inside)
+                && render::SDL_RenderTexture(canvas, texture.raw.as_ptr(), ptr::null(), &to)
+                && render::SDL_SetRenderClipRect(canvas, ptr::null())
+        };
+        done.then_some(())
+            .ok_or_else(|| format!("Could not draw the cursor: {}", sdl3::get_error()))
     }
 
     /// White on a dark box, at the top left. Sized by the display's scaling, not the picture's.

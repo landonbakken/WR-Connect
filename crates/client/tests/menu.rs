@@ -279,7 +279,7 @@ fn play_user(user: User, folder: &Path) {
     }
     user.push(shortcut);
     thread::sleep(Duration::from_millis(300));
-    for keycode in [Keycode::Down, Keycode::Down, Keycode::Return] {
+    for keycode in [Keycode::Down, Keycode::Down, Keycode::Down, Keycode::Return] {
         user.press(keycode, none);
     }
     stays_away(&mut events, 3);

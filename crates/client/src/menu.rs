@@ -866,7 +866,7 @@ pub fn run(
         menu.not_updated = Some(NEVER_UPDATES.into());
     }
     // They last for a session, and also when it is lost and comes back.
-    let (mut overlay, mut muted) = (false, false);
+    let (mut overlay, mut muted, mut game_mouse) = (false, false, false);
     loop {
         let begin = mem::replace(&mut begin, Begin::Updated);
         let mut updated = Ok(());
@@ -881,7 +881,7 @@ pub fn run(
             return Ok(());
         };
         if !same_window {
-            (overlay, muted) = (false, false);
+            (overlay, muted, game_mouse) = (false, false, false);
         }
         // In case that was faster than drawing.
         update::report(updates.as_ref());
@@ -901,6 +901,7 @@ pub fn run(
             hardware_decoding: false,
             overlay,
             muted,
+            game_mouse,
             notice: saved.map_err(|_| NOT_SAVED).and(updated).err(),
         };
         if !same_window {
@@ -909,6 +910,7 @@ pub fn run(
         let end = session::run(sdl, &mut window, connected, &mut options);
         menu.settings.immersive = options.settings.immersive;
         (overlay, muted) = (options.overlay, options.muted);
+        game_mouse = options.game_mouse;
         let why = match end {
             Ok(End::Closed) => return Ok(()),
             Ok(End::Disconnected) => {
