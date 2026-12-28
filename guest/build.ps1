@@ -55,7 +55,7 @@ try {
         & $Program test -count=1 -p 2 -tags $Tags .
         if ($LASTEXITCODE -ne 0) { throw 'A test failed.' }
     }
-    & $Program build -p 2 -trimpath -buildvcs=false -ldflags '-s -w' -tags $Tags -o "$Out\wr-connect-guest.exe" .
+    & $Program build -p 2 -trimpath -buildvcs=false -ldflags '-s -w -buildid=' -tags $Tags -o "$Out\wr-connect-guest.exe" .
     if ($LASTEXITCODE -ne 0) { throw 'Could not build wr-connect-guest.exe.' }
 
     # Every package that is linked, with its module.
