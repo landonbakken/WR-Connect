@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -39,26 +41,79 @@ func join(ctx context.Context, first start, control string) (*guest, string) {
 	}
 	// tsnet's own name for it.
 	state := filepath.Join(first.Folder, "tailscaled.state")
-	if _, err := os.Stat(state); err == nil {
-		g, why, known := attempt(ctx, first, "", control)
-		// A new key joins again if the old state leads nowhere, and only then: it works just once.
-		if why == "" || first.AuthKey == "" || !(why == removed || why == noHost && !known) {
-			return g, why
-		}
-		closed := make(chan struct{})
-		go func() { g.server.Close(); close(closed) }()
-		select {
-		case <-closed:
-		case <-time.After(5 * time.Second): // It no longer writes its state by then.
-		}
-		if err := os.Remove(state); err != nil {
-			return nil, internal
-		}
-	} else if first.AuthKey == "" {
-		return nil, keyRefused
+	if err := settle(state); err != nil {
+		return nil, internal
 	}
-	g, why, _ := attempt(ctx, first, first.AuthKey, control)
-	return g, why
+	if !member(state) {
+		if first.AuthKey == "" {
+			return nil, keyRefused
+		}
+		g, why, _ := attempt(ctx, first, first.AuthKey, control)
+		return g, why
+	}
+	g, why, known := attempt(ctx, first, "", control)
+	// A new key joins again if the old state leads nowhere, and only then: it works just once.
+	if why == "" || first.AuthKey == "" || !(why == removed || why == noHost && !known) {
+		return g, why
+	}
+	// The old membership may still be good, as when the owner's rules hide the host by mistake. So it is
+	// only set aside until the key has worked.
+	g.close()
+	if err := os.Rename(state, state+aside); err != nil {
+		return nil, internal
+	}
+	g, why, _ = attempt(ctx, first, first.AuthKey, control)
+	if why == "" {
+		os.Remove(state + aside) // If this fails, the next start does it.
+		return g, ""
+	}
+	g.close()
+	if err := settle(state); err != nil {
+		return nil, internal // The next start tries again.
+	}
+	return nil, why
+}
+
+// aside ends the name of the old state while a new key is tried.
+const aside = ".old"
+
+// settle ends the trying of a new key, also one that a killed program left: the new state stays if it
+// is of a member, and else the old one comes back.
+func settle(state string) error {
+	if _, err := os.Stat(state + aside); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	if member(state) {
+		return os.Remove(state + aside)
+	}
+	return os.Rename(state+aside, state)
+}
+
+// member says whether this state has ever joined a tailnet: tsnet saves a profile only then.
+func member(state string) bool {
+	text, err := os.ReadFile(state)
+	if err != nil {
+		return false
+	}
+	var all map[ipn.StateKey][]byte
+	var profiles map[string]json.RawMessage
+	return json.Unmarshal(text, &all) == nil &&
+		json.Unmarshal(all[ipn.KnownProfilesStateKey], &profiles) == nil && len(profiles) > 0
+}
+
+// close waits until the state is no longer written, which is so well before the limit.
+func (g *guest) close() {
+	closed := make(chan struct{})
+	go func() {
+		g.server.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+	}
 }
 
 // attempt also says whether the host is in the list of devices.

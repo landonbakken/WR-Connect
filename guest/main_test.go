@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/windows"
 )
 
 const goodStart = `{"folder":"C:\\Users\\Public\\guest","host":"100.64.0.1","port":47850,"auth_key":"tskey-auth-kSecret-Made1Up"}`
@@ -141,6 +143,12 @@ func TestPrivateFolder(t *testing.T) {
 	}
 	if makePrivate(filepath.Join(folder, "file")) == nil {
 		t.Error("took a file for a folder")
+	}
+	// Windows' own folder belongs to its installer. It is only looked at here.
+	user, _ := windows.GetCurrentProcessToken().GetTokenUser()
+	system, _ := windows.GetSystemDirectory()
+	if ok, err := ownedBy(system, user.User.Sid); ok || err != nil {
+		t.Error("took the folder of somebody else", err)
 	}
 }
 

@@ -273,6 +273,19 @@ func TestTailnet(t *testing.T) {
 	p.in.Close()
 	p.expectEnd()
 
+	// A refused new key does not cost the old membership, nor does a program that ended while trying one.
+	p = startProgram(t, server.URL, first(folder, "100.64.99.99", madeUpKey+"x"))
+	p.expect(`{"state":"joining"}`)
+	p.expect(`{"state":"failed","why":"key"}`)
+	p.expectEnd()
+	state := filepath.Join(folder, "tailscaled.state")
+	if _, err := os.Stat(state + aside); err == nil || !member(state) {
+		t.Fatal("the old state is not back")
+	}
+	if err := os.Rename(state, state+aside); err != nil {
+		t.Fatal(err)
+	}
+
 	// Later starts need no key, and the owner can end them. This server would ask for the key each time.
 	control.RequireAuthKey = ""
 	p = works("")
@@ -288,6 +301,9 @@ func TestTailnet(t *testing.T) {
 	// A new key lets it in again.
 	control.RequireAuthKey = madeUpKey
 	p = works(madeUpKey)
+	if _, err := os.Stat(state + aside); err == nil {
+		t.Error("the old state is still there")
+	}
 	p.in.Close()
 	p.expectEnd()
 

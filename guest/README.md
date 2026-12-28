@@ -12,13 +12,15 @@ One JSON object per line. On stdin first:
 
 `auth_key` is only needed for the first join, or after `key` or `removed`. Then `{"client":50000}` for each new connection: the only local UDP port that is listened and sent to. The program ends when stdin ends.
 
+`folder` holds `tailscaled.state`, which is the membership, and for a short time `tailscaled.state.old`: the old membership while a new key is tried. It comes back if the key does not work. Uninstalling must delete both, so the whole folder.
+
 On stdout: `{"state":"joining"}`, then `{"state":"ready","port":50001}` once the host has answered, or `{"state":"failed","why":"..."}` and the end, which can also come after `ready`. `{"route":"direct"}` or `{"route":"relayed"}` comes on each change.
 
 | `why` | Meaning |
 | --- | --- |
 | `input` | A line on stdin was refused. |
 | `key` | The key was used, has expired or was withdrawn, or none was given for a first join. |
-| `removed` | The owner removed this device, or its time is over. A new key is needed. |
+| `removed` | The device is no longer a member: the owner removed it, or its time is over. A new key is needed. |
 | `approval` | The owner must approve the device in Tailscale's console. |
 | `network` | Tailscale's servers cannot be reached. |
 | `host` | The host is off, or the access rules hide it. |

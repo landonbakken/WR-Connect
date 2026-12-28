@@ -15,13 +15,14 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Why it failed. Nothing more is ever said, because Tailscale's own texts may hold addresses and names.
 const (
 	badInput    = "input"    // a line on stdin was refused
 	keyRefused  = "key"      // the key was used, has expired or was withdrawn, or none was given
-	removed     = "removed"  // the owner removed this device, so a new key is needed
+	removed     = "removed"  // no longer a member, so a new key is needed
 	notApproved = "approval" // the owner must approve this device first
 	noNetwork   = "network"  // Tailscale's servers cannot be reached
 	noHost      = "host"     // the host is off, or this device may not reach it
@@ -161,7 +162,9 @@ func run(in io.Reader, out io.Writer, control string) {
 	if why != "" {
 		s.fail(why)
 	}
-	conn, err := g.server.Dial(ctx, "udp", netip.AddrPortFrom(first.Host, first.Port).String())
+	soon, cancel := context.WithTimeout(ctx, 10*time.Second)
+	conn, err := g.server.Dial(soon, "udp", netip.AddrPortFrom(first.Host, first.Port).String())
+	cancel()
 	if err != nil {
 		s.fail(internal)
 	}

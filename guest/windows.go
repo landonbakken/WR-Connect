@@ -68,10 +68,28 @@ func makePrivate(folder string) error {
 	if is, err := os.Lstat(folder); err != nil || !is.IsDir() {
 		return errors.New("not a folder")
 	}
+	if ok, err := ownedBy(folder, user.User.Sid); err != nil || !ok {
+		return errors.New("the folder of somebody else")
+	}
 	list, _, err := private.DACL()
 	if err != nil {
 		return err
 	}
 	return windows.SetNamedSecurityInfo(folder, windows.SE_FILE_OBJECT,
 		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, list, nil)
+}
+
+// ownedBy says whether the owner, who may always change the rights, is this user, an administrator or
+// Windows itself.
+func ownedBy(folder string, user *windows.SID) (bool, error) {
+	found, err := windows.GetNamedSecurityInfo(folder, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+	if err != nil {
+		return false, err
+	}
+	owner, _, err := found.Owner()
+	if err != nil || owner == nil {
+		return false, err
+	}
+	return owner.Equals(user) || owner.IsWellKnown(windows.WinBuiltinAdministratorsSid) ||
+		owner.IsWellKnown(windows.WinLocalSystemSid), nil
 }
