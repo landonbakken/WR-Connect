@@ -4,22 +4,24 @@
 #![windows_subsystem = "windows"]
 
 use std::process::ExitCode;
-use wr_connect_setup::install::{Places, remove_starter_after_exit, start};
+use wr_connect_setup::install::{Places, remove_starter_after_exit};
+use wr_connect_setup::starter::start;
 use wr_connect_setup::uninstall::{WORD, uninstall};
 use wr_connect_setup::windows_parts::{
     ask, only_system_libraries, show_done, show_error, system32,
 };
 use wr_connect_update::Outcome;
+use wr_connect_update::client::START_WITHIN;
 
 fn main() -> ExitCode {
-    let mut words = std::env::args_os().skip(1).peekable();
+    let words: Vec<_> = std::env::args_os().skip(1).collect();
     let run = || {
         only_system_libraries()?;
         let places = Places::real()?;
-        if words.peek().is_some_and(|word| word == WORD) {
+        if words.first().is_some_and(|word| word == WORD) {
             remove(&places)
         } else {
-            start(&places.layout, words)
+            start(&places.layout, &words, START_WITHIN, show_done)
         }
     };
     match run() {

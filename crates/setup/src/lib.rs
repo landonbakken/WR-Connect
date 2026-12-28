@@ -1,4 +1,4 @@
-//! Installs, starts and removes the Windows client, for one user and without administrator rights.
+//! Installs, updates, starts and removes the Windows client, for one user and without administrator rights.
 //! Where everything goes is set out in [`wr_connect_update::layout::ClientLayout`].
 #![cfg(windows)]
 
@@ -7,5 +7,7 @@
 pub mod files;
 pub mod install;
 pub mod package;
+pub mod starter;
 pub mod uninstall;
+pub mod update;
 pub mod windows_parts;

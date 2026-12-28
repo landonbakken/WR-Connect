@@ -23,3 +23,13 @@ wr-connect-update.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true
+# For its download code, so that there is only one.
+wr-connect-keeper = { path = "../keeper" }
+
+[target.'cfg(windows)'.dev-dependencies]
+minisign.workspace = true
+
+# It also plays the installed programs, so it needs its own main function.
+[[test]]
+name = "update"
+harness = false

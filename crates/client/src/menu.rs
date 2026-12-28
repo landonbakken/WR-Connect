@@ -3,6 +3,7 @@
 //!
 //! The host and its key are saved only once the host has accepted the key.
 
+use std::ffi::OsString;
 use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -18,12 +19,15 @@ use egui::{
 use sdl3::Sdl;
 use wr_connect_net::{Connected, NotConnected};
 use wr_connect_protocol::handshake::HostKey;
+use wr_connect_update::Version;
+use wr_connect_update::client::{ASK_KEY_WORD, CONNECT_WORD, UPDATED_WORD};
 
-use crate::args::{self, BadAddress, NOT_AN_ADDRESS};
+use crate::args::{self, BadAddress, Begin, NOT_AN_ADDRESS};
 use crate::connect::{KEY_FILE, connect, find, read_key, save_key};
 use crate::session::{self, End, Options, SESSION_SIZE, closes};
 use crate::settings::{Quality, SETTINGS_FILE, Settings};
 use crate::ui::Ui;
+use crate::update::{self, Next, Updates};
 use crate::window::Window;
 
 pub const TITLE: &str = "WR-Connect";
@@ -42,6 +46,9 @@ const KEY_BOX: &str = "key";
 
 const IS_THE_KEY: &str = "That is the host key. Here goes only the host's name or IP address.";
 const NOT_SAVED: &str = "The host or its key could not be saved on this computer.";
+
+const TYPE_AGAIN: &str = "WR-Connect started again. Type the host key once more.";
+const NOT_UPDATED: &str = "WR-Connect could not be updated.";
 
 const BLUE: Color32 = Color32::from_rgb(37, 99, 235);
 const RED: Color32 = Color32::from_rgb(255, 120, 120);
@@ -176,16 +183,11 @@ impl Menu {
     /// Does what the user asked for. `wake` is called when the result of connecting is there.
     pub fn grant(&mut self, wish: Wish, wake: impl Fn() -> bool + Send + 'static) {
         match wish {
-            Wish::Connect => match self.typed() {
-                Ok(target) => {
-                    self.target = Some(target);
+            Wish::Connect => {
+                if self.aim() {
                     self.connect(false, wake);
                 }
-                Err(why) => {
-                    self.note = Some(why);
-                    self.entered = true;
-                }
-            },
+            }
             Wish::Again => self.connect(false, wake),
             Wish::TakeOver => self.connect(true, wake),
             Wish::ChangeHost => {
@@ -206,6 +208,45 @@ impl Menu {
                 self.go_home();
             }
         }
+    }
+
+    /// Takes what is saved or typed as the target. If it cannot be used, the screen says why.
+    fn aim(&mut self) -> bool {
+        match self.typed() {
+            Ok(target) => {
+                self.target = Some(target);
+                true
+            }
+            Err(why) => {
+                self.note = Some(why);
+                self.entered = true;
+                false
+            }
+        }
+    }
+
+    /// Goes back to this host after an update. The key was typed if it is asked for again.
+    pub fn resume(&mut self, host: String, ask_key: bool) {
+        self.changing = ask_key || self.settings.host.as_ref() != Some(&host);
+        self.address = host;
+        self.go_home();
+        if ask_key {
+            self.note = Some(TYPE_AGAIN.into());
+        }
+    }
+
+    /// The words that make a new client go on to the target. Never the key: other programs can see
+    /// them.
+    pub fn words(&self) -> Vec<OsString> {
+        let mut words = vec![UPDATED_WORD.into()];
+        if let Some(target) = &self.target {
+            let word = match target.new_key {
+                true => ASK_KEY_WORD,
+                false => CONNECT_WORD,
+            };
+            words.extend([word.into(), target.host.clone().into()]);
+        }
+        words
     }
 
     /// Where the screen says to connect to. No error repeats what was typed.
@@ -541,6 +582,26 @@ fn failed(ui: &mut egui::Ui, why: &str, wrong_key: bool, entered: bool) -> Optio
     wish
 }
 
+/// While the client is updated, see [`update::run`].
+pub fn updating(ui: &mut egui::Ui, progress: Option<(Version, u8)>) {
+    style(ui);
+    let margin = egui::Frame::central_panel(ui.style()).inner_margin(28);
+    egui::CentralPanel::default().frame(margin).show(ui, |ui| {
+        ui.vertical_centered(|ui| {
+            ui.add_space(70.0);
+            let Some((version, percent)) = progress else {
+                return name(ui, "Looking for an update...");
+            };
+            name(ui, &format!("Updating to version {version}..."));
+            ui.add_space(20.0);
+            ui.add(egui::ProgressBar::new(f32::from(percent) / 100.0).show_percentage());
+            ui.add_space(20.0);
+            let text = "WR-Connect starts again and goes on by itself.";
+            ui.label(RichText::new(text).color(GREY));
+        });
+    });
+}
+
 /// Nothing has the keyboard at first, so that no key that is still held takes over.
 fn in_use(ui: &mut egui::Ui) -> Option<Wish> {
     let mut wish = None;
@@ -622,14 +683,31 @@ fn escape(ui: &egui::Ui) -> bool {
 }
 
 /// Shows the menu and the sessions that it starts, until the user closes the window. `folder` is
-/// where this user's settings and key are.
-pub fn run(sdl: &Sdl, folder: Option<&Path>) -> Result<(), String> {
+/// where this user's settings and key are. If it updates itself, this returns and the program must
+/// end.
+pub fn run(
+    sdl: &Sdl,
+    folder: Option<&Path>,
+    updates: Option<Arc<dyn Updates>>,
+    mut begin: Begin,
+) -> Result<(), String> {
     let mut window = Window::open(sdl, TITLE, (SIZE.0 as u32, SIZE.1 as u32))?;
     let mut menu = Menu::new(folder.map(Path::to_owned));
     loop {
-        let Some(connected) = choose(&mut window, &mut menu)? else {
+        let begin = mem::replace(&mut begin, Begin::Updated);
+        let mut updated = Ok(());
+        let chosen = choose(
+            &mut window,
+            &mut menu,
+            updates.as_ref(),
+            begin,
+            &mut updated,
+        )?;
+        let Some(connected) = chosen else {
             return Ok(());
         };
+        // In case that was faster than drawing.
+        update::report(updates.as_ref());
         let saved = menu.remember().inspect_err(|why| eprintln!("{why}"));
         let file = menu.file(SETTINGS_FILE);
         let mut immersive = menu.settings.immersive;
@@ -647,7 +725,7 @@ pub fn run(sdl: &Sdl, folder: Option<&Path>) -> Result<(), String> {
             stats: None,
             hardware_decoding: false,
             overlay: false,
-            notice: saved.err().map(|_| NOT_SAVED),
+            notice: saved.map_err(|_| NOT_SAVED).and(updated).err(),
         };
         window.show(TITLE, SESSION_SIZE);
         let end = session::run(sdl, &mut window, connected, options);
@@ -665,12 +743,41 @@ pub fn run(sdl: &Sdl, folder: Option<&Path>) -> Result<(), String> {
 }
 
 /// Shows the menu until there is a connection, or `None` if the user closed the window. Everything
-/// that egui remembers of what was typed goes with it.
-fn choose(window: &mut Window, menu: &mut Menu) -> Result<Option<Connected>, String> {
+/// that egui remembers of what was typed goes with it. `updated` becomes an error if the client could
+/// not be updated before connecting.
+fn choose(
+    window: &mut Window,
+    menu: &mut Menu,
+    updates: Option<&Arc<dyn Updates>>,
+    begin: Begin,
+    updated: &mut Result<(), &'static str>,
+) -> Result<Option<Connected>, String> {
     let units = window.units_per_point();
     let size = ((SIZE.0 * units) as u32, (SIZE.1 * units) as u32);
     window.show(TITLE, size);
     let mut ui = Ui::new(window);
+    match begin {
+        Begin::Fresh => {
+            if let Some(updates) = updates {
+                let words = [UPDATED_WORD.into()];
+                match update::run(window, &mut ui, updates, &words)? {
+                    Next::GoOn(failed) => {
+                        menu.note = failed.map(|why| format!("{NOT_UPDATED} {why}"));
+                    }
+                    Next::End => return Ok(None),
+                }
+            }
+        }
+        Begin::Updated => {}
+        Begin::Connect(host) => {
+            menu.resume(host, false);
+            if menu.aim() {
+                menu.connect(false, window.waker());
+            }
+        }
+        Begin::AskKey(host) => menu.resume(host, true),
+    }
+    let mut drawn = false;
     loop {
         // What the user did before goes first, so that cancelling and closing always win.
         if !window.has_events()
@@ -686,7 +793,26 @@ fn choose(window: &mut Window, menu: &mut Menu) -> Result<Option<Connected>, Str
         if rest.is_zero() {
             let mut wish = None;
             ui.draw(window, |ui| wish = menu.show(ui).or(wish))?;
-            if let Some(wish) = wish {
+            if !mem::replace(&mut drawn, true) {
+                update::report(updates);
+            }
+            // Before connecting, but not while the user only decides about the same connection.
+            if let Some(updates) = updates
+                && let Some(Wish::Connect | Wish::Again) = wish
+            {
+                if wish == Some(Wish::Connect) && !menu.aim() {
+                    continue;
+                }
+                match update::run(window, &mut ui, updates, &menu.words())? {
+                    Next::GoOn(failed) => *updated = failed.map_or(Ok(()), |_| Err(NOT_UPDATED)),
+                    Next::End => {
+                        window.let_go();
+                        menu.hang_up();
+                        return Ok(None);
+                    }
+                }
+                menu.connect(false, window.waker());
+            } else if let Some(wish) = wish {
                 menu.grant(wish, window.waker());
             }
         } else if let Some(event) = window.wait(rest)? {

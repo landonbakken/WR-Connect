@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use wr_connect_client::args::{Command, Wanted, parse};
+use wr_connect_client::args::{Begin, Command, Wanted, parse};
 
 fn words(words: &[&str]) -> Result<Command, String> {
     parse(words.iter().map(Into::into))
@@ -34,7 +34,34 @@ fn options_in_any_order() {
     assert_eq!(all.key_file, Some(PathBuf::from("my key.txt")));
     assert!(all.take_over && all.view_only && all.stats && all.overlay && all.hardware_decoding);
     assert_eq!(words(&["my-pc", "--help"]), Ok(Command::Help));
-    assert_eq!(words(&[]), Ok(Command::Window));
+    assert_eq!(words(&[]), Ok(Command::Window(Begin::Fresh)));
+}
+
+#[test]
+fn after_an_update_it_goes_on() {
+    let begins = |list: &[&str]| match words(list) {
+        Ok(Command::Window(begin)) => begin,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(begins(&["--updated"]), Begin::Updated);
+    let connect = begins(&["--updated", "--menu-connect", "my-pc:5000"]);
+    assert_eq!(connect, Begin::Connect("my-pc:5000".into()));
+    let ask = begins(&["--updated", "--menu-ask-key", "my-pc"]);
+    assert_eq!(ask, Begin::AskKey("my-pc".into()));
+    // Damaged words only show the window.
+    for bad in [
+        &["a b"][..],
+        &[],
+        &["my-pc", "more"],
+        &[&"0123abcd".repeat(8)],
+    ] {
+        let list = [&["--updated", "--menu-connect"], bad].concat();
+        assert_eq!(begins(&list), Begin::Updated);
+    }
+    let again = wanted(&["--updated", "my-pc", "--stats"]);
+    assert!(again.updated && again.stats && !wanted(&["my-pc"]).updated);
+    // Only for the program itself, as the first word.
+    assert!(words(&["my-pc", "--updated"]).is_err());
 }
 
 #[test]

@@ -2,18 +2,23 @@
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+use std::ffi::OsString;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
 use sdl3::Sdl;
 use sdl3::messagebox::{MessageBoxFlag, show_simple_message_box};
-use wr_connect_client::args::{self, Command, HELP, Wanted};
+use wr_connect_client::args::{self, Begin, Command, HELP, Wanted};
 use wr_connect_client::connect::{connect, default_key_file, explain, find, read_key, user_folder};
 use wr_connect_client::menu::{self, TITLE};
 use wr_connect_client::session::{self, End, Options, SESSION_SIZE};
 use wr_connect_client::settings::{SETTINGS_FILE, Settings};
 use wr_connect_client::stats::Report;
+use wr_connect_client::ui::Ui;
+use wr_connect_client::update::{self, Next, Updates};
 use wr_connect_client::window::Window;
+use wr_connect_update::client::UPDATED_WORD;
 
 const STATS_EVERY: Duration = Duration::from_secs(5);
 
@@ -22,26 +27,38 @@ fn main() -> ExitCode {
     let heard = wr_connect_client::console::attach();
     #[cfg(not(windows))]
     let heard = true;
-    let wanted = match args::parse(std::env::args_os().skip(1)) {
+    let words: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let updates = update::installed();
+    let wanted = match args::parse(words.clone()) {
         Ok(Command::Connect(wanted)) => wanted,
         Ok(Command::Help) => {
             println!("{}\n\n{HELP}", wr_connect_update::title("client"));
             return ExitCode::SUCCESS;
         }
-        Ok(Command::Window) => {
-            return match open_menu() {
+        Ok(Command::Window(begin)) => {
+            return match open_menu(updates.clone(), begin) {
                 Ok(()) => ExitCode::SUCCESS,
-                Err(why) => {
-                    say(heard, &why);
-                    ExitCode::from(1)
-                }
+                Err(why) => cannot_show(heard, updates.as_ref(), &why),
             };
         }
         Err(why) => {
+            // That is not this version's fault.
+            if let Some(updates) = &updates {
+                updates.started();
+            }
             say(heard, &format!("{why}\n\n{HELP}"));
             return ExitCode::from(2);
         }
     };
+    if let Some(updates) = &updates {
+        match update_first(updates, &wanted, &words) {
+            Ok(Next::GoOn(None)) => {}
+            Ok(Next::GoOn(Some(_))) if heard => {}
+            Ok(Next::GoOn(Some(why))) => say(heard, &why),
+            Ok(Next::End) => return ExitCode::SUCCESS,
+            Err(why) => return cannot_show(heard, Some(updates), &why),
+        }
+    }
     let (text, code) = match run(wanted) {
         Ok(end) => (
             end.in_words(),
@@ -70,8 +87,42 @@ fn say(heard: bool, text: &str) {
     }
 }
 
-fn open_menu() -> Result<(), String> {
-    menu::run(&start_sdl()?, user_folder().as_deref())
+/// The starter starts a new version some times, and then goes back. A message each time would only
+/// hold that up.
+fn cannot_show(heard: bool, updates: Option<&Arc<dyn Updates>>, why: &str) -> ExitCode {
+    if !updates.is_some_and(|updates| updates.on_trial()) {
+        say(heard, why);
+    }
+    ExitCode::from(1)
+}
+
+fn open_menu(updates: Option<Arc<dyn Updates>>, begin: Begin) -> Result<(), String> {
+    menu::run(&start_sdl()?, user_folder().as_deref(), updates, begin)
+}
+
+/// Updates an installed client in a window of its own, before connecting from the command line. A
+/// new version on trial shows that window too, because it has to show that it can.
+fn update_first(
+    updates: &Arc<dyn Updates>,
+    wanted: &Wanted,
+    words: &[OsString],
+) -> Result<Next, String> {
+    if wanted.updated && !updates.on_trial() {
+        return Ok(Next::GoOn(None));
+    }
+    let sdl = start_sdl()?;
+    let mut window = Window::open(&sdl, TITLE, (menu::SIZE.0 as u32, menu::SIZE.1 as u32))?;
+    let mut ui = Ui::new(&window);
+    if wanted.updated {
+        ui.draw(&mut window, |ui| menu::updating(ui, None))?;
+        updates.started();
+        return Ok(Next::GoOn(None));
+    }
+    let words: Vec<_> = [UPDATED_WORD.into()]
+        .into_iter()
+        .chain(words.iter().cloned())
+        .collect();
+    update::run(&mut window, &mut ui, updates, &words)
 }
 
 fn start_sdl() -> Result<Sdl, String> {

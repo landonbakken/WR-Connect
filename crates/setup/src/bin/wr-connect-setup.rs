@@ -4,9 +4,11 @@
 #![windows_subsystem = "windows"]
 
 use std::process::ExitCode;
-use wr_connect_setup::install::{Places, install, start};
+use wr_connect_setup::install::{By, Places, install};
 use wr_connect_setup::package::{File, unpack};
+use wr_connect_setup::update::{start_starter, update};
 use wr_connect_setup::windows_parts::{only_system_libraries, show_error, while_showing};
+use wr_connect_update::client::UPDATE_WORD;
 use wr_connect_update::{Outcome, RELEASE_BUILD, VERSION, title};
 
 // Defines PACKAGE, an `Option<&[u8]>`.
@@ -19,6 +21,19 @@ const _: () = assert!(
 fn main() -> ExitCode {
     let words: Vec<_> = std::env::args_os().skip(1).collect();
     let safe = only_system_libraries();
+    if let [word, words @ ..] = &words[..]
+        && word == UPDATE_WORD
+    {
+        return finish(safe.and_then(|()| {
+            let places = Places::real()?;
+            let work = || {
+                while_showing("Updating WR-Connect...", || {
+                    install(&places, VERSION, &files()?, By::Update)
+                })
+            };
+            update(&places.layout, words, work, show_error)
+        }));
+    }
     // For the release command: changes nothing, and shows no window.
     if !words.is_empty() {
         return match safe.and_then(|()| files()) {
@@ -33,14 +48,17 @@ fn main() -> ExitCode {
             }
         };
     }
-    let installed = safe.and_then(|()| {
+    finish(safe.and_then(|()| {
         let places = Places::real()?;
         while_showing("Installing WR-Connect...", || {
-            install(&places, VERSION, &files()?)
+            install(&places, VERSION, &files()?, By::Hand)
         })?;
-        start(&places.layout, std::iter::empty())
-    });
-    match installed {
+        start_starter(&places.layout, &[])
+    }))
+}
+
+fn finish(done: Outcome<()>) -> ExitCode {
+    match done {
         Ok(()) => ExitCode::SUCCESS,
         Err(why) => {
             show_error(&why);

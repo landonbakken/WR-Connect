@@ -1,5 +1,5 @@
 //! The client's parts: the menu, connecting, decoding, the window, the cursor, mouse positions, input,
-//! sound, the clipboard, immersive mode, settings and statistics.
+//! sound, the clipboard, immersive mode, settings, statistics and updates.
 //! `menu` starts sessions, and `session` joins the rest.
 //!
 //! Building it needs FFmpeg and SDL3, which `fetch-libraries` in this folder downloads.
@@ -25,4 +25,5 @@ pub mod sound_buffer;
 pub mod stats;
 pub mod tailscale;
 pub mod ui;
+pub mod update;
 pub mod window;

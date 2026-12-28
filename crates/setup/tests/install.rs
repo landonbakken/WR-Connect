@@ -8,8 +8,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
-use wr_connect_setup::install::{Places, current, install, lock, remove_starter_after_exit, start};
+use wr_connect_setup::install::{
+    By, Places, current, install, lock, remove_starter_after_exit, trial,
+};
 use wr_connect_setup::package::{File, pack, unpack};
+use wr_connect_setup::starter::start;
 use wr_connect_setup::uninstall::uninstall;
 use wr_connect_setup::windows_parts::{remove_entry, save_shortcut, shortcut_target, system32};
 use wr_connect_update::Version;
@@ -41,7 +44,7 @@ impl Pc {
     }
 
     fn install(&self, number: u32) -> Result<(), String> {
-        install(&self.places, version(number), &files(number))
+        install(&self.places, version(number), &files(number), By::Hand)
     }
 
     fn current(&self) -> Option<Version> {
@@ -153,14 +156,27 @@ fn installs_updates_and_uninstalls() {
 
     pc.install(2).unwrap();
     assert!(pc.has(2));
-    // Nothing of the old one is left, and nothing unfinished.
-    assert_eq!(pc.versions(), ["2.0.0"]);
+    // The old one stays to go back to, and nothing unfinished.
+    assert_eq!(pc.versions(), ["1.0.0", "2.0.0"]);
+    assert_eq!(trial(layout).unwrap().to_string(), "2.0.0 1.0.0 0");
     assert_eq!(
         names(&layout.program_folder),
-        ["WR-Connect.exe", "current.txt", "versions"]
+        ["WR-Connect.exe", "current.txt", "trial.txt", "versions"]
     );
     assert_eq!(fs::read(layout.starter_exe()).unwrap(), b"starter 2");
     assert!(pc.entry().unwrap().contains("2.0.0"));
+    // 2 did not show yet that it starts, so 1 stays the one to go back to.
+    pc.install(3).unwrap();
+    assert_eq!(pc.versions(), ["1.0.0", "3.0.0"]);
+    // 3 did. An update leaves the starter as it is.
+    fs::remove_file(layout.trial_file()).unwrap();
+    install(&pc.places, version(4), &files(4), By::Update).unwrap();
+    assert_eq!(pc.versions(), ["3.0.0", "4.0.0"]);
+    assert_eq!(trial(layout).unwrap().to_string(), "4.0.0 3.0.0 0");
+    assert_eq!(fs::read(layout.starter_exe()).unwrap(), b"starter 3");
+    fs::write(layout.refused_file(), "5.0.0").unwrap();
+    fs::create_dir(layout.update_folder()).unwrap();
+    fs::write(layout.update_exe(), "").unwrap();
 
     // Settings, key and copied files stay unless asked.
     let data = &pc.places.data_folder;
@@ -175,6 +191,7 @@ fn installs_updates_and_uninstalls() {
     assert_eq!(names(data).len(), 4);
 
     pc.install(2).unwrap();
+    assert!(trial(layout).is_none());
     uninstall(&pc.places, true).unwrap();
     assert_eq!(names(data), ["not ours.txt"]);
     // A second time finds nothing to do.
@@ -226,7 +243,7 @@ fn a_failure_halfway_leaves_the_old_version() {
     fs::remove_dir(&blocked).unwrap();
     pc.install(2).unwrap();
     assert!(pc.has(2));
-    assert_eq!(pc.versions(), ["2.0.0"]);
+    assert_eq!(pc.versions(), ["1.0.0", "2.0.0"]);
 
     // Only the shortcut fails.
     let pc = Pc::new();
@@ -248,13 +265,13 @@ fn goes_on_after_a_power_cut() {
     fs::write(new.join(CLIENT_FILE), "half").unwrap();
     pc.install(2).unwrap();
     assert!(pc.has(2));
-    assert_eq!(pc.versions(), ["2.0.0"]);
+    assert_eq!(pc.versions(), ["1.0.0", "2.0.0"]);
 
     // Half deleted.
     fs::remove_file(pc.version(2).join(CLIENT_FILE)).unwrap();
     pc.install(3).unwrap();
     assert!(pc.has(3));
-    assert_eq!(pc.versions(), ["3.0.0"]);
+    assert_eq!(pc.versions(), ["1.0.0", "3.0.0"]);
 }
 
 #[test]
@@ -272,7 +289,7 @@ fn repairs_the_same_version_and_refuses_an_older_one() {
     // But the newer one does not work without its program.
     fs::remove_file(pc.version(2).join(CLIENT_FILE)).unwrap();
     assert!(
-        start(&pc.places.layout, std::iter::empty())
+        start(&pc.places.layout, &[], Duration::ZERO, |_| {})
             .unwrap_err()
             .contains("Install it again")
     );
@@ -334,7 +351,7 @@ fn the_starter_is_deleted_after_it_ends() {
     let pc = Pc::new();
     let mut files = files(1);
     files[0].bytes = ping();
-    install(&pc.places, version(1), &files).unwrap();
+    install(&pc.places, version(1), &files, By::Hand).unwrap();
     let layout = &pc.places.layout;
     let mut starter = runs_for_seconds(&layout.starter_exe(), 3);
     uninstall(&pc.places, false).unwrap();
@@ -356,17 +373,17 @@ fn installing_again_before_the_starter_is_deleted_keeps_it() {
     // While its last message is open.
     let pc = Pc::new();
     let layout = &pc.places.layout;
-    install(&pc.places, version(1), &files).unwrap();
+    install(&pc.places, version(1), &files, By::Hand).unwrap();
     let mut starter = runs_for_seconds(&layout.starter_exe(), 3);
     uninstall(&pc.places, false).unwrap();
     remove_starter_after_exit(layout, &system32().unwrap()).unwrap();
-    install(&pc.places, version(1), &files).unwrap();
+    install(&pc.places, version(1), &files, By::Hand).unwrap();
     starter.wait().unwrap();
 
     // While a setup program is between writing the starter and the current version.
     let other = Pc::new();
     let halfway = &other.places.layout;
-    install(&other.places, version(1), &files).unwrap();
+    install(&other.places, version(1), &files, By::Hand).unwrap();
     uninstall(&other.places, false).unwrap();
     let held = lock(halfway).unwrap();
     remove_starter_after_exit(halfway, &system32().unwrap()).unwrap();
@@ -434,7 +451,7 @@ fn a_malformed_current_version_starts_nothing_and_is_repaired() {
     for text in texts {
         fs::write(layout.current_file(), text).unwrap();
         assert_eq!(pc.current(), None);
-        let why = start(layout, std::iter::empty()).unwrap_err();
+        let why = start(layout, &[], Duration::ZERO, |_| {}).unwrap_err();
         assert!(why.contains("Install it again"), "{why}");
     }
     pc.install(1).unwrap();

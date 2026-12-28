@@ -2,6 +2,7 @@
 
 use crate::files::{check_folder, remove_file_if_there, remove_if_empty, remove_tree};
 use crate::install::{Places, lock, new_file, refuse_if_open, remove_version, version_folders};
+use crate::update::remove_download;
 use crate::windows_parts::{remove_entry, remove_shortcut};
 use wr_connect_update::Outcome;
 
@@ -26,9 +27,14 @@ pub fn uninstall(places: &Places, with_data: bool) -> Outcome<()> {
             remove_version(&folder)?;
         }
         remove_if_empty(&versions)?;
+        remove_download(layout)?;
         for file in [
             layout.current_file(),
             new_file(&layout.current_file()),
+            layout.trial_file(),
+            new_file(&layout.trial_file()),
+            layout.refused_file(),
+            new_file(&layout.refused_file()),
             new_file(&layout.starter_exe()),
         ] {
             remove_file_if_there(&file)?;

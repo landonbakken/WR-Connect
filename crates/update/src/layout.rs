@@ -74,7 +74,7 @@
 //!   latest release again. Folders older than it stay, and the newest of them is `previous`.
 //! - **Installing the same version:** replaces a damaged copy, and clears any rollback.
 
-use crate::source::HOST_FILE;
+use crate::source::{CLIENT_SETUP_FILE, HOST_FILE};
 use crate::{PRODUCT, Version};
 use std::path::{Path, PathBuf};
 
@@ -150,6 +150,9 @@ pub const CONTENTS_FILE: &str = "contents.txt";
 /// %LOCALAPPDATA%\Programs\WR-Connect\
 ///   WR-Connect.exe                           starts the version in current.txt, and uninstalls
 ///   current.txt                              one version number and nothing else
+///   trial.txt                                only until a new version has started, see [`crate::client`]
+///   refused.txt                              the last version that did not start
+///   update\                                  only while an update is downloaded and installed
 ///   setup.lock                               only while something is installed or removed
 ///   versions\0.1.7\wr-connect-client.exe     with its libraries and the licences
 ///   versions\0.1.7\contents.txt              the names and hashes of the files beside it
@@ -160,6 +163,7 @@ pub const CONTENTS_FILE: &str = "contents.txt";
 /// A version is written in its `.new` folder, `contents.txt` first, and flushed. Then the folder is
 /// renamed, so one without `.new` was written completely. Replacing `current.txt` as a whole is
 /// what changes the version, so going back is the same small step, and taskbar pins keep working.
+/// The version before stays, to go back to. [`crate::client`] says how, and what cannot change.
 ///
 /// Settings, the host key and copied files are not here but in `%LOCALAPPDATA%\WR-Connect`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -181,6 +185,23 @@ impl ClientLayout {
 
     pub fn current_file(&self) -> PathBuf {
         self.program_folder.join("current.txt")
+    }
+
+    pub fn trial_file(&self) -> PathBuf {
+        self.program_folder.join("trial.txt")
+    }
+
+    pub fn refused_file(&self) -> PathBuf {
+        self.program_folder.join("refused.txt")
+    }
+
+    /// Has only a downloaded setup program in it, which is started there.
+    pub fn update_folder(&self) -> PathBuf {
+        self.program_folder.join("update")
+    }
+
+    pub fn update_exe(&self) -> PathBuf {
+        self.update_folder().join(CLIENT_SETUP_FILE)
     }
 
     pub fn lock_file(&self) -> PathBuf {

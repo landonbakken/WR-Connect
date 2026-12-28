@@ -1,0 +1,43 @@
+//! Joins the window to the code that updates an installed client on Windows.
+
+use std::sync::Arc;
+
+use wr_connect_keeper::update::Fetch;
+use wr_connect_setup::update::{self, Installed, LIMITS, Step, Web, look, verified};
+
+use super::{Found, Progress, Updates};
+
+pub fn installed() -> Option<Arc<dyn Updates>> {
+    Some(Arc::new(Installed::find()?))
+}
+
+impl Updates for Installed {
+    fn on_trial(&self) -> bool {
+        self.on_trial()
+    }
+
+    fn started(&self) {
+        self.started();
+    }
+
+    fn look(&self, show: &dyn Fn(Progress)) -> Found {
+        let web: Arc<dyn Fetch> = Arc::new(Web);
+        let show = |step| {
+            show(match step {
+                Step::Checking => None,
+                Step::Downloading { version, percent } => Some((version, percent)),
+            });
+        };
+        match look(self, &web, verified, &LIMITS, &show) {
+            Ok(update::Found::Nothing) => Found::Nothing,
+            Ok(update::Found::NoAnswer(why)) => {
+                eprintln!("{why}");
+                Found::Nothing
+            }
+            Ok(update::Found::Ready(ready)) => {
+                Found::Ready(Box::new(move |words| ready.start(words)))
+            }
+            Err(why) => Found::Failed(why),
+        }
+    }
+}

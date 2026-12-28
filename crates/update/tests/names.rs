@@ -1,4 +1,5 @@
 use std::path::Path;
+use wr_connect_update::client::{ASK_KEY_WORD, CONNECT_WORD, Trial, UPDATE_WORD, UPDATED_WORD};
 use wr_connect_update::layout::{ClientLayout, Layout, SERVICE_NAME};
 use wr_connect_update::source::{MANIFEST_FILE, latest_url, package_url};
 use wr_connect_update::{VERSION, Version, title};
@@ -55,6 +56,36 @@ fn client_folders() {
         ours.join("versions")
             .join(env!("CARGO_PKG_VERSION"))
             .join("wr-connect-client.exe")
+    );
+    // An installed starter reads these.
+    assert_eq!(layout.current_file(), ours.join("current.txt"));
+    assert_eq!(layout.trial_file(), ours.join("trial.txt"));
+    assert_eq!(layout.refused_file(), ours.join("refused.txt"));
+}
+
+#[test]
+fn a_trial_is_two_versions_and_a_number() {
+    let text = "0.1.8 0.1.7 2";
+    let trial: Trial = text.parse().unwrap();
+    assert_eq!((trial.version.patch, trial.previous.patch), (8, 7));
+    assert_eq!((trial.tries, trial.to_string().as_str()), (2, text));
+    for bad in [
+        "",
+        "0.1.8",
+        "0.1.8 0.1.7",
+        "0.1.8 0.1.7 x",
+        "0.1.8 0.1.7 2 3",
+        "0.1.8  0.1.7 2",
+    ] {
+        assert!(bad.parse::<Trial>().is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn the_words_between_versions_stay_the_same() {
+    assert_eq!(
+        [UPDATE_WORD, UPDATED_WORD, CONNECT_WORD, ASK_KEY_WORD],
+        ["--update", "--updated", "--menu-connect", "--menu-ask-key"]
     );
 }
 

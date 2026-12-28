@@ -28,6 +28,9 @@ wr-connect-update.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true
+# Its download code, and what an installed client needs to update itself.
+wr-connect-keeper = { path = "../keeper" }
+wr-connect-setup = { path = "../setup" }
 
 [build-dependencies]
 cc = "1.16.0"
