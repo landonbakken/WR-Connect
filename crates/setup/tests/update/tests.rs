@@ -500,7 +500,8 @@ fn bad_signatures() {
 
 fn bad_packages() {
     let pc = Pc::new();
-    let changes: [(&str, fn(&mut Server)); 4] = [
+    type Change = fn(&mut Server);
+    let changes: [(&str, Change); 4] = [
         ("SHA-256", |server| server.package[200_000] ^= 1),
         ("larger", |server| server.package.push(0)),
         ("incomplete", |server| server.package.truncate(200_000)),
