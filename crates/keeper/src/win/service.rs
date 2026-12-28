@@ -32,7 +32,7 @@ use wr_connect_update::{Outcome, title};
 
 /// Seconds before Windows restarts a keeper that failed once, twice, and every time after that.
 /// The same as the installer's.
-const RESTART_DELAYS: [u32; 3] = [5, 10, 30];
+const RESTART_DELAYS: [u32; 3] = [5, 5, 5];
 /// How long stopping may take, told to Windows.
 const STOP_HINT: Duration = Duration::from_secs(30);
 
@@ -159,7 +159,7 @@ fn fail(why: &str) -> ! {
         let _ = done.send(());
     });
     if started.is_ok() {
-        let _ = wait.recv_timeout(Duration::from_secs(5));
+        let _ = wait.recv_timeout(Duration::from_secs(2));
     }
     // SAFETY: ends this process at once, without running anything else in it.
     let _ = unsafe { TerminateProcess(GetCurrentProcess(), 1) };

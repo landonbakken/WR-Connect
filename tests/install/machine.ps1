@@ -73,13 +73,13 @@ function Stop-Keeper([double]$Seconds = 30) {
     Write-Note "      Stopped in $([math]::Round($Clock.Elapsed.TotalSeconds, 1)) seconds."
 }
 
-# Restarts after 5, 10 and 30 seconds, also after an error that is not a crash.
+# Restarts after 5 seconds every time, also after an error that is not a crash.
 function Test-Recovery {
     $Actions = (& sc.exe qfailure WR-Connect) -join "`n"
     $Delays = [regex]::Matches($Actions, 'RESTART -- Delay = (\d+) milliseconds') | ForEach-Object { $_.Groups[1].Value }
     # Read as stored, because sc.exe lays this one out differently from the rest.
     $Flag = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\WR-Connect').PSObject.Properties['FailureActionsOnNonCrashFailures']
-    ($Delays -join ' ') -eq '5000 10000 30000' -and $Actions -match 'RESET_PERIOD \(in seconds\)\s*: 86400' -and
+    ($Delays -join ' ') -eq '5000 5000 5000' -and $Actions -match 'RESET_PERIOD \(in seconds\)\s*: 86400' -and
         $Flag -and $Flag.Value -eq 1
 }
 

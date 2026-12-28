@@ -75,7 +75,7 @@ pub const MAX_REASON_BYTES: usize = 500;
 pub const BOTH_FAILED_WAIT: Duration = Duration::from_secs(10 * 60);
 
 /// Wait before starting a version again after it failed.
-pub const RESTART_WAIT: Duration = Duration::from_secs(10);
+pub const RESTART_WAIT: Duration = Duration::from_secs(3);
 
 /// While another program has the file open, [`State::save`] tries this often, this far apart.
 const SAVE_TRIES: u32 = 20;

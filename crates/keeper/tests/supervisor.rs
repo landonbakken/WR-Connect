@@ -86,7 +86,7 @@ fn host_that_is_not_ready_in_two_minutes_fails() {
         ready: None,
         ..good()
     })
-    .run_for(seconds(125));
+    .run_for(seconds(122));
     assert_eq!(story.times("end host"), [120]);
     // Ended by force. It is not asked first.
     assert_eq!(story.times("ask to stop"), [0; 0]);
@@ -95,7 +95,7 @@ fn host_that_is_not_ready_in_two_minutes_fails() {
 }
 
 #[test]
-fn host_that_hangs_fails_after_a_minute_of_silence() {
+fn host_that_hangs_fails_after_25_seconds_of_silence() {
     let install = TestInstall::new(&["1.0.0"]);
     let story = Sim::new(&install, &publishing("1.0.0"), |_, count| Host {
         hangs: (count == 0).then_some(seconds(100)),
@@ -103,10 +103,64 @@ fn host_that_hangs_fails_after_a_minute_of_silence() {
     })
     .run_for(minutes(10));
     // Its last message came at 91 seconds.
-    assert_eq!(story.times("end host")[0], 151);
-    assert_eq!(story.starts(), [(0, "1.0.0"), (161, "1.0.0")]);
+    assert_eq!(story.times("end host")[0], 116);
+    assert_eq!(story.starts(), [(0, "1.0.0"), (119, "1.0.0")]);
     // Works again since, so nothing is held against it.
     assert_eq!(install.saved().last_failure, None);
+}
+
+#[test]
+fn version_that_hangs_three_times_is_rolled_back() {
+    let install = TestInstall::new(&["1.0.0", "1.1.0"]);
+    state("1.1.0", Some("1.0.0"), Some("1.0.0"))
+        .save(&install)
+        .unwrap();
+    let story = Sim::new(&install, &publishing("1.1.0"), |version, _| Host {
+        hangs: (version == "1.1.0").then_some(seconds(100)),
+        ..good()
+    })
+    .run_for(minutes(15));
+    assert_eq!(
+        story.starts(),
+        [(0, "1.1.0"), (119, "1.1.0"), (238, "1.1.0"), (354, "1.0.0")]
+    );
+    assert_eq!(install.saved().proven, Some(version("1.0.0")));
+}
+
+#[test]
+fn host_that_reports_every_10_seconds_is_never_ended() {
+    // Released hosts do, and so do the ones that they are updated to. One report of each is so late
+    // that 24 seconds pass without any.
+    let install = TestInstall::new(&["1.0.0"]);
+    let server = publishing("1.0.0");
+    let later = server.clone();
+    let story = Sim::new(&install, &server, |_, _| Host {
+        late: Some((minutes(3), seconds(14))),
+        ..good()
+    })
+    .at(minutes(30), move || later.publish("1.1.0", b"new"))
+    .run_for(minutes(60));
+    let starts = story.starts();
+    let versions: Vec<&str> = starts.iter().map(|(_, version)| *version).collect();
+    assert_eq!(versions, ["1.0.0", "1.1.0"]);
+    assert!(!story.logged("failed"), "{:?}", story.happened);
+    assert_eq!(install.saved().proven, Some(version("1.1.0")));
+}
+
+#[test]
+fn two_quick_crashes_do_not_roll_back() {
+    // For example because of something that is not ready just after the PC starts.
+    let install = TestInstall::new(&["1.0.0", "1.1.0"]);
+    state("1.1.0", Some("1.0.0"), Some("1.1.0"))
+        .save(&install)
+        .unwrap();
+    let story = Sim::new(&install, &publishing("1.1.0"), |_, count| {
+        if count < 2 { crashing() } else { good() }
+    })
+    .run_for(minutes(10));
+    assert_eq!(story.starts(), [(0, "1.1.0"), (5, "1.1.0"), (10, "1.1.0")]);
+    let saved = install.saved();
+    assert_eq!((saved.attempts, saved.rolled_back), (0, None));
 }
 
 #[test]
@@ -122,7 +176,7 @@ fn any_exit_counts_and_three_go_back_to_the_previous_version() {
     .run_for(minutes(40));
     assert_eq!(
         story.starts(),
-        [(0, "1.1.0"), (12, "1.1.0"), (24, "1.1.0"), (26, "1.0.0")]
+        [(0, "1.1.0"), (5, "1.1.0"), (10, "1.1.0"), (12, "1.0.0")]
     );
     assert!(story.logged("Switching to version 1.0.0. Version 1.1.0 failed: It ended by itself"));
     // 1.1.0 is still the latest release, and is not taken again.
@@ -143,7 +197,7 @@ fn a_host_that_cannot_be_started_is_a_failed_start() {
         ..good()
     })
     .run_for(minutes(1));
-    assert_eq!(story.starts().last(), Some(&(20, "1.0.0")));
+    assert_eq!(story.starts().last(), Some(&(6, "1.0.0")));
 }
 
 #[test]
@@ -177,8 +231,8 @@ fn when_both_versions_fail_they_alternate_slowly_and_a_new_one_ends_it() {
 fn restart_during_a_wait_does_not_use_up_a_turn() {
     let install = TestInstall::new(&["1.0.0"]);
     let server = publishing("1.0.0");
-    // Stopped 3 seconds into the 10 second wait after the first failure.
-    Sim::new(&install, &server, |_, _| crashing()).run_for(seconds(5));
+    // Stopped 1 second into the 3 second wait after the first failure.
+    Sim::new(&install, &server, |_, _| crashing()).run_for(seconds(3));
     assert_eq!(install.saved().attempts, 1);
     // The first start after that does not wait.
     let story = Sim::new(&install, &server, |_, _| good()).run_for(seconds(5));
@@ -547,10 +601,10 @@ fn locked_program_is_tried_for_two_minutes_and_then_counts_as_failed() {
         if count == 0 { crashing() } else { good() }
     })
     .at(seconds(1), move || *hold.lock().unwrap() = Some(lock(&exe)))
-    .at(seconds(140), move || *release.lock().unwrap() = None)
+    .at(seconds(126), move || *release.lock().unwrap() = None)
     .run_for(seconds(160));
-    // Tried from 12 until 132 seconds, failed, waited 10 seconds.
-    assert_eq!(story.starts(), [(0, "1.0.0"), (142, "1.0.0")]);
+    // Tried from 5 until 125 seconds, failed, waited 3 seconds.
+    assert_eq!(story.starts(), [(0, "1.0.0"), (128, "1.0.0")]);
     assert_eq!(install.saved().attempts, 0);
 }
 
@@ -572,7 +626,7 @@ fn stop_works_in_every_phase() {
     assert_eq!((story.starts().len(), story.stop_took), (0, Duration::ZERO));
 
     // Waiting to start again.
-    let story = Sim::new(&install, &publishing("1.0.0"), |_, _| crashing()).run_for(seconds(6));
+    let story = Sim::new(&install, &publishing("1.0.0"), |_, _| crashing()).run_for(seconds(4));
     assert_eq!(story.stop_took, Duration::ZERO);
 
     // Not ready yet, and in the middle of a download.

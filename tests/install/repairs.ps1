@@ -80,7 +80,7 @@ $Code = Invoke-Checks 'Stops and repairs' {
         Copy-Item (New-StandIn crashing-keeper) $KeeperExe
         $Began = Get-Date
         [void](Invoke-Program sc.exe 'start WR-Connect')
-        # From the third crash on, Windows waits 30 seconds, and cannot be told to stop waiting.
+        # Windows restarts it 5 seconds after each crash, and cannot be told to stop waiting.
         [void](Wait-Until 'three crashes' 90 { @(Get-KeeperEvents $Began | Where-Object Id -eq 7031).Count -ge 3 })
         $Mark = Get-LogMark
         $Done = Install-Host

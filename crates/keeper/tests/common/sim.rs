@@ -6,17 +6,20 @@ use std::time::Duration;
 use wr_connect_keeper::supervisor::{Event, Supervisor, World};
 use wr_connect_keeper::update;
 use wr_connect_update::Outcome;
-use wr_connect_update::contract::{ALIVE_EVERY, ToKeeper};
+use wr_connect_update::contract::ToKeeper;
 use wr_connect_update::layout::Layout;
 use wr_connect_update::state::State;
 
-pub fn seconds(count: u64) -> Duration {
+pub const fn seconds(count: u64) -> Duration {
     Duration::from_secs(count)
 }
 
 pub fn minutes(count: u64) -> Duration {
     seconds(count * 60)
 }
+
+/// How often every released host reports. Not `ALIVE_EVERY`, which only later hosts would follow.
+const REPORTS_EVERY: Duration = seconds(10);
 
 /// What a pretend host does. Times count from its start.
 #[derive(Clone)]
@@ -26,6 +29,8 @@ pub struct Host {
     /// `BUSY` instead of `ALIVE` from the first time until the second.
     pub busy: (Duration, Duration),
     pub hangs: Option<Duration>,
+    /// The first report after this time comes this much too late.
+    pub late: Option<(Duration, Duration)>,
     pub exits: Option<Duration>,
     pub says: Vec<(Duration, ToKeeper)>,
     /// How long it takes to stop, or never.
@@ -39,6 +44,7 @@ pub fn good() -> Host {
         ready: Some(seconds(1)),
         busy: (Duration::MAX, Duration::MAX),
         hangs: None,
+        late: None,
         exits: None,
         says: Vec::new(),
         stops_in: Some(seconds(1)),
@@ -184,7 +190,14 @@ impl World for Sim {
                     } else {
                         ToKeeper::Alive
                     };
-                    self.queue.push((self.now + ALIVE_EVERY, Item::Beat(start)));
+                    let mut next = REPORTS_EVERY;
+                    if let Some((after, by)) = host.late
+                        && age < after
+                        && after <= age + REPORTS_EVERY
+                    {
+                        next += by;
+                    }
+                    self.queue.push((self.now + next, Item::Beat(start)));
                     return Some(Event::Message { start, message });
                 }
                 Item::Beat(_) => {}
@@ -230,7 +243,7 @@ impl World for Sim {
         }
         if let Some(ready) = host.ready {
             self.queue
-                .push((now + ready + ALIVE_EVERY, Item::Beat(start)));
+                .push((now + ready + REPORTS_EVERY, Item::Beat(start)));
         }
         self.host = Some((start, now, host));
         Ok(())

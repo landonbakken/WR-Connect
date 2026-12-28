@@ -97,8 +97,9 @@ pub const MAX_LINE: usize = 64;
 pub const READY_WITHIN: Duration = Duration::from_secs(2 * 60);
 /// How often the host sends `ALIVE` or `BUSY`.
 pub const ALIVE_EVERY: Duration = Duration::from_secs(10);
-/// A ready host that sends neither for this long has hung.
-pub const SILENT_FOR: Duration = Duration::from_secs(60);
+/// A ready host that sends neither for this long has hung. Never less than 20 seconds: released
+/// hosts report every 10, and one report may come late.
+pub const SILENT_FOR: Duration = Duration::from_secs(25);
 /// A host that keeps running this long after `READY` is healthy, which clears its failures and
 /// proves its version.
 pub const HEALTHY_AFTER: Duration = Duration::from_secs(5 * 60);

@@ -17,7 +17,7 @@ $Code = Invoke-Checks 'The real times' {
         Publish-StandIn '0.1.1' crash-at-start
         [void](Install-Host '0.1.0' real)
     }
-    Invoke-Check 'it is rolled back after three failures, 10 seconds apart' -Vital {
+    Invoke-Check 'it is rolled back after three failures, 3 seconds apart' -Vital {
         [void](Wait-Log 0 (Get-Text Installed '0.1.1') 60)
         [void](Wait-Log 0 (Get-Text Switching '0.1.0') 90)
         [void](Wait-Running '0.1.0' 60)
@@ -25,7 +25,7 @@ $Code = Invoke-Checks 'The real times' {
         Assert-Equal $Times.Count 3 'The number of starts'
         foreach ($Next in 1, 2) {
             $Gap = Get-SecondsBetween $Times[$Next - 1] $Times[$Next]
-            Assert-That ($Gap -ge 9 -and $Gap -le 20) "The gap is $Gap seconds."
+            Assert-That ($Gap -ge 2 -and $Gap -le 13) "The gap is $Gap seconds."
         }
         Assert-Equal (Get-State).rolled_back.version '0.1.1' 'rolled_back'
     }
