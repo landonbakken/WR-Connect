@@ -58,6 +58,7 @@ Measure before and after each change.
   Also double-click `WR-Connect-Setup.exe` on a real PC: the SmartScreen warning, Start menu entry, installing over an old version, and uninstalling from *Installed apps*.
   With the release after that one: the installed client updates itself and goes on connecting. Watch whether its window comes to the front. Do this before anyone else relies on it.
   With a newer client than the host: *Updating the host...*, then it connects by itself.
+  Reconnecting: restart the host during an immersive session; laptop sleep and wake; Wi-Fi off for 30 s; a key held while the connection drops; *Cancel*; no reconnect after somebody takes over.
 
 ## Stage 4: Quality of life
 
@@ -66,7 +67,6 @@ Measure before and after each change.
 - Add a small session menu when immersive mode is off: Ctrl+Alt+Del, lock host, desktop or game mouse, statistics, mute, disconnect. `[design]`
 - Make Ctrl+Alt+Del (`SendSAS`) and host lock work from the menu; the installer sets the policy that allows it and tells the owner. after: Add a small session menu
 - Add game mouse mode: relative motion with locked pointer, switched only from the menu, never automatically when the host cursor hides. after: Add a small session menu
-- Reconnect automatically after an unexpected disconnect, last frame dimmed, until cancelled. Done when it survives a host restart.
 
 ### Guests
 
