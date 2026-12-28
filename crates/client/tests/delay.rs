@@ -14,6 +14,7 @@ use wr_connect_client::session::decode_frames;
 use wr_connect_client::stats::Stats;
 use wr_connect_client::window::{OwnedPicture, slot};
 use wr_connect_net::{Host, HostEvent};
+use wr_connect_protocol::handshake::Request;
 
 mod common;
 use common::{ANY, clip, frame, key, split};

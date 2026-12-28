@@ -16,6 +16,7 @@ use wr_connect_client::settings::Settings;
 use wr_connect_client::stats::Report;
 use wr_connect_client::window::Window;
 use wr_connect_net::{Host, HostEvent, HostEvents};
+use wr_connect_protocol::handshake::Request;
 use wr_connect_protocol::messages::{Button, Cursor, Input, Key};
 
 mod common;

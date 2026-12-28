@@ -290,9 +290,13 @@ fn requests_that_come_too_often_never_reach_the_keeper() {
     // In a minute.
     assert_eq!((checks, retries), (6, 1));
     // Trying again too soon at least looks for a newer version.
-    test.now += CHECK_AGAIN_AFTER;
-    let asked = test.network(1, NetworkToMain::Retry);
-    assert!(asked.contains(&"keeper Retry".into()) || asked.contains(&"keeper Check".into()));
+    let mut test = Test::running();
+    let retry = |test: &mut Test| test.network(1, NetworkToMain::Retry);
+    assert_eq!(retry(&mut test), ["keeper Retry"]);
+    test.now += SECOND;
+    assert_eq!(retry(&mut test), ["keeper Check"]);
+    test.now += SECOND;
+    assert!(retry(&mut test).is_empty());
 }
 
 /// A small fixed-seed generator, so a failure can be repeated.
