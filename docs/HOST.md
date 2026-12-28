@@ -4,7 +4,110 @@ Commands are for PowerShell. "Laptop" is where you build and sign. "Host" is the
 
 **Whoever has a signing key, its passphrase and your GitHub account can run anything on the host with full rights.** Keep the laptop clean and locked. Never put a `.key` file in the repo, in cloud storage or in a message.
 
-## 1. Releases
+## 1. Set up the host
+
+In this order, at the host. **Not proven yet:** that after a restart you can connect before anyone signs in (section 2).
+
+1. **Get another way in** that does not use WR-Connect, preferably not Tailscale either, and ask someone near the host who can press its power button. *Works:* from elsewhere, after a restart, it reaches the login screen and can answer a UAC prompt. Keep it until section 2 and several real updates have succeeded.
+2. **Smart App Control** (Windows Security > App & browser control): if it is **On** or **Evaluation**, stop. Do not turn it off for this.
+3. **BIOS:** set the PC to turn on whenever power returns (often called *Restore on AC power loss*), with no password at startup. *Works:* shut down, unplug, wait a minute, plug in: it starts by itself.
+4. **Nothing may wait before Windows:** no BitLocker startup PIN or USB key, and no boot menu that waits for a choice. If **Settings** > **Privacy & security** > **Device encryption** or **BitLocker** is on, keep the recovery key somewhere else: a firmware change can make the PC ask for it. *Works:* a restart reaches the login screen untouched.
+5. **Never sleep:** **Settings** > **System** > **Power** (or **Power & battery**) > **Screen, sleep, & hibernate timeouts** > **Make my device sleep after**: **Never** when plugged in, and hibernate too if listed. *Works:* connect after an idle hour.
+6. **Network before sign-in:** use a cable. Wi-Fi must be saved for all users (`netsh wlan show profiles` lists it as **All User Profile**) and need no sign-in web page. *Works:* section 2.
+7. **Tailscale:** install it, sign in, and in the [admin console](https://login.tailscale.com/admin/machines) use the menu at the far right of the host > **Disable Key Expiry**.
+8. **Install WR-Connect** from your own Windows account. Note the release's SHA-256 (section 4), then download `wr-connect-host.exe` from the newest release on the Releases page, not from *Actions* (those trust a test key). It must match that SHA-256, not one from the website:
+
+   ```powershell
+   (Get-FileHash "$env:USERPROFILE\Downloads\wr-connect-host.exe").Hash.ToLower()
+   ```
+
+   Double-click it, choose **More info** > **Run anyway** at **Windows protected your PC**, type `1` and Enter, then **Yes**. *Works:* `is installed, and its service is running.`
+9. **Run unattended:** say yes when the installer offers it, or use the Tailscale icon by the clock > **Preferences** > **Run unattended**. From then on only your Windows account can change Tailscale's settings. *Works:* **Status** (`2`) says `Run unattended: on` and `Key expiry: off`.
+10. **The key:** enter it on your client (section 3). *Works:* you see the host and can type on it. There, `tailscale ping <host>` should end `via` an address: `via DERP` means relayed, which may be too slow for 1080p60.
+11. **Monitor:** leave it on, or plug in a dummy plug (HDMI or DisplayPort) instead. *Works:* switch the monitor off, then connect again: there is a picture.
+12. **Windows Update:** under **Settings** > **Windows Update** > **Advanced options** > **Active hours**, set the hours the PC is used. This times restarts; it does not stop them. *Works:* after the next update restart, you can still connect.
+13. **People who share the PC:** ask them to **Restart**, not shut down, and not to unplug it, put it to sleep or disconnect Tailscale. *Works:* tell each of them.
+14. **Restart test:** do section 2.
+15. **Updates:** publish the next release (section 4). *Works:* with nobody connected, `keeper.log` (section 3) shows `Installed version` within about 2 minutes.
+16. **Guests,** only if wanted: [invite them](#invite-someone).
+
+Never disable UAC, the lock screen, Defender or the firewall, store the Windows password, or set up automatic sign-in to get around a step. WR-Connect adds the one firewall rule it needs. It does not get around anti-cheat, and protected video shows black.
+
+Run the installer again for a repair, new keys or a newer keeper.
+
+| What you see | What to do |
+|---|---|
+| Windows blocks it with no **Run anyway**, or asks `Install anyway?` | Stop. Do not turn protection off. |
+| `its service is NOT running` | Wait a minute, check Status (`2`), then install again. If it still fails, copy the log and uninstall. |
+| `is still running. Close other WR-Connect windows` | Close them or restart the PC, then install again. |
+| `The update server could not be reached` | Check the internet connection. It retries every minute. |
+| `could not prove who it is` | Set the PC's clock. If it is right, a network filter or antivirus is reading secure traffic. |
+| `answered with error 404` | The release is missing or not public. Run `verify`. |
+| `not signed with either of this program's signing keys` | Install the newest release by hand. If it still says this, uninstall. |
+| `Version X.Y.Z failed: ...` | After 3 failures it goes back by itself. Copy the log and publish a fix. |
+
+## 2. Restart and login-screen test
+
+**Until this passes and several real updates have succeeded, do not let WR-Connect be your only way into the host.** Connecting after a restart has worked. Still to show: that it works before anyone signs in, and that an update check succeeds then. Sit at the host, with about 15 minutes.
+
+1. Close private things and turn the monitor on. Start `wr-connect-host.exe`, type `3`, **take a photo of the steps** (signing out closes the window), then type `y`.
+2. Do the steps in the photo. [proof/README.md](../proof/README.md) has more help. Skip its copying and terminal steps.
+3. At the restart, sign out first, then choose **Restart** on the login screen. When it is back, press Space once and wait **3 minutes**. **Note the time when you sign in.**
+4. In **Terminal (Admin)**:
+
+   ```powershell
+   Get-Content "C:\ProgramData\WR-Connect\logs\keeper.log" -Tail 30
+   ```
+
+5. After the last `keeper ... started`, `No update to install.` must have **a time before you signed in**. If updates work only after sign-in, the network needs a sign-in: use a cable, or save the Wi-Fi for all users, and test again.
+6. Start the program again, type `4`, read the `RESULT` line and type `y` to copy `report.txt` and `log.txt` to the desktop. Take both with you.
+7. Type `5` to remove the proof. Then delete `C:\ProgramData\WR-Connect Proof`: its pictures can show private things.
+
+## 3. Running the host
+
+**Restart, do not shut down:** with Fast Startup, *Shut down* does not start the service afresh.
+
+**Logs** (administrator) are in `C:\ProgramData\WR-Connect\logs`: `keeper.log` for updates, `host.log` for connections. If missing or old, look in `C:\Program Files\WR-Connect\data\logs`. Service failures are in Event Viewer > Application, source `WR-Connect`.
+
+**The host key controls the whole PC** for anyone who can reach the host. Treat it like the administrator password. Choose **Show the host key** in the program. On each client, start WR-Connect, choose **Enter an address**, enter the host's address and the 72 digits, and choose **Connect**. The client saves the key once the host has accepted it, for that Windows user alone. Do not send or photograph it. **If it may have leaked,** or the host says this installation did not make it: delete `C:\ProgramData\WR-Connect\host.key` as administrator, restart, and enter the new key on each client with **Change host**.
+
+**Who can connect:** your computers in Tailscale. To allow the local network too, make `C:\ProgramData\WR-Connect\host.json` as administrator containing `{"lan": true}`. A `"port"` can be there too (default 47850).
+
+### Invite someone
+
+The guest needs no Tailscale and no account, only `WR-Connect-Setup.exe` and one invite.
+
+**Before the first guest,** change Tailscale's access rules so that guests reach only the host's port, and decide whether the host may reach your other devices.
+
+1. On your client, choose **Invite someone**. It links to Tailscale's Keys page and says what to choose there: 1 day, the tag `tag:wr-guest`, not reusable, not ephemeral.
+2. Paste the new key and choose **Copy invite**. Send the invite privately: it holds the host key, and until it is used, whoever has it can control the host. If it went to the wrong person, revoke the key on the Keys page at once and make a new host key.
+3. The guest starts WR-Connect, which asks for the invite, pastes it and chooses **Connect**. From then on, **Connect** is enough.
+
+To remove a guest, choose **Remove** for their `wr-guest` under **Machines** in Tailscale's console. They still have the host key, but no way to the host.
+
+**Try the host without installing,** for a client on the same PC (add `--input` to allow keyboard and mouse):
+
+```powershell
+cargo run -p wr-connect-host -- console target\console
+```
+
+**Rollback drill,** while your other remote access works:
+
+1. In `crates/host/src/win/roles.rs`, add this as the first lines inside `pub fn main() -> u8 {`:
+
+   ```rust
+       if std::env::args().count() == 2 {
+           return FAILED;
+       }
+   ```
+
+2. Raise the version, commit all, push and publish. If the GitHub install test runs, it fails, as expected.
+3. Within a few minutes (about 15 with an older keeper), `keeper.log` shows `Installed version`, three failures, and `Switching to version` with the previous one.
+4. Remove the three lines, raise the version again and publish.
+
+**Uninstall:** start the newest downloaded copy, not the one in `C:\Program Files`, and choose `6`. It also removes the host key, settings and logs.
+
+## 4. Releases
 
 1. Commit on `main` and push. Under **Actions**, the newest **Host install test** must be green. It runs by itself only after installer, keeper or updater changes. You can start it there by hand.
 2. The client's libraries and Go, which builds the guest program, must be in `third_party`. If one is missing, `publish` says at once which command (`fetch-libraries.ps1`) fetches them. The first build of the guest program also downloads its parts. After changing a version in `crates/client/fetch-libraries.ps1`, also renew the hashes in `crates/client/windows-libraries.sha256` and the versions in `crates/release/notices/head.txt`.
@@ -31,7 +134,7 @@ The host installs a release by itself, with nobody signed in. It checks every mi
 | Message | What to do |
 |---|---|
 | `Nothing was published.` | Safe. Fix the reason given. |
-| `... public signing key is missing from this build.` | Put the public keys in `crates/update/src/keys.rs` (section 2). |
+| `... public signing key is missing from this build.` | Put the public keys in `crates/update/src/keys.rs` (section 5). |
 | `main here and main on GitHub differ.` | Push. If GitHub has commits you did not make, stop and find out why. |
 | `IS PUBLISHED, but its public download is not checked yet.` | GitHub was slow. Run `verify` later. |
 | `was public for a moment and has been taken back.` | Use a new version number. |
@@ -39,7 +142,7 @@ The host installs a release by itself, with nobody signed in. It checks every mi
 
 **Version rule:** once `Tagging the source` has started, never use that number again, unless the message says `You can try again with the same version`. Leave the old tag alone.
 
-## 2. Keys and accounts
+## 5. Keys and accounts
 
 The main key is `%USERPROFILE%\WR-Connect-signing\main.key`. The backup is `backup.key` on a USB stick, kept offline and away from the laptop.
 
@@ -73,38 +176,9 @@ The host holds its own copy of both public keys. **An update does not change the
    ```
 
 5. Run `cargo run -p wr-connect-release -- publish --key E:\backup.key`. At `The key and passphrase are right`, press **Ctrl+C**. Take the stick out.
-6. Raise the version and publish. The host refuses this release, which is expected. Install it there by hand (section 3).
+6. Raise the version and publish. The host refuses this release, which is expected. Install it there by hand (section 1).
 
-## 3. Install or repair the host
-
-For a first install, a repair, new keys or a newer keeper. First check that your other remote access works, and note the release's SHA-256. If **Smart App Control** (Windows Security > App & browser control) is **On** or **Evaluation**, stop. Do not turn it off for this.
-
-1. On the host, download `wr-connect-host.exe` from the newest release on the Releases page, not from *Actions* (those trust a test key).
-2. It must match the SHA-256 from the laptop, not one from the website:
-
-   ```powershell
-   (Get-FileHash "$env:USERPROFILE\Downloads\wr-connect-host.exe").Hash.ToLower()
-   ```
-
-3. Double-click it. At **Windows protected your PC**, choose **More info** > **Run anyway**.
-4. Type `1` and Enter, then **Yes**. It must say `is installed, and its service is running.`
-5. Read the **Tailscale** lines below that (Status, `2`, shows them again). Without these the PC can drop off the network while nobody is there:
-   - **Run unattended** on. The installer offers to turn it on; by hand: Tailscale icon by the clock > **Preferences** > **Run unattended**.
-   - Key expiry off: [admin console](https://login.tailscale.com/admin/machines) > the menu at the far right of the host > **Disable Key Expiry**.
-6. Set the PC never to sleep when plugged in, and to turn on after a power cut (BIOS). Use a network cable if you can.
-
-| What you see | What to do |
-|---|---|
-| Windows blocks it with no **Run anyway**, or asks `Install anyway?` | Stop. Do not turn protection off. |
-| `its service is NOT running` | Wait a minute, check Status (`2`), then install again. If it still fails, copy the log and uninstall. |
-| `is still running. Close other WR-Connect windows` | Close them or restart the PC, then install again. |
-| `The update server could not be reached` | Check the internet connection. It retries every minute. |
-| `could not prove who it is` | Set the PC's clock. If it is right, a network filter or antivirus is reading secure traffic. |
-| `answered with error 404` | The release is missing or not public. Run `verify`. |
-| `not signed with either of this program's signing keys` | Install the newest release by hand. If it still says this, uninstall. |
-| `Version X.Y.Z failed: ...` | After 3 failures it goes back by itself. Copy the log and publish a fix. |
-
-### Install the client on another PC
+## 6. Install the client on another PC
 
 Windows 10 or 11, 64-bit. It needs no administrator rights.
 
@@ -120,70 +194,11 @@ If it could not look for an update or install one, it says so and connects with 
 
 **If the host is older**, the client shows **Updating the host...**, asks it to look for an update, and connects by itself when the host is back, for up to 3 minutes. Somebody who is connected to the host is not disconnected for that: it updates once nobody is. Meanwhile it shows what the host says about it. If the host went back from a new version, the client says why at once, and **Try again** tries that version again. A client that is newer than the newest release says so, because the host cannot follow it.
 
-A host with 0.1.6 or older does not say that it found nothing or could not download it. Look in its `keeper.log` then (section 5).
+A host with 0.1.6 or older does not say that it found nothing or could not download it. Look in its `keeper.log` then (section 3).
 
 To remove it, use **Settings** > **Apps** > **Installed apps**. It keeps the settings, the host key and what an invite gave unless you answer **Yes**.
 
-## 4. Restart and login-screen test
-
-**Until this passes, do not let WR-Connect be your only way into the host.** Sit at the host, with about 15 minutes.
-
-1. Close private things and turn the monitor on. Start `wr-connect-host.exe`, type `3`, **take a photo of the steps** (signing out closes the window), then type `y`.
-2. Do the steps in the photo. [proof/README.md](../proof/README.md) has more help. Skip its copying and terminal steps.
-3. At the restart, sign out first, then choose **Restart** on the login screen. When it is back, press Space once and wait **3 minutes**. **Note the time when you sign in.**
-4. In **Terminal (Admin)**:
-
-   ```powershell
-   Get-Content "C:\ProgramData\WR-Connect\logs\keeper.log" -Tail 30
-   ```
-
-5. After the last `keeper ... started`, `No update to install.` must have **a time before you signed in**. If updates work only after sign-in, the network needs a sign-in: use a cable, or save the Wi-Fi for all users, and test again.
-6. Start the program again, type `4`, read the `RESULT` line and type `y` to copy `report.txt` and `log.txt` to the desktop. Take both with you.
-7. Type `5` to remove the proof. Then delete `C:\ProgramData\WR-Connect Proof`: its pictures can show private things.
-
-## 5. Running the host
-
-**Restart, do not shut down:** with Fast Startup, *Shut down* does not start the service afresh.
-
-**Logs** (administrator) are in `C:\ProgramData\WR-Connect\logs`: `keeper.log` for updates, `host.log` for connections. If missing or old, look in `C:\Program Files\WR-Connect\data\logs`. Service failures are in Event Viewer > Application, source `WR-Connect`.
-
-**The host key controls the whole PC** for anyone who can reach the host. Treat it like the administrator password. Choose **Show the host key** in the program. On each client, start WR-Connect, choose **Enter an address**, enter the host's address and the 72 digits, and choose **Connect**. The client saves the key once the host has accepted it, for that Windows user alone. Do not send or photograph it. **If it may have leaked,** or the host says this installation did not make it: delete `C:\ProgramData\WR-Connect\host.key` as administrator, restart, and enter the new key on each client with **Change host**.
-
-**Who can connect:** your computers in Tailscale. To allow the local network too, make `C:\ProgramData\WR-Connect\host.json` as administrator containing `{"lan": true}`. A `"port"` can be there too (default 47850).
-
-### Invite someone
-
-The guest needs no Tailscale and no account, only `WR-Connect-Setup.exe` and one invite.
-
-1. On your client, choose **Invite someone**. It links to Tailscale's Keys page and says what to choose there: 1 day, the tag `tag:wr-guest`, not reusable, not ephemeral.
-2. Paste the new key and choose **Copy invite**. Send the invite privately: it holds the host key, and until it is used, whoever has it can control the host. If it went to the wrong person, revoke the key on the Keys page at once and make a new host key.
-3. The guest starts WR-Connect, which asks for the invite, pastes it and chooses **Connect**. From then on, **Connect** is enough.
-
-To remove a guest, choose **Remove** for their `wr-guest` under **Machines** in Tailscale's console. They still have the host key, but no way to the host.
-
-**Try the host without installing,** for a client on the same PC (add `--input` to allow keyboard and mouse):
-
-```powershell
-cargo run -p wr-connect-host -- console target\console
-```
-
-**Rollback drill,** while your other remote access works:
-
-1. In `crates/host/src/win/roles.rs`, add this as the first lines inside `pub fn main() -> u8 {`:
-
-   ```rust
-       if std::env::args().count() == 2 {
-           return FAILED;
-       }
-   ```
-
-2. Raise the version, commit all, push and publish. If the GitHub install test runs, it fails, as expected.
-3. Within a few minutes (about 15 with an older keeper), `keeper.log` shows `Installed version`, three failures, and `Switching to version` with the previous one.
-4. Remove the three lines, raise the version again and publish.
-
-**Uninstall:** start the newest downloaded copy, not the one in `C:\Program Files`, and choose `6`. It also removes the host key, settings and logs.
-
-## 6. What would still need a visit
+## 7. What would still need a visit
 
 Or other remote access that can answer a UAC prompt:
 
