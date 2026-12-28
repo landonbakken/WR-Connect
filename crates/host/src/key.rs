@@ -8,16 +8,19 @@ pub const KEY_FILE: &str = "host.key";
 pub const NEW_KEY_FILE: &str = "host.key.new";
 /// In the program folder: the SHA-256 of every key that this installation made, one per line.
 pub const MADE_FILE: &str = "host.key.sha256";
+/// In the program folder, only while a key is made.
+const LOCK_FILE: &str = "host.key.lock";
 
 #[cfg(windows)]
 pub use windows_only::{Found, data_folder, load_or_create};
 
 #[cfg(windows)]
 mod windows_only {
-    use super::{KEY_FILE, MADE_FILE, NEW_KEY_FILE};
+    use super::{KEY_FILE, LOCK_FILE, MADE_FILE, NEW_KEY_FILE};
     use crate::{files, security};
     use std::fs::{self, File};
     use std::io::{self, ErrorKind, Read, Write};
+    use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::{FromRawHandle, OwnedHandle};
     use std::path::{Path, PathBuf};
     use windows::Win32::Foundation::{GENERIC_WRITE, HLOCAL, LocalFree};
@@ -29,8 +32,8 @@ mod windows_only {
     };
     use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
     use windows::Win32::Storage::FileSystem::{
-        CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_NONE, MOVEFILE_WRITE_THROUGH,
-        MoveFileExW,
+        CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_DELETE_ON_CLOSE, FILE_SHARE_NONE,
+        MOVEFILE_WRITE_THROUGH, MoveFileExW,
     };
     use windows::core::HSTRING;
     use wr_connect_protocol::handshake::HostKey;
@@ -73,17 +76,27 @@ mod windows_only {
         if let Some(key) = load(&path, &made)? {
             return Ok(Found { key, is_new: false });
         }
-        let created = create(folder, &made, permissions);
-        // Read back, because another copy of this program may have been quicker, and its key
-        // counts.
+        // One copy of this program at a time. Otherwise one that clears away the other's
+        // `NEW_KEY_FILE` can delete it just after it became the key. Windows removes the lock,
+        // also when this program is killed.
+        let _lock = files::retry(|| {
+            File::options()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .share_mode(FILE_SHARE_NONE.0)
+                .custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0)
+                .open(programs.join(LOCK_FILE))
+        })
+        .map_err(|e| format!("Could not start to make a host key: {e}"))?;
+        // Another copy may have been quicker, and its key counts.
+        if let Some(key) = load(&path, &made)? {
+            return Ok(Found { key, is_new: false });
+        }
+        create(folder, &made, permissions)?;
         match load(&path, &made)? {
-            Some(key) => Ok(Found {
-                key,
-                is_new: created.is_ok(),
-            }),
-            None => Err(created
-                .err()
-                .unwrap_or("The host key was deleted just now. Try again.".into())),
+            Some(key) => Ok(Found { key, is_new: true }),
+            None => Err("The host key was deleted just now. Try again.".into()),
         }
     }
 

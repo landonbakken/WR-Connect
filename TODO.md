@@ -67,7 +67,7 @@ Measure before and after each change.
 
 ### Client window and menus
 
-- Make Ctrl+Alt+Del (`SendSAS`) and host lock work from the menu; the installer sets the policy that allows it and tells the owner.
+- Add *Lock host* to the session menu. No Ctrl+Alt+Del: the owner does not want the Windows policy it needs (2026-12-28).
 
 ### Guests
 
@@ -113,7 +113,7 @@ Do last, or when the owner asks.
   Each client OS: 15 min of use and 30 of sound, no crash, growing delay or stuck keys, including pulling the network cable with a key held.
   Input: Right Ctrl, Right Alt/AltGr, Print Screen, Pause, numpad, arrow and media keys, side buttons, both scroll directions, drags leaving the window, display scaling.
   Video: resolution change, HDR on and off, display sleep, full-screen program in front on the host, bad Wi-Fi.
-  Hands off the host: restart it from the client and sign in, lock and unlock, approve UAC, control an admin app, send Ctrl+Alt+Del, reinstall remotely. Do the first restart while nearby.
+  Hands off the host: restart it from the client and sign in, lock and unlock, approve UAC, control an admin app, reinstall remotely. Do the first restart while nearby.
   Updates: one release updates host and clients with no extra click on *Connect*, even with nobody signed in.
 
 ## Postponed, only when the owner asks
