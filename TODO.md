@@ -55,19 +55,19 @@ Measure before and after each change.
   Done when 1080p60 adds at most about 40 ms to round-trip time, is usable at 2% loss and recovers within 1 s of a dropout. Weak spots: first 5 s at 0.5 Mbps, 100 ms+ delay jumps, untried 720p and 540p, maybe a freeze while dragging the window.
 
 - Owner try-out, then stop.
+  Also double-click `WR-Connect-Setup.exe` on a real PC: the SmartScreen warning, Start menu entry, installing over an old version, and uninstalling from *Installed apps*.
 
 ## Stage 4: Quality of life
 
 ### Client updates
 
-- Package the Windows client with its libraries and add it to the release command. Done when a release carries it; if any build fails, publish nothing. Signing stays on the laptop.
-- Update the client before connecting, at launch and on *Connect*, with no skip. Done when it restarts and continues the connection itself. after: Package the Windows client
+- Update the client before connecting, at launch and on *Connect*, with no skip. Done when it restarts and continues the connection itself.
   Follow the client rules in §10.
 - Keep the client's previous version and restore it if the new one fails to start. Done when a broken build rolls back. after: Update the client
 - Handle version mismatches. after: Update the client
   Follow §10. Between mismatched versions allow only the version check and "update now", after the host key check.
 - Finish host updates: no checks during a session, immediate check when a keyed client asks, rollback reported to the client (§10). A request never supplies a file, URL or version.
-- Update the owner's guide for client installs, including SmartScreen and Smart App Control. after: Package the Windows client
+- Update the owner's guide for client installs, including SmartScreen and Smart App Control.
 
 ### Client window and menus
 
@@ -80,7 +80,7 @@ Measure before and after each change.
 
 Other people reach the owner's host. The owner's wish (2026-12-27): install WR-Connect, sign in to Tailscale, enter a key from the owner, connect, and nothing else. Fewer steps are better.
 
-- Connect a guest with one invite from the owner. `[design]` after: Package the Windows client
+- Connect a guest with one invite from the owner. `[design]`
   The owner approved one invite and no account on 2026-12-27; the detailed design still needs a yes. Tailscale built into the client (`tsnet`, a Go library), so there is nothing else to install and no account. The invite holds the host's address, the shared host key, and a Tailscale key that works once and joins the guest's client as a tagged device that may reach only the host's port. Done when a PC without Tailscale goes from download to connected with only the invite.
   Try first: speed and delay next to the normal Tailscale program, UDP from Rust (its C library may lack it), size, licence, and a PC that already runs Tailscale. If it is too slow: fetch Tailscale's own installer, sign in, and accept a shared host.
   An invite is a secret: it expires, works for one computer, and is never logged.
