@@ -5,7 +5,7 @@
 use std::cell::Cell;
 use std::fs;
 use std::path::PathBuf;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 
 use wr_connect_host::security::{
     PROGRAM_FOLDER, only_administrators_can_write, sddl_only_administrators_can_write,
@@ -231,14 +231,14 @@ fn an_old_version_that_fails() {
 #[test]
 fn a_program_that_hangs_is_given_up() {
     let fake = Fake::new("hangs", RUNNING, ON);
-    // It ends by itself soon after, so nothing is left running.
-    fake.script("%SystemRoot%\\System32\\ping.exe -n 8 127.0.0.1 >nul\n");
-    let started = Instant::now();
+    // Its ping ends by itself soon after, so nothing is left running.
+    fake.script("%SystemRoot%\\System32\\ping.exe -n 8 127.0.0.1 >nul\necho x>ended.txt\n");
     let (text, _) = told(&fake.found(), Some(true), Duration::from_millis(500));
-    assert!(started.elapsed() < Duration::from_secs(5));
     has(&text, &["no answer that can be read"]);
     // Until then the script holds its folder.
     std::thread::sleep(Duration::from_secs(8));
+    // It was stopped, not waited for. No clock here: a busy computer may be slow to start it.
+    assert!(!fake.0.join("ended.txt").exists());
 }
 
 #[test]
