@@ -77,7 +77,7 @@ impl Why {
             "network" => Self::Network,
             "host" => Self::Host,
             "time" => Self::Time,
-            // "input", "internal" and whatever else.
+            // "input", "internal" and whatever else, like an end without a reason.
             _ => Self::Broken,
         }
     }
@@ -112,7 +112,7 @@ pub struct Guest {
     program: PathBuf,
     folder: PathBuf,
     host: SocketAddrV4,
-    /// Until it has been used.
+    /// Until the host was reached with it. It may not have been needed before.
     auth: Mutex<Option<Arc<AuthKey>>>,
     joined: AtomicBool,
     slot: Mutex<Slot>,
@@ -194,7 +194,12 @@ impl Guest {
         // The last two come only after joining.
         if matches!(result, Ok(_) | Err(Why::Host | Why::Approval)) {
             self.joined.store(true, Ordering::Relaxed);
-            *lock(&self.auth) = None;
+        }
+        drop(now);
+        match result {
+            Ok(_) => *lock(&self.auth) = None,
+            // Another window may try now.
+            Err(_) => lock(&self.slot).run = None,
         }
         result
     }

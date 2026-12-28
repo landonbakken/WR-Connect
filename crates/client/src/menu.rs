@@ -844,6 +844,11 @@ impl Menu {
             ui.add_space(70.0);
             let host = self.target.as_ref().map_or("", |target| &target.host);
             name(ui, &format!("Connecting to {host}..."));
+            if self.guest.is_some() {
+                ui.add_space(8.0);
+                let text = "The first time can take up to two minutes.";
+                ui.label(RichText::new(text).color(GREY));
+            }
             ui.add_space(30.0);
             if ui.button("Cancel").clicked() || escape(ui) {
                 wish = Some(Wish::Back);

@@ -22,7 +22,7 @@ use sdl3::keyboard::{Keycode, Mod, Scancode};
 use serde_json::Value;
 use wr_connect_client::args::{self, Begin, Command};
 use wr_connect_client::connect::{KEY_FILE, read_key, save_key};
-use wr_connect_client::guest::{Guest, PROGRAM};
+use wr_connect_client::guest::{Guest, PROGRAM, Why};
 use wr_connect_client::menu::{Menu, Screen, Wish, run_menu};
 use wr_connect_client::settings::{SETTINGS_FILE, Settings};
 use wr_connect_client::tailscale::Route;
@@ -89,6 +89,11 @@ fn made_up_program() {
         fs::create_dir_all(&folder).unwrap();
         fs::write(&state, "joined").unwrap();
     }
+    if plan == "wait" {
+        // Until the client hangs up.
+        lines.count();
+        exit(0);
+    }
     if !plan.is_empty() {
         say(&plan);
         exit(1);
@@ -127,6 +132,11 @@ fn made_up_program() {
         scope.spawn(|| {
             while fs::remove_file(beside("die")).is_err() {
                 thread::sleep(PAUSE);
+            }
+            // The plan may be a reason by now.
+            let why = fs::read_to_string(beside("plan")).unwrap_or_default();
+            if !why.is_empty() {
+                say(&why);
             }
             exit(1);
         });
@@ -278,7 +288,9 @@ fn each_failure_has_plain_words() {
         assert_eq!(place.settings().host.is_some(), joined, "{line}");
         if line.contains("\"host\"") {
             place.plan("");
-            menu.grant(Wish::Again, || true);
+            // Another start of the client.
+            let mut menu = place.menu();
+            menu.grant(Wish::Connect, || true);
             assert!(connects(&mut menu));
             assert_eq!(place.log(), ["with", "without"]);
             place.assert_saved(port);
@@ -295,6 +307,38 @@ fn each_failure_has_plain_words() {
     paste(&mut menu, &invite);
     assert!(connects(&mut menu));
     place.assert_saved(port);
+
+    // The user does not want to wait.
+    let place = Place::new("guest-cancel");
+    place.plan("wait");
+    let mut menu = place.menu();
+    paste(&mut menu, &invite);
+    while place.log().is_empty() {
+        assert!(menu.connected().is_none());
+        thread::sleep(PAUSE);
+    }
+    menu.grant(Wish::Back, || true);
+    assert!(matches!(menu.screen, Screen::Host));
+    let end = Instant::now() + Duration::from_secs(3);
+    while fs::remove_file(&place.program).is_err() {
+        assert!(Instant::now() < end, "the program still runs");
+        thread::sleep(PAUSE);
+    }
+
+    // It is removed only later.
+    let place = Place::new("guest-removed");
+    let auth = AUTH.parse().ok().map(Arc::new);
+    let host = format!("{HOST}:9").parse().unwrap();
+    let guest = Guest::new(place.program.clone(), &place.folder, host, auth);
+    guest.ready(|| false).unwrap();
+    place.plan(r#"{"state":"failed","why":"removed"}"#);
+    fs::write(place.folder.join("guest.die"), "").unwrap();
+    let end = Instant::now() + LIMIT;
+    while guest.ready(|| false) != Err(Why::Removed) {
+        assert!(Instant::now() < end, "it did not hear of that");
+        thread::sleep(PAUSE);
+    }
+    assert!(place.folder.join("guest").exists());
 
     let place = Place::new("guest-missing");
     fs::remove_file(&place.program).unwrap();

@@ -9,7 +9,7 @@ use std::time::Duration;
 use windows::Win32::Foundation::GENERIC_WRITE;
 use windows::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_DELETE_ON_CLOSE};
 use windows::Win32::System::JobObjects::JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
-use wr_connect_winproc::{Child, Inherited, Start, pipe, start};
+use wr_connect_winproc::{Child, Inherited, Start, pipe, start_hidden};
 
 use super::Why;
 
@@ -45,7 +45,7 @@ impl Program {
         let started = || {
             let (input, to_input) = pipe(Inherited::Reader)?;
             let (from_output, output) = pipe(Inherited::Writer)?;
-            let child = start(&Start {
+            let child = start_hidden(&Start {
                 exe: program,
                 arguments: "",
                 token: None,

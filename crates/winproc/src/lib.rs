@@ -27,12 +27,12 @@ use windows::Win32::System::JobObjects::{
 use windows::Win32::System::Pipes::CreatePipe;
 use windows::Win32::System::SystemServices::{SE_GROUP_INTEGRITY, SECURITY_MANDATORY_LOW_RID};
 use windows::Win32::System::Threading::{
-    CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, CreateProcessW, DETACHED_PROCESS,
-    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE,
-    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION,
-    ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, TerminateProcess,
-    UpdateProcThreadAttribute, WaitForSingleObject,
+    CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, CreateProcessW,
+    DETACHED_PROCESS, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
+    GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_CREATION_FLAGS,
+    PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
+    TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 use windows::core::{Error, HSTRING, PCWSTR, PWSTR, w};
 use wr_connect_update::Outcome;
@@ -244,6 +244,17 @@ pub struct Start<'a> {
 }
 
 pub fn start(wanted: &Start) -> Outcome<Child> {
+    // Without a console, Windows does not send the child a console message when the PC shuts
+    // down, which would end it before it is asked to stop.
+    start_with(wanted, DETACHED_PROCESS)
+}
+
+/// The same with a console that nobody sees, for a program that expects one.
+pub fn start_hidden(wanted: &Start) -> Outcome<Child> {
+    start_with(wanted, CREATE_NO_WINDOW)
+}
+
+fn start_with(wanted: &Start, console: PROCESS_CREATION_FLAGS) -> Outcome<Child> {
     let job = job(wanted.limits)?;
     let jobs = [raw(&job)];
     let handles: Vec<HANDLE> = [wanted.input, Some(wanted.output), wanted.error]
@@ -279,9 +290,7 @@ pub fn start(wanted: &Start) -> Outcome<Child> {
         lpAttributeList: attributes.list(),
     };
     let mut info = PROCESS_INFORMATION::default();
-    // Without a console, Windows does not send the child a console message when the PC shuts
-    // down, which would end it before it is asked to stop.
-    let flags = DETACHED_PROCESS | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT;
+    let flags = console | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT;
     let command = Some(PWSTR(line.as_mut_ptr()));
     let startup = &startup.StartupInfo;
     // SAFETY: every string ends in zero, and they, the attributes and the handles outlive the

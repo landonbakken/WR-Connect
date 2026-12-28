@@ -103,7 +103,10 @@ fn main() -> Result<(), String> {
         save("invite-used", &mut menu)?;
         fs::write(user.join("client.txt"), "host=100.64.0.1\ninvited=on")
             .map_err(|e| e.to_string())?;
-        save("ready-guest", &mut Menu::new(Some(user.clone())))?;
+        let mut guest = Menu::new(Some(user.clone()));
+        save("ready-guest", &mut guest)?;
+        guest.grant(Wish::Connect, || true);
+        save("connecting-guest", &mut guest)?;
         let name = format!("session-menu-{}.png", scale * 100.0);
         session_menu(&mut window, scale, &to.join(name))?;
     }
