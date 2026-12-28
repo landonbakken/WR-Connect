@@ -1,0 +1,47 @@
+WR-Connect: licences of the parts made by others
+
+This covers the WR-Connect host and client programs. Each part belongs to its authors and is used under
+its own licence. None of them made or approved WR-Connect, and none gives any warranty.
+
+
+FFmpeg (client only)
+--------------------
+avcodec-63.dll, avutil-61.dll and swresample-7.dll are FFmpeg, unchanged, under the GNU Lesser General
+Public License, version 3. Its text and the GNU General Public License that it builds on are below.
+
+You may replace these files with your own build of the same FFmpeg version: they are separate files
+beside wr-connect-client.exe, and WR-Connect does not check them when it starts. You may also take
+WR-Connect apart to find mistakes in such changes.
+
+  Source of FFmpeg:   https://git.ffmpeg.org/ffmpeg.git, commit b19b76de55 (n9.1-7-gb19b76de55)
+  Build and scripts:  https://github.com/FFmpeg-Builds/FFmpeg-Builds, release
+                      autobuild-2026-11-30-12-45, file
+                      ffmpeg-n9.1-7-gb19b76de55-win64-lgpl-shared-9.1.zip
+
+That build contains other libraries, such as dav1d, libvpx, libaom and Opus. Its scripts name each one
+and where its source and licence are.
+
+
+SDL3 (client only)
+------------------
+SDL3.dll is SDL 3.4.22, unchanged: https://github.com/libsdl-org/SDL
+
+
+Fonts (client only)
+-------------------
+From the package epaint_default_fonts, unchanged. Ubuntu Light is under the Ubuntu Font Licence, Hack
+under the MIT License and the Bitstream Vera licence, Noto Emoji under the SIL Open Font License, and the
+emoji icon font under the MIT License. The texts are below.
+
+
+The Rust standard library
+-------------------------
+Copyright The Rust Project Developers, https://www.rust-lang.org. Used under the Apache License 2.0,
+which is below.
+
+
+Rust packages
+-------------
+Each is at https://crates.io under its name, with its source. Those without a licence text of their own
+are named with their authors, and are used under the Apache License 2.0, which is below.
+

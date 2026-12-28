@@ -1913,6 +1913,7 @@ dependencies = [
  "minisign",
  "rpassword",
  "serde_json",
+ "wr-connect-setup",
  "wr-connect-update",
 ]
 

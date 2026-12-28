@@ -3,7 +3,7 @@
 // Each test file uses only some of these.
 #![allow(dead_code)]
 
-use minisign::{KeyAlgorithm, KeyPair};
+use minisign::{KeyAlgorithm, KeyPair, SecretKeyBox};
 use std::collections::BTreeMap;
 use std::fs;
 use std::ops::Deref;
@@ -15,6 +15,7 @@ use std::time::Duration;
 use wr_connect_release::publish::{Config, Mode, release, verify_public};
 use wr_connect_release::{Cmd, Output, Real, World};
 use wr_connect_update::keys::PublicKeys;
+use wr_connect_update::manifest::sha256;
 use wr_connect_update::{Outcome, Version};
 
 pub const PASSPHRASE: &str = "correct horse battery staple";
@@ -101,6 +102,56 @@ pub fn program(dll: &str, flags: u16, extra: &[u8]) -> Vec<u8> {
     bytes
 }
 
+/// Pretend FFmpeg and SDL3, and the list with their hashes.
+fn libraries(repo: &Path) {
+    let mut list = String::from("# a comment\n");
+    for (path, dll) in [
+        ("ffmpeg/bin/avcodec-63.dll", "swresample-7.dll"),
+        ("ffmpeg/bin/swresample-7.dll", "KERNEL32.dll"),
+        ("ffmpeg/LICENSE.txt", ""),
+        ("sdl3/LICENSE.txt", ""),
+    ] {
+        let bytes = match dll {
+            "" => path.into(),
+            _ => program(dll, 0, path.as_bytes()),
+        };
+        let file = repo.join("third_party").join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        list += &format!("{}  {path}\n", sha256(&bytes[..]).unwrap());
+        fs::write(file, bytes).unwrap();
+    }
+    fs::create_dir_all(repo.join("crates/client")).unwrap();
+    fs::write(repo.join("crates/client/windows-libraries.sha256"), list).unwrap();
+}
+
+/// A pretend package by somebody else.
+fn packages(folder: &Path) {
+    fs::create_dir(folder).unwrap();
+    let text = "Copyright Example\nApache License\nVersion 2.0";
+    fs::write(folder.join("LICENSE-APACHE"), text).unwrap();
+}
+
+/// What `cargo metadata` says of our programs, which all use that package.
+fn metadata(folder: &Path) -> String {
+    let (mut packages, mut nodes) = (Vec::new(), Vec::new());
+    let mut add = |name: &str, source: Option<&str>, uses: &[&str]| {
+        packages.push(serde_json::json!({
+            "id": name, "name": name, "version": "1.2.3", "source": source,
+            "license": "Apache-2.0", "authors": ["Example"],
+            "manifest_path": folder.join("Cargo.toml"),
+        }));
+        let deps = uses
+            .iter()
+            .map(|name| serde_json::json!({"pkg": name, "dep_kinds": [{"kind": null}]}));
+        nodes.push(serde_json::json!({"id": name, "deps": deps.collect::<Vec<_>>()}));
+    };
+    for name in ["client", "host", "keeper", "setup", "proof"] {
+        add(&format!("wr-connect-{name}"), None, &["example"]);
+    }
+    add("example", Some("registry"), &[]);
+    serde_json::json!({"packages": packages, "resolve": {"nodes": nodes}}).to_string()
+}
+
 pub struct Fake {
     pub dir: Temp,
     /// Every command run, as one line.
@@ -145,6 +196,9 @@ pub struct Fake {
     pub dll: &'static str,
     pub flags: u16,
     pub embed: bool,
+    pub embed_client: bool,
+    /// The DLL that the built client needs.
+    pub client_dll: &'static str,
     pub dev_build: bool,
     /// Use the real git, in the temporary repo.
     pub real_git: bool,
@@ -155,6 +209,8 @@ impl Fake {
         let dir = Temp::new();
         fs::create_dir(dir.join("repo")).unwrap();
         fs::write(dir.join("main.key"), &keys().main_file).unwrap();
+        libraries(&dir.join("repo"));
+        packages(&dir.join("packages"));
         Self {
             dir,
             log: Vec::new(),
@@ -187,6 +243,8 @@ impl Fake {
             dll: "KERNEL32.dll",
             flags: 0x800,
             embed: true,
+            embed_client: true,
+            client_dll: "avcodec-63.dll",
             dev_build: false,
             real_git: false,
         }
@@ -224,6 +282,19 @@ impl Fake {
     pub fn verify(&mut self) -> Outcome<()> {
         let config = self.config();
         verify_public(self, &config)
+    }
+
+    /// Puts another manifest in the release, signed with the main key.
+    pub fn publish_manifest(&mut self, manifest: &[u8]) {
+        let secret = SecretKeyBox::from_string(&keys().main_file)
+            .and_then(|key| key.into_secret_key(Some(PASSPHRASE.into())))
+            .unwrap();
+        let signature = minisign::sign(None, &secret, manifest, None, None).unwrap();
+        let names = ["release-manifest.json", "release-manifest.json.sig"];
+        let files = [manifest.to_vec(), signature.into_string().into_bytes()];
+        for (name, bytes) in names.into_iter().zip(files) {
+            self.assets.insert(name.into(), bytes);
+        }
     }
 
     /// Whether anyone could download the release.
@@ -303,9 +374,9 @@ impl Fake {
                     .collect();
                 serde_json::Value::from(list).to_string()
             }
-            ["release", "create", tag, first, second, third, rest @ ..] => {
+            ["release", "create", tag, rest @ ..] => {
                 assert!(rest.contains(&"--draft") && rest.contains(&"--verify-tag"));
-                for file in [first, second, third] {
+                for file in rest.iter().take_while(|word| !word.starts_with("--")) {
                     let name = Path::new(file).file_name().unwrap().to_str().unwrap();
                     self.assets.insert(name.into(), fs::read(file).unwrap());
                 }
@@ -341,17 +412,20 @@ impl Fake {
         })
     }
 
-    fn cargo(&mut self, args: &[&str]) {
+    fn cargo(&mut self, cmd: &Cmd, args: &[&str]) -> String {
         if let Some((dirty, head)) = self.changed_by_build
             && args.first() == Some(&"test")
         {
             (self.dirty, self.head) = (dirty, head);
         }
+        if args.first() == Some(&"metadata") {
+            return metadata(&self.dir.join("packages"));
+        }
         if args.first() != Some(&"build") {
-            return;
+            return String::new();
         }
         let after = |flag: &str| args[args.iter().position(|a| *a == flag).unwrap() + 1];
-        let name = after("--package").strip_prefix("wr-connect-").unwrap();
+        let name = after("--bin").strip_prefix("wr-connect-").unwrap();
         let folder = Path::new(after("--target-dir"))
             .join(after("--target"))
             .join("release");
@@ -364,8 +438,23 @@ impl Fake {
                 extra.extend(fs::read(file).unwrap());
             }
         }
+        let package = cmd
+            .env
+            .iter()
+            .rfind(|(name, _)| name == "WR_CONNECT_CLIENT_PACKAGE");
+        if let Some((_, Some(package))) = package
+            && self.embed_client
+        {
+            extra.extend(fs::read(package).unwrap());
+        }
+        let (dll, flags) = match name {
+            // It loads the libraries beside it too.
+            "client" => (self.client_dll, self.flags | self.flags >> 2),
+            _ => (self.dll, self.flags),
+        };
         let file = folder.join(format!("wr-connect-{name}.exe"));
-        fs::write(file, program(self.dll, self.flags, &extra)).unwrap();
+        fs::write(file, program(dll, flags, &extra)).unwrap();
+        String::new()
     }
 
     fn curl(&mut self, args: &[&str]) -> Option<String> {
@@ -438,12 +527,15 @@ impl World for Fake {
                 }
                 self.gh(&args)
             }
-            "cargo" => {
-                self.cargo(&args);
-                Some(String::new())
-            }
+            "cargo" => Some(self.cargo(cmd, &args)),
             "curl" => self.curl(&args),
-            "wr-connect-host" | "wr-connect-keeper" => {
+            "wr-connect-host" | "wr-connect-keeper" | "wr-connect-client" | "wr-connect-setup" => {
+                if program == "wr-connect-client" {
+                    // Only beside its libraries.
+                    let folder = Path::new(&cmd.program).parent().unwrap();
+                    assert!(folder.join("avcodec-63.dll").exists());
+                    assert!(folder.join("WR-Connect-Notices.txt").exists());
+                }
                 let note = if self.dev_build {
                     " (development build)"
                 } else {

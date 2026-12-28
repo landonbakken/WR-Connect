@@ -6,7 +6,9 @@ use common::{Fake, keys};
 use wr_connect_release::keys::TEST_PUBLIC_KEYS;
 use wr_connect_release::publish::{Mode, release};
 use wr_connect_update::keys::PublicKeys;
-use wr_connect_update::manifest::{HOST_PACKAGE, verify_with_test_keys};
+use wr_connect_update::manifest::{
+    CLIENT_PACKAGE, HOST_PACKAGE, verify_package, verify_with_test_keys,
+};
 
 /// Whether anything was changed on GitHub or tagged.
 fn touched(fake: &Fake) -> bool {
@@ -42,8 +44,14 @@ fn publishes_in_order() {
         "--package wr-connect-proof",
         "--package wr-connect-keeper",
         "--package wr-connect-host",
+        "--bin wr-connect-client",
+        "--bin wr-connect-starter",
+        "cargo metadata",
+        "--bin wr-connect-setup",
         "wr-connect-host status",
         "wr-connect-keeper version",
+        "wr-connect-client --help",
+        "wr-connect-setup --check",
         "passphrase",
         "ask",
         "tag -a v0.1.0",
@@ -53,6 +61,7 @@ fn publishes_in_order() {
         "releases/download/v0.1.0/release-manifest.json",
         "releases/download/v0.1.0/release-manifest.json.sig",
         "releases/download/v0.1.0/wr-connect-host.exe",
+        "releases/download/v0.1.0/WR-Connect-Setup.exe",
         "releases/latest/download/release-manifest.json",
         "releases/latest/download/release-manifest.json.sig",
     ];
@@ -73,12 +82,16 @@ fn publishes_in_order() {
         &keys,
     )
     .unwrap();
-    let package = manifest.package(HOST_PACKAGE).unwrap();
-    assert_eq!(package.file, "wr-connect-host.exe");
-    assert_eq!(
-        package.size,
-        fake.assets["wr-connect-host.exe"].len() as u64
-    );
+    for (name, file) in [
+        (HOST_PACKAGE, "wr-connect-host.exe"),
+        (CLIENT_PACKAGE, "WR-Connect-Setup.exe"),
+    ] {
+        let package = manifest.package(name).unwrap();
+        assert_eq!(package.file, file);
+        verify_package(package, &fake.assets[file][..]).unwrap();
+    }
+    let notices = String::from_utf8(fake.assets["WR-Connect-Notices.txt"].clone()).unwrap();
+    assert!(notices.contains("example 1.2.3") && notices.contains("ffmpeg/LICENSE.txt"));
 
     for command in fake.commands.iter().filter(|c| c.program == "cargo") {
         if command.args[0] == "--version" {
@@ -103,6 +116,14 @@ fn publishes_in_order() {
             assert_eq!(settings, 3);
         }
         assert_eq!(value("WR_CONNECT_RELEASE").is_some(), building);
+        // The client is not in the default members.
+        let checking = ["clippy", "test"].contains(&command.args[0].as_str());
+        assert_eq!(has("--workspace"), checking);
+        assert_eq!(value("CFLAGS"), None);
+        let setup = command.args.iter().any(|a| a == "wr-connect-setup");
+        let starter = command.args.iter().any(|a| a == "wr-connect-starter");
+        let package = value("WR_CONNECT_CLIENT_PACKAGE").is_some();
+        assert_eq!(package, setup && !starter);
         let host = command.args.iter().any(|a| a == "wr-connect-host");
         assert_eq!(value("WR_CONNECT_KEEPER_EXE").is_some(), host);
         assert_eq!(value("WR_CONNECT_PROOF_EXE").is_some(), host);
@@ -147,7 +168,7 @@ fn a_failure_at_any_command_publishes_nothing() {
         }
         tried += 1;
     }
-    assert!(tried > 25, "{tried}");
+    assert!(tried > 32, "{tried}");
 }
 
 #[test]
@@ -156,6 +177,7 @@ fn a_bad_public_download_is_taken_back() {
         "release-manifest.json",
         "release-manifest.json.sig",
         "wr-connect-host.exe",
+        "WR-Connect-Setup.exe",
     ] {
         let mut fake = Fake::new();
         fake.corrupt = Some(file);
@@ -424,6 +446,9 @@ fn bad_programs_are_refused() {
         ("keeper", b"at c:/users/SOMEONE/x.rs".to_vec()),
         ("host", wide),
         ("host", b"signed by someone.".to_vec()),
+        ("client", b"C:/Users/someone/ffmpeg.c".to_vec()),
+        ("starter", b"by someone.".to_vec()),
+        ("setup", b"by someone.".to_vec()),
     ] {
         let mut fake = Fake::new();
         fake.extra.insert(name, extra);
@@ -456,6 +481,10 @@ fn bad_programs_are_refused() {
     stops(&mut fake, "does not contain");
 
     let mut fake = Fake::new();
+    fake.embed_client = false;
+    stops(&mut fake, "setup does not contain the client");
+
+    let mut fake = Fake::new();
     fake.dev_build = true;
     stops(&mut fake, "does not report");
 }
@@ -465,4 +494,47 @@ fn only_the_typed_version_publishes() {
     let mut fake = Fake::new();
     fake.answer = "yes";
     stops(&mut fake, "cancelled");
+}
+
+#[test]
+fn the_clients_libraries_must_be_the_known_ones_and_all_there() {
+    let dll = "third_party/ffmpeg/bin/swresample-7.dll";
+    let mut fake = Fake::new();
+    std::fs::remove_file(fake.repo().join(dll)).unwrap();
+    stops(&mut fake, "fetch-libraries.ps1");
+    // Before the long part.
+    assert!(!fake.ran("cargo test"));
+
+    let mut fake = Fake::new();
+    std::fs::write(fake.repo().join(dll), "another").unwrap();
+    stops(&mut fake, "is not the file named in");
+    assert!(!fake.ran("cargo test"));
+
+    // Known, but forgotten in the list.
+    let mut fake = Fake::new();
+    let list = fake.repo().join("crates/client/windows-libraries.sha256");
+    let text = std::fs::read_to_string(&list).unwrap();
+    let kept = text.lines().filter(|line| !line.contains("swresample"));
+    std::fs::write(&list, kept.collect::<Vec<_>>().join("\n")).unwrap();
+    stops(&mut fake, "avcodec-63.dll needs swresample-7.dll");
+
+    // Not in the package, and not in Windows.
+    let mut fake = Fake::new();
+    fake.client_dll = "avfilter-12.dll";
+    stops(&mut fake, "needs avfilter-12.dll");
+}
+
+#[test]
+fn a_release_from_before_the_client_is_not_called_wrong() {
+    let mut fake = Fake::new();
+    fake.release(Mode::Publish).unwrap();
+    let text = String::from_utf8(fake.assets["release-manifest.json"].clone()).unwrap();
+    let mut json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    json["packages"]
+        .as_object_mut()
+        .unwrap()
+        .remove(CLIENT_PACKAGE);
+    fake.publish_manifest(json.to_string().as_bytes());
+    fake.verify().unwrap();
+    assert!(fake.said.contains("before the client"));
 }

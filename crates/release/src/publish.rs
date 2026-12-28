@@ -1,20 +1,25 @@
 //! The `check` and `publish` commands.
 
-use crate::programs::{self, Private};
+use crate::programs::{self, Private, SYSTEM32_AND_OWN_FOLDER, SYSTEM32_ONLY};
 use crate::{Cmd, Output, World, keys};
+use crate::{client, notices};
 use minisign::{PublicKey, SecretKey};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use wr_connect_setup::package::{File, pack, unpack};
 use wr_connect_update::keys::PublicKeys;
+use wr_connect_update::layout::{CLIENT_FILE, STARTER_FILE};
 use wr_connect_update::manifest::{
-    HOST_PACKAGE, MANIFEST_FORMAT, Manifest, Package, sha256, verify_package, verify_with_test_keys,
+    CLIENT_PACKAGE, HOST_PACKAGE, MANIFEST_FORMAT, Manifest, Package, sha256, verify_package,
+    verify_with_test_keys,
 };
 use wr_connect_update::source::{
-    HOST_FILE, MANIFEST_FILE, MAX_MANIFEST_BYTES, MAX_PACKAGE_BYTES, MAX_SIGNATURE_BYTES,
-    SIGNATURE_FILE, UPDATE_REPO, latest_url, package_url, release_tag,
+    CLIENT_SETUP_FILE, HOST_FILE, MANIFEST_FILE, MAX_MANIFEST_BYTES, MAX_PACKAGE_BYTES,
+    MAX_SIGNATURE_BYTES, NOTICES_FILE, SIGNATURE_FILE, UPDATE_REPO, latest_url, package_url,
+    release_tag,
 };
 use wr_connect_update::{Outcome, PRODUCT, Version};
 
@@ -59,9 +64,23 @@ struct Ready {
     commit: String,
     manifest: Vec<u8>,
     signature: Vec<u8>,
-    package: Package,
-    /// Manifest, signature and host program, in that order.
-    files: [PathBuf; 3],
+    host: Package,
+    client: Package,
+    /// Every file of the release, with its size.
+    files: Vec<(PathBuf, u64)>,
+}
+
+/// What was built, before it is checked.
+struct Built {
+    proof: PathBuf,
+    keeper: PathBuf,
+    host: PathBuf,
+    /// The client's setup program.
+    setup: PathBuf,
+    /// What it installs, and the same packed.
+    files: Vec<File>,
+    package: Vec<u8>,
+    notices: Vec<u8>,
 }
 
 /// Why a public download did not pass.
@@ -177,6 +196,8 @@ impl<W: World> Run<'_, W> {
         self.tools()?;
         self.step("Checking the source: all committed, on main, same as GitHub");
         let commit = self.source()?;
+        // Here too, because the client is built only after the long tests.
+        client::libraries(&self.config.repo)?;
         self.step("Checking that this version is new");
         let released = self.version_is_new()?;
         self.new_commits(released)?;
@@ -193,25 +214,27 @@ impl<W: World> Run<'_, W> {
         }
         self.step("Formatting, lint and tests (this takes a while)");
         self.tests()?;
-        self.step("Building the proof, the keeper and the host");
-        let [proof, keeper, host] = self.build()?;
+        self.step("Building the proof, the keeper, the host and the client");
+        let built = self.build()?;
         self.step("Checking the built programs");
-        self.programs(&proof, &keeper, &host)?;
+        self.programs(&built)?;
+        self.client(&built)?;
         self.step(match mode {
             Mode::Check => "Writing the release manifest (not signed)",
             Mode::Publish => "Writing and signing the release manifest, then verifying it",
         });
-        let program = read(&host)?;
-        let package = Package {
-            file: HOST_FILE.into(),
-            size: program.len() as u64,
-            sha256: sha256(program.as_slice()).map_err(|e| format!("Could not hash: {e}."))?,
-        };
+        let (host_program, setup_program) = (read(&built.host)?, read(&built.setup)?);
+        let host = package(HOST_FILE, &host_program)?;
+        let client = package(CLIENT_SETUP_FILE, &setup_program)?;
         let manifest = Manifest {
             format: MANIFEST_FORMAT,
             product: PRODUCT.into(),
             version: config.version,
-            packages: [(HOST_PACKAGE.to_string(), package.clone())].into(),
+            packages: [
+                (HOST_PACKAGE.to_string(), host.clone()),
+                (CLIENT_PACKAGE.to_string(), client.clone()),
+            ]
+            .into(),
         }
         .to_bytes()?;
         if mode == Mode::Check {
@@ -223,23 +246,38 @@ impl<W: World> Run<'_, W> {
         let folder = config.repo.join("target/publish/release-files");
         fs::create_dir_all(&folder)
             .map_err(|e| format!("Could not create {}: {e}.", folder.display()))?;
-        let files = [MANIFEST_FILE, SIGNATURE_FILE, HOST_FILE].map(|name| folder.join(name));
-        for (file, bytes) in files.iter().zip([&manifest, &signature, &program]) {
-            write(file, bytes)?;
+        let mut files = Vec::new();
+        for (name, bytes) in [
+            (MANIFEST_FILE, &manifest),
+            (SIGNATURE_FILE, &signature),
+            (HOST_FILE, &host_program),
+            (CLIENT_SETUP_FILE, &setup_program),
+            (NOTICES_FILE, &built.notices),
+        ] {
+            let file = folder.join(name);
+            write(&file, bytes)?;
+            files.push((file, bytes.len() as u64));
         }
         // Verified as saved, by the code the keeper uses.
-        verify(
+        let saved = |name: &str| read(&folder.join(name));
+        let verified = verify(
             &config.keys,
             config.version,
-            &read(&files[0])?,
-            &read(&files[1])?,
-        )
-        .and_then(|_| verify_package(&package, read(&files[2])?.as_slice()))?;
+            &saved(MANIFEST_FILE)?,
+            &saved(SIGNATURE_FILE)?,
+        )?;
+        for (name, file) in [
+            (HOST_PACKAGE, HOST_FILE),
+            (CLIENT_PACKAGE, CLIENT_SETUP_FILE),
+        ] {
+            verify_package(verified.package(name)?, saved(file)?.as_slice())?;
+        }
         Ok(Some(Ready {
             commit,
             manifest,
             signature,
-            package,
+            host,
+            client,
             files,
         }))
     }
@@ -401,7 +439,7 @@ impl<W: World> Run<'_, W> {
     }
 
     /// A cargo command in the repo, with nothing from the environment that changes the build.
-    fn cargo(&mut self, args: &[&str], env: &[(&str, &str)]) -> Outcome<()> {
+    fn cargo(&mut self, args: &[&str], env: &[(&str, &str)], show: bool) -> Outcome<String> {
         let mut cmd = Cmd::new(self.config.cargo.clone(), args);
         // Any of these would replace or add to the flags in .cargo/config.toml, which link the
         // C runtime in.
@@ -413,16 +451,22 @@ impl<W: World> Run<'_, W> {
             "WR_CONNECT_RELEASE",
             "WR_CONNECT_KEEPER_EXE",
             "WR_CONNECT_PROOF_EXE",
+            "WR_CONNECT_CLIENT_PACKAGE",
+            // For the client's C code.
+            "CC",
+            "CFLAGS",
+            "CL",
+            "_CL_",
         ] {
             cmd.env.push((name.into(), None));
         }
         for (name, value) in env {
             cmd.env.push((name.to_string(), Some(value.to_string())));
         }
-        cmd.show = true;
+        cmd.show = show;
         // Cargo finds .cargo/config.toml from the folder it is started in.
         cmd.dir = Some(self.config.repo.clone());
-        self.run(cmd).map(|_| ())
+        self.run(cmd).map(|output| output.stdout)
     }
 
     fn tests(&mut self) -> Outcome<()> {
@@ -442,37 +486,39 @@ impl<W: World> Run<'_, W> {
             self.cargo(
                 &["fmt", "--manifest-path", manifest, "--all", "--check"],
                 &[],
+                true,
             )?;
             let mut clippy = vec!["clippy"];
             clippy.extend(common);
-            // Not --workspace: that adds the client, which needs libraries that this PC may not
-            // have, and is not part of a release yet. Test it by hand: cargo test -p wr-connect-client.
-            clippy.extend(["--all-targets", "--", "-D", "warnings"]);
-            self.cargo(&clippy, &[])?;
+            // The client is only part of this with --workspace.
+            clippy.extend(["--workspace", "--all-targets", "--", "-D", "warnings"]);
+            self.cargo(&clippy, &[], true)?;
             let mut test = vec!["test"];
             test.extend(common);
-            self.cargo(&test, &[])?;
+            test.push("--workspace");
+            self.cargo(&test, &[], true)?;
         }
         Ok(())
     }
 
-    /// Returns the proof, keeper and host programs.
-    fn build(&mut self) -> Outcome<[PathBuf; 3]> {
+    fn build(&mut self) -> Outcome<Built> {
         let repo = &self.config.repo;
         let manifest = repo.join("Cargo.toml").display().to_string();
         let proof_manifest = repo.join("proof/Cargo.toml").display().to_string();
         let target = repo.join("target/publish/build");
         let out = target.join(TARGET).join("release");
         let target = target.display().to_string();
-        let [proof, keeper, host] =
-            ["proof", "keeper", "host"].map(|name| out.join(format!("wr-connect-{name}.exe")));
+        let [proof, keeper, host, client, starter, setup] =
+            ["proof", "keeper", "host", "client", "starter", "setup"]
+                .map(|name| out.join(format!("wr-connect-{name}.exe")));
+        let packed = repo.join("target/publish/client.package");
         // Added to the flags in .cargo/config.toml, which `--config` does not replace.
         // /Brepro leaves build times out, so the same source gives the same program.
         let flags = format!(
             "target.{TARGET}.rustflags=[\"-C\", \"link-arg=/Brepro\", \"-C\", \
              \"link-arg=/PDBALTPATH:%_PDB%\"]"
         );
-        let build = |manifest: &str, package: &str| {
+        let build = |manifest: &str, package: &str, program: &str| {
             [
                 "build",
                 "--release",
@@ -481,6 +527,8 @@ impl<W: World> Run<'_, W> {
                 manifest,
                 "--package",
                 package,
+                "--bin",
+                program,
                 "--target",
                 TARGET,
                 "--target-dir",
@@ -501,19 +549,119 @@ impl<W: World> Run<'_, W> {
             ("WR_CONNECT_KEEPER_EXE", &*keeper.display().to_string()),
             ("WR_CONNECT_PROOF_EXE", &*proof.display().to_string()),
         ];
-        for (manifest, package, env) in [
-            (&proof_manifest, "wr-connect-proof", &embedded[..1]),
-            (&manifest, "wr-connect-keeper", &embedded[..1]),
-            (&manifest, "wr-connect-host", &embedded[..]),
+        for (manifest, package, program, env) in [
+            (
+                &proof_manifest,
+                "wr-connect-proof",
+                "wr-connect-proof",
+                &embedded[..1],
+            ),
+            (
+                &manifest,
+                "wr-connect-keeper",
+                "wr-connect-keeper",
+                &embedded[..1],
+            ),
+            (
+                &manifest,
+                "wr-connect-host",
+                "wr-connect-host",
+                &embedded[..],
+            ),
+            (
+                &manifest,
+                "wr-connect-client",
+                "wr-connect-client",
+                &embedded[..1],
+            ),
+            (
+                &manifest,
+                "wr-connect-setup",
+                "wr-connect-starter",
+                &embedded[..1],
+            ),
         ] {
-            let args = build(manifest, package);
+            let args = build(manifest, package, program);
             let args: Vec<_> = args.iter().map(String::as_str).collect();
-            self.cargo(&args, env)?;
+            self.cargo(&args, env, true)?;
         }
-        Ok([proof, keeper, host])
+
+        let libraries = client::libraries(&self.config.repo)?;
+        let notices = self.notices(&libraries)?.into_bytes();
+        let file = |name: &str, bytes| File {
+            name: name.into(),
+            bytes,
+        };
+        let mut files = vec![
+            file(STARTER_FILE, read(&starter)?),
+            file(CLIENT_FILE, read(&client)?),
+            file(NOTICES_FILE, notices.clone()),
+        ];
+        files.extend(client::dlls(libraries));
+        self.world
+            .say("Packing the client. This takes a minute or two.");
+        let package = pack(&files)?;
+        write(&packed, &package)?;
+        let args = build(&manifest, "wr-connect-setup", "wr-connect-setup");
+        let args: Vec<_> = args.iter().map(String::as_str).collect();
+        let packed = packed.display().to_string();
+        self.cargo(
+            &args,
+            &[release, ("WR_CONNECT_CLIENT_PACKAGE", &packed)],
+            true,
+        )?;
+        Ok(Built {
+            proof,
+            keeper,
+            host,
+            setup,
+            files,
+            package,
+            notices,
+        })
     }
 
-    fn programs(&mut self, proof: &Path, keeper: &Path, host: &Path) -> Outcome<()> {
+    /// The licences of everything by others that is in the programs.
+    fn notices(&mut self, libraries: &[File]) -> Outcome<String> {
+        let mut crates = Vec::new();
+        for (manifest, programs) in [
+            (
+                "Cargo.toml",
+                &[
+                    "wr-connect-client",
+                    "wr-connect-host",
+                    "wr-connect-keeper",
+                    "wr-connect-setup",
+                ][..],
+            ),
+            ("proof/Cargo.toml", &["wr-connect-proof"]),
+        ] {
+            let manifest = self.config.repo.join(manifest).display().to_string();
+            let metadata = self.cargo(
+                &[
+                    "metadata",
+                    "--format-version",
+                    "1",
+                    "--locked",
+                    "--filter-platform",
+                    TARGET,
+                    "--manifest-path",
+                    &manifest,
+                ],
+                &[],
+                false,
+            )?;
+            crates.extend(notices::crates(&metadata, programs)?);
+        }
+        let texts = [
+            ("FFmpeg", client::license(libraries, "ffmpeg/LICENSE.txt")?),
+            ("SDL3", client::license(libraries, "sdl3/LICENSE.txt")?),
+        ];
+        notices::notices(crates, &texts)
+    }
+
+    fn programs(&mut self, built: &Built) -> Outcome<()> {
+        let (proof, keeper, host) = (&built.proof, &built.keeper, &built.host);
         let config = self.config;
         let repo = config.repo.display().to_string();
         let private = Private {
@@ -523,7 +671,7 @@ impl<W: World> Run<'_, W> {
         let host_bytes = read(host)?;
         for (path, name) in [(proof, "proof"), (keeper, "keeper"), (host, "host")] {
             let bytes = read(path)?;
-            programs::check_program(&bytes, &private)
+            programs::check_program(&bytes, &private, SYSTEM32_ONLY)
                 .map_err(|why| format!("The built {name} {why}."))?;
             if name != "host" && !programs::contains(&host_bytes, &bytes) {
                 return Err(format!(
@@ -536,22 +684,82 @@ impl<W: World> Run<'_, W> {
         }
         // Neither word installs or changes anything.
         for (path, name, word) in [(host, "host", "status"), (keeper, "keeper", "version")] {
-            let output = self
-                .world
-                .run(&Cmd::new(path.display().to_string(), &[word]))?;
-            // A development build adds to the line, so it does not match either.
-            let expected = format!("{PRODUCT} {name} {}", config.version);
-            let said = format!("{}\n{}", output.stdout, output.stderr);
-            if !said
-                .lines()
-                .any(|line| line.trim_end().ends_with(&expected))
-            {
-                return Err(format!(
-                    "The built {name} does not report that it is \"{expected}\"."
-                ));
-            }
+            self.reports(path, name, word)?;
         }
         Ok(())
+    }
+
+    /// Runs a built program with a word that changes nothing, and checks what it says it is.
+    fn reports(&mut self, path: &Path, name: &str, word: &str) -> Outcome<()> {
+        let output = self
+            .world
+            .run(&Cmd::new(path.display().to_string(), &[word]))?;
+        // A development build adds to the line, so it does not match either.
+        let expected = format!("{PRODUCT} {name} {}", self.config.version);
+        let said = format!("{}\n{}", output.stdout, output.stderr);
+        if !said
+            .lines()
+            .any(|line| line.trim_end().ends_with(&expected))
+        {
+            return Err(format!(
+                "The built {name} does not report that it is \"{expected}\"."
+            ));
+        }
+        Ok(())
+    }
+
+    fn client(&mut self, built: &Built) -> Outcome<()> {
+        let config = self.config;
+        let repo = config.repo.display().to_string();
+        let private = Private {
+            folders: &[&config.user_folder, &config.cargo_home, &repo],
+            user_name: &config.user_name,
+        };
+        // Exactly this package is in the setup program, and it comes out as it went in.
+        let setup = read(&built.setup)?;
+        let at = programs::find(&setup, &built.package)
+            .ok_or("The built setup does not contain the client that was just built.")?;
+        if unpack(&built.package)? != built.files {
+            return Err("The packed client does not come out as it went in.".into());
+        }
+        // Compressed bytes say nothing, and could look like a short user name by chance.
+        let without = [&setup[..at], &setup[at + built.package.len()..]].concat();
+        programs::check_program(&without, &private, SYSTEM32_ONLY)
+            .map_err(|why| format!("The built setup {why}."))?;
+        for (file, name, flags) in [
+            (STARTER_FILE, "starter", SYSTEM32_ONLY),
+            (CLIENT_FILE, "client", SYSTEM32_AND_OWN_FOLDER),
+        ] {
+            let program = built.files.iter().find(|f| f.name == file);
+            let program = program.ok_or_else(|| format!("The package is without {file}."))?;
+            programs::check_program(&program.bytes, &private, flags)
+                .map_err(|why| format!("The built {name} {why}."))?;
+        }
+        // The user name may well be in somebody's licence.
+        let folders_only = Private {
+            user_name: "",
+            ..private
+        };
+        programs::find_private(&built.notices, &folders_only)
+            .map_err(|why| format!("The file with the licences {why}."))?;
+        client::check_complete(&built.files, &system32())?;
+        if setup.len() as u64 > MAX_PACKAGE_BYTES {
+            return Err("The client is larger than programs will download.".into());
+        }
+
+        // Started from the files that people get, with nothing else beside them.
+        let folder = config.repo.join("target/publish/client-files");
+        if folder.exists() {
+            fs::remove_dir_all(&folder)
+                .map_err(|e| format!("Could not empty {}: {e}.", folder.display()))?;
+        }
+        fs::create_dir_all(&folder)
+            .map_err(|e| format!("Could not create {}: {e}.", folder.display()))?;
+        for file in &built.files {
+            write(&folder.join(&file.name), &file.bytes)?;
+        }
+        self.reports(&folder.join(CLIENT_FILE), "client", "--help")?;
+        self.reports(&built.setup, "setup", "--check")
     }
 
     fn sign(
@@ -579,8 +787,13 @@ impl<W: World> Run<'_, W> {
             "About to publish {PRODUCT} {version} to github.com/{UPDATE_REPO}.\n\
              Source commit: {}\n\
              Host program: {} bytes, SHA-256 {}\n\
-             Installed hosts will download and run it, with full rights.",
-            ready.commit, ready.package.size, ready.package.sha256
+             Client: {} bytes, SHA-256 {}\n\
+             Installed hosts will download and run the host program, with full rights.",
+            ready.commit,
+            ready.host.size,
+            ready.host.sha256,
+            ready.client.size,
+            ready.client.sha256
         ));
         let answer = self
             .world
@@ -683,37 +896,25 @@ impl<W: World> Run<'_, W> {
     }
 
     fn draft(&mut self, tag: &str, ready: &Ready) -> Outcome<()> {
-        let files = ready
+        let files: Vec<String> = ready
             .files
-            .each_ref()
-            .map(|file| file.display().to_string());
+            .iter()
+            .map(|(file, _)| file.display().to_string())
+            .collect();
         let title = format!("{PRODUCT} {}", self.config.version);
-        self.gh(&[
-            "release",
-            "create",
-            tag,
-            &files[0],
-            &files[1],
-            &files[2],
-            "--draft",
-            "--verify-tag",
-            "--title",
-            &title,
-            "--notes",
-            "",
-        ])?;
+        let mut args = vec!["release", "create", tag];
+        args.extend(files.iter().map(String::as_str));
+        args.extend(["--draft", "--verify-tag", "--title", &title, "--notes", ""]);
+        self.gh(&args)?;
         let shown = self.gh(&["release", "view", tag, "--json", "assets"])?;
         let shown: serde_json::Value = serde_json::from_str(&shown)
             .map_err(|_| "Could not understand gh's description of the draft.")?;
         let assets = shown["assets"].as_array().cloned().unwrap_or_default();
-        for (name, size) in [
-            (MANIFEST_FILE, ready.manifest.len() as u64),
-            (SIGNATURE_FILE, ready.signature.len() as u64),
-            (HOST_FILE, ready.package.size),
-        ] {
+        for (file, size) in &ready.files {
+            let name = file.file_name().unwrap_or_default().to_string_lossy();
             if !assets
                 .iter()
-                .any(|asset| asset["name"] == name && asset["size"] == size)
+                .any(|asset| asset["name"] == *name && asset["size"] == *size)
             {
                 return Err(format!("The draft does not hold all of {name}."));
             }
@@ -825,10 +1026,25 @@ impl<W: World> Run<'_, W> {
                 "The manifest or signature on GitHub is not the one just uploaded.".into(),
             ));
         }
-        let package =
+        let manifest =
             verify(&config.keys, config.version, &manifest, &signature).map_err(Bad::Wrong)?;
-        let program = self.fetch(address(&package.file), HOST_FILE, MAX_PACKAGE_BYTES)?;
-        verify_package(&package, program.as_slice()).map_err(Bad::Wrong)
+        let mut check = |package: &Package, file| {
+            let program = self.fetch(address(&package.file), file, MAX_PACKAGE_BYTES)?;
+            verify_package(package, program.as_slice()).map_err(Bad::Wrong)
+        };
+        check(
+            manifest.package(HOST_PACKAGE).map_err(Bad::Wrong)?,
+            HOST_FILE,
+        )?;
+        match manifest.package(CLIENT_PACKAGE) {
+            Ok(client) => check(client, CLIENT_SETUP_FILE),
+            // Nothing is wrong with that. One just made has it, as its manifest was compared.
+            Err(_) => {
+                self.world
+                    .say("This release is from before the client was part of releases.");
+                Ok(())
+            }
+        }
     }
 
     /// Checks that programs looking for the latest release get this one. An older one here is
@@ -899,12 +1115,22 @@ impl<W: World> Run<'_, W> {
     }
 }
 
+fn system32() -> PathBuf {
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+    Path::new(&root).join("System32")
+}
+
 /// The curl that comes with Windows, not whichever is first on the path.
 fn curl() -> String {
-    match std::env::var("SystemRoot") {
-        Ok(root) => format!("{root}\\System32\\curl.exe"),
-        Err(_) => "curl".into(),
-    }
+    system32().join("curl.exe").display().to_string()
+}
+
+fn package(file: &str, program: &[u8]) -> Outcome<Package> {
+    Ok(Package {
+        file: file.into(),
+        size: program.len() as u64,
+        sha256: sha256(program).map_err(|e| format!("Could not hash: {e}."))?,
+    })
 }
 
 fn verify(
@@ -912,12 +1138,13 @@ fn verify(
     version: Version,
     manifest: &[u8],
     signature: &[u8],
-) -> Outcome<Package> {
+) -> Outcome<Manifest> {
     let manifest = verify_with_test_keys(manifest, signature, keys)?;
     if manifest.version != version {
         return Err(format!("The manifest is for version {}.", manifest.version));
     }
-    manifest.package(HOST_PACKAGE).cloned()
+    manifest.package(HOST_PACKAGE)?;
+    Ok(manifest)
 }
 
 fn is_update_repo(url: &str) -> bool {

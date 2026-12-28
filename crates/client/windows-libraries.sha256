@@ -1,0 +1,8 @@
+# What a release takes from third_party, with the SHA-256 of each file. Renew it with every change of a
+# version in fetch-libraries.ps1. The release command stops at any other file.
+5d63eaf7bf12296f446f312941913a77ca8b8d70e306a2fdeeddac1a44d9c901  ffmpeg/bin/avcodec-63.dll
+fba5a5e5ece08519a1b6709e91684752a42d360fcca48c0d32b232a65c7d6622  ffmpeg/bin/avutil-61.dll
+58e17294bf566bb83948688b8209432c0a6f1c6a79d11cf51c11f7b648872159  ffmpeg/bin/swresample-7.dll
+6cffcf8abea2d0368ac7685e1e9bdf02a4f8d02bc33f623801f5898de70c9aa1  sdl3/lib/x64/SDL3.dll
+da7eabb7bafdf7d3ae5e9f223aa5bdc1eece45ac569dc21b3b037520b4464768  ffmpeg/LICENSE.txt
+1c040b8271b37e5076359f8fd54240e371114112924d2df81ef87c7d6a1dfdfd  sdl3/LICENSE.txt

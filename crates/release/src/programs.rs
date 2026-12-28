@@ -10,15 +10,15 @@ pub struct Private<'a> {
 }
 
 /// Value of `DependentLoadFlags`: load DLLs from System32 only. Each program's build.rs sets it.
-const SYSTEM32_ONLY: u16 = 0x800;
+pub const SYSTEM32_ONLY: u16 = 0x800;
+/// The same, but also from the program's own folder: the client has its libraries there.
+pub const SYSTEM32_AND_OWN_FOLDER: u16 = 0xa00;
 
-/// Checks one program: no local paths or user name, no C runtime DLL, and DLLs only from
-/// System32. The reason completes the sentence "The program ...".
-pub fn check_program(program: &[u8], private: &Private) -> Outcome<()> {
+/// Checks one program: no local paths or user name, no C runtime DLL, and DLLs only from where
+/// `load_flags` says. The reason completes the sentence "The program ...".
+pub fn check_program(program: &[u8], private: &Private, load_flags: u16) -> Outcome<()> {
     find_private(program, private)?;
-    let pe = Pe::read(program).ok_or("is not a 64-bit Windows program")?;
-    let imports = pe.imports().ok_or("has a damaged list of DLLs")?;
-    for dll in imports {
+    for dll in imports(program)? {
         let lower = dll.to_ascii_lowercase();
         let runtime = ["vcruntime", "msvcp", "msvcr", "ucrtbase", "api-ms-win-crt"];
         if runtime.iter().any(|name| lower.starts_with(name)) {
@@ -27,14 +27,20 @@ pub fn check_program(program: &[u8], private: &Private) -> Outcome<()> {
             ));
         }
     }
-    if pe.dependent_load_flags() != Some(SYSTEM32_ONLY) {
+    if Pe::read(program).and_then(|pe| pe.dependent_load_flags()) != Some(load_flags) {
         return Err("does not have DEPENDENTLOADFLAG set, so a planted DLL could be loaded".into());
     }
     Ok(())
 }
 
+/// Names of the DLLs that a program or DLL needs.
+pub fn imports(program: &[u8]) -> Outcome<Vec<String>> {
+    let pe = Pe::read(program).ok_or("is not a 64-bit Windows program")?;
+    Ok(pe.imports().ok_or("has a damaged list of DLLs")?)
+}
+
 /// Looks for the names as plain and as UTF-16 text, ignoring the case of ASCII letters.
-fn find_private(program: &[u8], private: &Private) -> Outcome<()> {
+pub fn find_private(program: &[u8], private: &Private) -> Outcome<()> {
     let program = program.to_ascii_lowercase();
     for folder in private.folders {
         let folder = folder.to_lowercase();
@@ -67,11 +73,16 @@ fn find_private(program: &[u8], private: &Private) -> Outcome<()> {
 }
 
 pub fn contains(whole: &[u8], part: &[u8]) -> bool {
+    find(whole, part).is_some()
+}
+
+/// Where `part` starts.
+pub fn find(whole: &[u8], part: &[u8]) -> Option<usize> {
     match part.first() {
-        None => true,
+        None => Some(0),
         Some(first) => whole
             .windows(part.len())
-            .any(|window| window[0] == *first && window == part),
+            .position(|window| window[0] == *first && window == part),
     }
 }
 

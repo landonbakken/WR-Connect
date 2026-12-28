@@ -3,7 +3,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod client;
 pub mod keys;
+pub mod notices;
 pub mod programs;
 pub mod publish;
 mod world;
