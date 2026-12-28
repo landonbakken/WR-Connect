@@ -279,9 +279,11 @@ fn play_user(user: User, folder: &Path) {
     }
     user.push(shortcut);
     thread::sleep(Duration::from_millis(300));
-    for keycode in [Keycode::Down, Keycode::Down, Keycode::Down, Keycode::Return] {
-        user.press(keycode, none);
+    // To the last entry.
+    for _ in 0..4 {
+        user.press(Keycode::Down, none);
     }
+    user.press(Keycode::Return, none);
     stays_away(&mut events, 3);
     user.press(Keycode::Return, none);
     connected(&mut events);
