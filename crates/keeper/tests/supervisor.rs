@@ -5,8 +5,10 @@ mod common;
 
 use common::sim::{Host, Sim, busy, crashing, good, minutes, seconds};
 use common::{Server, TestInstall, program, state, version};
+use std::cell::Cell;
 use std::fs::{self, File};
 use std::os::windows::fs::OpenOptionsExt;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use wr_connect_update::contract::ToKeeper;
@@ -122,7 +124,7 @@ fn version_that_hangs_three_times_is_rolled_back() {
     .run_for(minutes(15));
     assert_eq!(
         story.starts(),
-        [(0, "1.1.0"), (119, "1.1.0"), (238, "1.1.0"), (354, "1.0.0")]
+        [(0, "1.1.0"), (119, "1.1.0"), (252, "1.1.0"), (368, "1.0.0")]
     );
     assert_eq!(install.saved().proven, Some(version("1.0.0")));
 }
@@ -148,17 +150,47 @@ fn host_that_reports_every_10_seconds_is_never_ended() {
 }
 
 #[test]
-fn two_quick_crashes_do_not_roll_back() {
-    // For example because of something that is not ready just after the PC starts.
+fn frozen_pc_does_not_end_a_healthy_host_but_a_hung_one_still_is() {
+    let install = TestInstall::new(&["1.0.0"]);
+    let healthy = Sim::new(&install, &publishing("1.0.0"), |_, _| good())
+        .freeze(seconds(200), minutes(1))
+        .run_for(minutes(10));
+    assert_eq!(healthy.starts(), [(0, "1.0.0")]);
+
+    let hung = |freezes: u64, how_long: u64| {
+        let mut sim = Sim::new(&install, &publishing("1.0.0"), |_, count| Host {
+            hangs: (count == 0).then_some(seconds(100)),
+            ..good()
+        });
+        for i in 0..freezes {
+            sim = sim.freeze(seconds(101 + i * (how_long + 1)), seconds(how_long));
+        }
+        sim.run_for(minutes(10)).times("end host")[0]
+    };
+    // Its last message came at 91 seconds. The minute, and the second before it, count as 5.
+    assert_eq!(hung(1, 60), 172);
+    // A loop that is only slow puts nothing off, and freezes again and again not for ever.
+    assert!((116..=120).contains(&hung(100, 4)));
+    // Silent for 9 seconds at 100, and then 5 more for each freeze: at 111, 122, 133 and 144.
+    assert_eq!(hung(100, 10), 144);
+}
+
+#[test]
+fn cause_that_passes_within_15_seconds_does_not_roll_back() {
+    // For example something that is not ready just after the PC starts.
     let install = TestInstall::new(&["1.0.0", "1.1.0"]);
     state("1.1.0", Some("1.0.0"), Some("1.1.0"))
         .save(&install)
         .unwrap();
-    let story = Sim::new(&install, &publishing("1.1.0"), |_, count| {
-        if count < 2 { crashing() } else { good() }
+    let passed = Rc::new(Cell::new(false));
+    let passes = passed.clone();
+    let story = Sim::new(&install, &publishing("1.1.0"), move |_, _| Host {
+        refuses_to_start: !passed.get(),
+        ..good()
     })
+    .at(seconds(15), move || passes.set(true))
     .run_for(minutes(10));
-    assert_eq!(story.starts(), [(0, "1.1.0"), (5, "1.1.0"), (10, "1.1.0")]);
+    assert_eq!(story.starts(), [(0, "1.1.0"), (3, "1.1.0"), (20, "1.1.0")]);
     let saved = install.saved();
     assert_eq!((saved.attempts, saved.rolled_back), (0, None));
 }
@@ -176,7 +208,7 @@ fn any_exit_counts_and_three_go_back_to_the_previous_version() {
     .run_for(minutes(40));
     assert_eq!(
         story.starts(),
-        [(0, "1.1.0"), (5, "1.1.0"), (10, "1.1.0"), (12, "1.0.0")]
+        [(0, "1.1.0"), (5, "1.1.0"), (24, "1.1.0"), (26, "1.0.0")]
     );
     assert!(story.logged("Switching to version 1.0.0. Version 1.1.0 failed: It ended by itself"));
     // 1.1.0 is still the latest release, and is not taken again.
@@ -197,7 +229,7 @@ fn a_host_that_cannot_be_started_is_a_failed_start() {
         ..good()
     })
     .run_for(minutes(1));
-    assert_eq!(story.starts().last(), Some(&(6, "1.0.0")));
+    assert_eq!(story.starts().last(), Some(&(20, "1.0.0")));
 }
 
 #[test]
@@ -603,8 +635,8 @@ fn locked_program_is_tried_for_two_minutes_and_then_counts_as_failed() {
     .at(seconds(1), move || *hold.lock().unwrap() = Some(lock(&exe)))
     .at(seconds(126), move || *release.lock().unwrap() = None)
     .run_for(seconds(160));
-    // Tried from 5 until 125 seconds, failed, waited 3 seconds.
-    assert_eq!(story.starts(), [(0, "1.0.0"), (128, "1.0.0")]);
+    // Tried from 5 until 125 seconds, failed, waited 17 seconds for the last try.
+    assert_eq!(story.starts(), [(0, "1.0.0"), (142, "1.0.0")]);
     assert_eq!(install.saved().attempts, 0);
 }
 

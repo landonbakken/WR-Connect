@@ -77,6 +77,10 @@ pub const BOTH_FAILED_WAIT: Duration = Duration::from_secs(10 * 60);
 /// Wait before starting a version again after it failed.
 pub const RESTART_WAIT: Duration = Duration::from_secs(3);
 
+/// The same before its last try. So three failures span at least 20 seconds, and something
+/// that soon passes, for example just after the PC starts, does not roll back a good version.
+pub const LAST_TRY_WAIT: Duration = Duration::from_secs(17);
+
 /// While another program has the file open, [`State::save`] tries this often, this far apart.
 const SAVE_TRIES: u32 = 20;
 const SAVE_RETRY_WAIT: Duration = Duration::from_millis(100);
@@ -345,7 +349,8 @@ impl State {
 
     /// Chooses the version to start and counts the attempt:
     /// - Fewer than [`crate::contract::MAX_FAILURES`] attempts: `current`, at once, or after
-    ///   [`RESTART_WAIT`] if `last_failure` is about it.
+    ///   [`RESTART_WAIT`] if `last_failure` is about it, or [`LAST_TRY_WAIT`] if the next failure
+    ///   is the last one allowed.
     /// - Otherwise, if there is a `previous`, and `rolled_back` is neither `current` nor
     ///   `previous`: roll back. Swap the two, record the version given up on in `rolled_back`,
     ///   start at once with `attempts` 1. The reason is `last_failure` if it is about that
@@ -375,7 +380,11 @@ impl State {
                 .as_ref()
                 .is_some_and(|f| f.version == failed)
             {
-                wait = RESTART_WAIT;
+                wait = if self.attempts < MAX_FAILURES {
+                    RESTART_WAIT
+                } else {
+                    LAST_TRY_WAIT
+                };
             }
         } else if let Some(previous) = self.previous
             && !self.gave_up_on(previous)

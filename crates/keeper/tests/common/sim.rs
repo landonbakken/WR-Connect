@@ -72,6 +72,8 @@ enum Item {
     /// The regular message of a host.
     Beat(u64),
     Do(Box<dyn FnOnce()>),
+    /// The whole PC freezes for this long, and the keeper runs first afterwards.
+    Freeze(Duration),
     Stop,
 }
 
@@ -128,6 +130,11 @@ impl Sim {
         self
     }
 
+    pub fn freeze(mut self, time: Duration, how_long: Duration) -> Self {
+        self.queue.push((self.now + time, Item::Freeze(how_long)));
+        self
+    }
+
     /// Runs the supervisor until the service is stopped after this long.
     pub fn run_for(mut self, time: Duration) -> Story {
         let begin = self.now;
@@ -176,6 +183,15 @@ impl World for Sim {
             self.now = self.now.max(time);
             match item {
                 Item::Do(action) => action(),
+                Item::Freeze(how_long) => {
+                    self.now += how_long;
+                    for (at, item) in &mut self.queue {
+                        if matches!(item, Item::Beat(_)) {
+                            *at = (*at).max(self.now + Duration::from_millis(1));
+                        }
+                    }
+                    return None;
+                }
                 Item::Stop => {
                     self.note("service stop".into());
                     self.stopping = true;

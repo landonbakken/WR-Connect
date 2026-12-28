@@ -28,6 +28,9 @@ const CHECK_LIMIT: Duration = Duration::from_secs(60 * 60);
 /// After this many failed installs of one version in a row, the next try, which downloads it all
 /// again, waits for the next regular check. A download with a wrong size or hash counts too.
 const INSTALL_TRIES: u32 = 3;
+/// The longest that the host counts as silent between two looks at it. If this program did not run
+/// for longer, for example because the whole PC froze, the host could not be heard either.
+const MOST_SILENCE: Duration = Duration::from_secs(5);
 /// At most this many events are handled before the clock is looked at again, so that a host that
 /// never stops talking cannot hold everything up.
 const MOST_EVENTS: usize = 1000;
@@ -106,6 +109,8 @@ pub struct Supervisor<W> {
     /// `None` until it is loaded, and while no version is usable.
     state: Option<State>,
     phase: Phase,
+    /// When everything was last looked at.
+    looked: Duration,
     /// True until the first host start.
     first: bool,
     /// Number of the latest host start. Events with another number are old.
@@ -140,6 +145,7 @@ impl<W: World> Supervisor<W> {
                 since: now,
                 at: now,
             },
+            looked: now,
             first: true,
             start: 0,
             checking: None,
@@ -198,6 +204,10 @@ impl<W: World> Supervisor<W> {
     /// Does what is due now. Returns true if there may be more to do at once.
     fn step(&mut self) -> bool {
         let now = self.world.now();
+        let away = now.saturating_sub(std::mem::replace(&mut self.looked, now));
+        if let Phase::Running(host) = &mut self.phase {
+            host.heard = now.min(host.heard + away.saturating_sub(MOST_SILENCE));
+        }
         if self.save_at.is_some_and(|at| now >= at) {
             self.save();
         }

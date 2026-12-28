@@ -5,7 +5,7 @@ mod common;
 use common::{TestInstall, state, version};
 use std::time::Duration;
 use wr_connect_update::contract::MAX_FAILURES;
-use wr_connect_update::state::{BOTH_FAILED_WAIT, NextStart, RESTART_WAIT, State};
+use wr_connect_update::state::{BOTH_FAILED_WAIT, LAST_TRY_WAIT, NextStart, RESTART_WAIT, State};
 
 const AT_ONCE: Duration = Duration::ZERO;
 
@@ -43,13 +43,19 @@ impl Keeper {
         assert_eq!(self.next_start(), expected);
     }
 
-    /// Starts `expected` without switching, and it crashes. Waits only if it crashed before.
+    /// Starts `expected` without switching, and it crashes. Waits only if it crashed before, and
+    /// longer before the last try.
     #[track_caller]
     fn crashes(&self, expected: &str, times: u32) {
         for _ in 0..times {
-            let last = self.state().last_failure;
+            let state = self.state();
+            let last = state.last_failure;
             let again = last.is_some_and(|failure| failure.version == version(expected));
-            let wait = if again { RESTART_WAIT } else { AT_ONCE };
+            let wait = match state.attempts {
+                _ if !again => AT_ONCE,
+                attempts if attempts + 1 == MAX_FAILURES => LAST_TRY_WAIT,
+                _ => RESTART_WAIT,
+            };
             self.starts(expected, wait, false);
             self.fail(expected);
         }

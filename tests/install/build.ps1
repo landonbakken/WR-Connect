@@ -45,6 +45,7 @@ $ShortTimes = @(
     ,@('crates\update\src\contract.rs', 'INSTALL_AGAIN: Duration = Duration::from_secs(15 * 60)', 'INSTALL_AGAIN: Duration = Duration::from_secs(15)')
     ,@('crates\update\src\state.rs', 'BOTH_FAILED_WAIT: Duration = Duration::from_secs(10 * 60)', 'BOTH_FAILED_WAIT: Duration = Duration::from_secs(20)')
     ,@('crates\update\src\state.rs', 'RESTART_WAIT: Duration = Duration::from_secs(3)', 'RESTART_WAIT: Duration = Duration::from_secs(2)')
+    ,@('crates\update\src\state.rs', 'LAST_TRY_WAIT: Duration = Duration::from_secs(17)', 'LAST_TRY_WAIT: Duration = Duration::from_secs(2)')
     ,@('crates\update\src\installed.rs', 'RETRY_FOR: Duration = Duration::from_secs(2 * 60)', 'RETRY_FOR: Duration = Duration::from_secs(15)')
     ,@('crates\update\src\installed.rs', 'RETRY_EVERY: Duration = Duration::from_secs(5)', 'RETRY_EVERY: Duration = Duration::from_secs(1)')
     ,@('crates\keeper\src\supervisor.rs', 'SAVE_AGAIN: Duration = Duration::from_secs(60)', 'SAVE_AGAIN: Duration = Duration::from_secs(5)')
