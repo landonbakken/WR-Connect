@@ -318,7 +318,7 @@ fn each_failure_has_plain_words() {
         thread::sleep(PAUSE);
     }
     menu.grant(Wish::Back, || true);
-    assert!(matches!(menu.screen, Screen::Host));
+    assert!(matches!(menu.screen, Screen::Invite));
     let end = Instant::now() + Duration::from_secs(3);
     while fs::remove_file(&place.program).is_err() {
         assert!(Instant::now() < end, "the program still runs");
@@ -428,8 +428,6 @@ impl User {
 
     /// From the first screen of a new user.
     fn paste_invite(&self) {
-        self.press(Keycode::Tab, Mod::LSHIFTMOD);
-        self.press(Keycode::Return, Mod::NOMOD);
         self.press(Keycode::V, Mod::LCTRLMOD);
         self.press(Keycode::Return, Mod::NOMOD);
     }

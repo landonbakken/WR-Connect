@@ -41,6 +41,8 @@ fn main() -> Result<(), String> {
 
         let mut first = Menu::new(Some(user.clone()));
         save("first-start", &mut first)?;
+        first.grant(Wish::ChangeHost, || true);
+        save("address", &mut first)?;
         first.address = "my-pc".into();
         first.key = key.to_text().replacen('0', "1", 1);
         first.grant(Wish::Connect, || true);

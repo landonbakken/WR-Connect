@@ -144,10 +144,22 @@ fn the_painter_draws(sdl: &Sdl) {
     }
 }
 
+/// The invite for a new user, the address beside a key file, and a saved host as before.
+fn the_first_screen_fits_what_is_saved() {
+    let folder = folder("menu-first");
+    let opens = || Menu::new(Some(folder.clone())).screen;
+    assert!(matches!(opens(), Screen::Invite));
+    save_key(&folder.join(KEY_FILE), &key()).unwrap();
+    assert!(matches!(opens(), Screen::Host));
+    fs::write(folder.join(SETTINGS_FILE), "host=my-pc").unwrap();
+    assert!(matches!(opens(), Screen::Ready));
+}
+
 /// The key in the wrong box, and with a mistake in the right one.
 fn no_error_repeats_a_key() {
     let folder = folder("menu-errors");
     let mut menu = Menu::new(Some(folder.clone()));
+    menu.grant(Wish::ChangeHost, || true);
     let typed = key().to_text();
     let mistake = typed.replacen("07", "08", 1);
     for (address, key) in [
@@ -441,6 +453,9 @@ fn an_update_goes_on_by_itself(sdl: &Sdl) {
     let address = host.address().to_string();
     // The key is typed and not saved, so it has to be typed again.
     let begin = updated(sdl, &folder, 2, |user| {
+        // Enter an address.
+        user.press(Keycode::Tab, Mod::LSHIFTMOD);
+        user.press(Keycode::Return, Mod::NOMOD);
         user.write(&address);
         user.press(Keycode::Tab, Mod::NOMOD);
         user.write(&key().to_text());
@@ -640,6 +655,7 @@ fn the_menu() {
     sdl3::hint::set("SDL_VIDEO_DRIVER", "dummy");
     sdl3::hint::set("SDL_AUDIO_DRIVER", "dummy");
     sdl3::hint::set("SDL_RENDER_DRIVER", "software");
+    the_first_screen_fits_what_is_saved();
     no_error_repeats_a_key();
     a_newer_host_and_a_test_build_have_plain_words();
     let sdl = sdl3::init().unwrap();
