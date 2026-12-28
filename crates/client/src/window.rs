@@ -640,6 +640,17 @@ impl Window {
         let _ = clipboard.set_clipboard_text(&text.replace('\0', ""));
     }
 
+    /// The same for a secret, which stays out of the clipboard's history and of other computers. False if
+    /// it is not there.
+    pub fn copy_secret(&self, text: &str) -> bool {
+        #[cfg(windows)]
+        if self.is_real() {
+            return wr_connect_clipboard::copy_secret(text);
+        }
+        let clipboard = self.canvas.window().subsystem().clipboard();
+        clipboard.set_clipboard_text(text).is_ok()
+    }
+
     /// Makes it a visible, normal window again, in the middle of the display it is on. What was typed
     /// or clicked while nobody handled the window's events is dropped.
     pub fn show(&mut self, title: &str, (width, height): (u32, u32)) {

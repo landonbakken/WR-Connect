@@ -6,6 +6,7 @@ use std::ffi::OsString;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
+use crate::invite::is_secret;
 use wr_connect_update::client::{ASK_KEY_WORD, CONNECT_WORD, UPDATED_WORD};
 
 /// The same as in the host's `config.rs`, which Linux clients cannot use.
@@ -101,14 +102,17 @@ pub fn parse(words: impl IntoIterator<Item = OsString>) -> Result<Command, Strin
             Some("--hardware-decoding") => hardware_decoding = true,
             Some("--key") => {
                 let file = words.next().ok_or("\"--key\" needs a file after it.")?;
-                if file.to_str().is_some_and(is_key) {
-                    return Err(NOT_THE_KEY.into());
+                match file.to_str() {
+                    Some(file) if is_key(file) => return Err(NOT_THE_KEY.into()),
+                    Some(file) if is_secret(file) => return Err(NOT_AN_INVITE_HERE.into()),
+                    _ => {}
                 }
                 key_file = Some(file.into());
             }
             Some(word) if !word.starts_with('-') && host.is_none() => {
                 host = Some(address(word).map_err(|why| match why {
                     BadAddress::IsKey => NOT_THE_KEY,
+                    BadAddress::IsSecret => NOT_AN_INVITE_HERE,
                     BadAddress::Wrong => NOT_AN_ADDRESS,
                 })?)
             }
@@ -138,6 +142,9 @@ pub fn parse(words: impl IntoIterator<Item = OsString>) -> Result<Command, Strin
 const NOT_THE_KEY: &str = "Do not type the host key here, where other programs can see it. Put it \
                            in a file, and give the file's name after \"--key\".";
 
+const NOT_AN_INVITE_HERE: &str = "Do not type an invite here, where other programs can see it. Start \
+                                  WR-Connect without any words, and paste it there.";
+
 /// Also true for a key with a mistake in it.
 fn is_key(word: &str) -> bool {
     let digits = word.chars().filter(char::is_ascii_hexdigit).count();
@@ -150,6 +157,8 @@ fn is_key(word: &str) -> bool {
 pub enum BadAddress {
     /// It is the host key, or was meant to be.
     IsKey,
+    /// It is an invite, or a key of Tailscale's.
+    IsSecret,
     Wrong,
 }
 
@@ -161,6 +170,9 @@ pub fn address(word: &str) -> Result<(String, u16), BadAddress> {
     // Looking it up would send it to other computers.
     if is_key(word) {
         return Err(BadAddress::IsKey);
+    }
+    if is_secret(word) {
+        return Err(BadAddress::IsSecret);
     }
     // An IPv6 address without a port has colons too.
     let bare = word.strip_prefix('[').and_then(|w| w.strip_suffix(']'));

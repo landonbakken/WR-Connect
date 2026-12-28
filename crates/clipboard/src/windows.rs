@@ -11,6 +11,8 @@ use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 use std::ptr::copy_nonoverlapping;
+use std::thread::sleep;
+use std::time::Duration;
 
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::DataExchange::{
@@ -50,6 +52,37 @@ const FILES: u32 = CF_HDROP.0 as u32;
 /// The name of our own mark.
 const OURS: PCWSTR = w!("WR-Connect");
 
+/// These keep what is with them out of the clipboard's history, of other computers, and of programs
+/// that look at everything, such as [`SystemClipboard`]. The last two need a zero.
+const EXCLUDE: PCWSTR = w!("ExcludeClipboardContentFromMonitorProcessing");
+const HISTORY: PCWSTR = w!("CanIncludeInClipboardHistory");
+const CLOUD: PCWSTR = w!("CanUploadToCloudClipboard");
+
+/// Puts a secret on the clipboard, or nothing if it cannot be marked as one. False if it is not there.
+/// It waits a moment for a program that uses the clipboard.
+pub fn copy_secret(text: &str) -> bool {
+    let Ok(owner) = Owner::new() else {
+        return false;
+    };
+    for _ in 0..10 {
+        let Ok(open) = Open::new(Some(owner.0)) else {
+            sleep(Duration::from_millis(30));
+            continue;
+        };
+        let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
+        // SAFETY: the clipboard is open, and the names are constants that end in zero.
+        let copied = unsafe { EmptyClipboard() }.and_then(|()| {
+            for name in [EXCLUDE, HISTORY, CLOUD] {
+                // SAFETY: the same.
+                open.write(unsafe { RegisterClipboardFormatW(name) }, &[0u32])?;
+            }
+            open.write(TEXT, &text)
+        });
+        return copied.is_ok();
+    }
+    false
+}
+
 /// The numbers of the formats that Windows knows by name.
 pub struct SystemClipboard {
     /// Our own mark.
@@ -79,14 +112,8 @@ impl SystemClipboard {
             ours: format(OURS),
             png: format(w!("PNG")),
             effect: format(CFSTR_PREFERREDDROPEFFECT),
-            private: [
-                format(w!("ExcludeClipboardContentFromMonitorProcessing")),
-                format(w!("Clipboard Viewer Ignore")),
-            ],
-            allowed: [
-                format(w!("CanIncludeInClipboardHistory")),
-                format(w!("CanUploadToCloudClipboard")),
-            ],
+            private: [format(EXCLUDE), format(w!("Clipboard Viewer Ignore"))],
+            allowed: [format(HISTORY), format(CLOUD)],
             ole: None,
             host: false,
         }

@@ -38,7 +38,8 @@ mod wire;
 mod worker;
 
 pub use client::{
-    Client, ClientEvent, ClientEvents, Clips, Connected, Ended, NotConnected, Sound, Video, connect,
+    Client, ClientEvent, ClientEvents, Clips, Connected, Ended, NotConnected, Sound, Video,
+    connect, connect_through,
 };
 pub use host::{Host, HostEvent, HostEvents};
 pub use rate::START_KBPS;

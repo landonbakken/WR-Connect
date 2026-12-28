@@ -14,23 +14,32 @@ path = "src/main.rs"
 # It has no tests of its own, and the linker settings in build.rs would not suit them.
 test = false
 
+[[test]]
+name = "guest"
+# A copy of it plays the guest's program, which must not run tests.
+harness = false
+
 [dependencies]
 # Exact, because its interface changes between small versions.
 sdl3 = "=0.24.0"
 # Without "persistence", so that nothing typed is ever saved.
 egui = { version = "0.38.1", default-features = false, features = ["default_fonts"] }
 serde_json.workspace = true
+sha2.workspace = true
 wr-connect-clipboard = { path = "../clipboard" }
 wr-connect-net = { path = "../net" }
 wr-connect-protocol = { path = "../protocol" }
 wr-connect-sound = { path = "../sound" }
 wr-connect-update.workspace = true
+# Wipes invites and keys. rustls uses it already.
+zeroize = "1.9.2"
 
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true
 # Its download code, and what an installed client needs to update itself.
 wr-connect-keeper = { path = "../keeper" }
 wr-connect-setup = { path = "../setup" }
+wr-connect-winproc.workspace = true
 
 [build-dependencies]
 cc = "1.16.0"

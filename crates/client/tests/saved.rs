@@ -20,6 +20,7 @@ fn settings_with_bad_lines() {
     assert_eq!(Settings::load(&file), Settings::default());
     let changed = Settings {
         host: Some("my-pc:1234".into()),
+        invited: true,
         quality: Quality::High,
         volume: 35,
         clipboard: false,

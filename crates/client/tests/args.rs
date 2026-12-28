@@ -77,6 +77,12 @@ fn wrong_words_are_never_repeated() {
     ];
     lists.extend([vec![key], vec!["pc", key], vec!["pc", "--key", key]]);
     lists.push(key.split(' ').collect());
+    let invite = "wrc1-0123abcd-made-up";
+    lists.extend([
+        vec![invite],
+        vec!["pc", invite],
+        vec!["pc", "--key", invite],
+    ]);
     for list in lists {
         let why = words(&list).unwrap_err();
         assert!(!why.contains("0123") && !why.contains("second-pc"), "{why}");

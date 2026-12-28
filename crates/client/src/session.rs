@@ -7,8 +7,9 @@
 //! | sound | waits for sound, which a thread of SDL takes and plays |
 //! | events | waits for the cursor, the host's statistics, what is copied and the end |
 //! | clipboard | shares what is copied, and ends soon after the connection |
-//! | Tailscale | for statistics only, asks now and then whether the connection is relayed |
+//! | Tailscale | for statistics only and not for a guest, asks now and then whether the connection is relayed |
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
@@ -22,6 +23,7 @@ use wr_connect_protocol::messages::InputQueue;
 use crate::clipboard::{self, Copies};
 use crate::cursor::CursorSender;
 use crate::decode::{Decoder, Fallback};
+use crate::guest::Guest;
 use crate::immersive::{MESSAGE_TIME, is_menu, is_toggle, message};
 use crate::input::Controls;
 use crate::session_menu::{Entry, Look, SessionMenu};
@@ -71,6 +73,8 @@ pub struct Options<'a> {
     /// Whether the mouse is locked in the window and only its motion is sent. The user can change
     /// it. Never with `view_only`.
     pub game_mouse: bool,
+    /// The way of a guest to the host, which knows whether it is relayed.
+    pub guest: Option<Arc<Guest>>,
     /// Something to tell the user when it starts.
     pub notice: Option<&'static str>,
 }
@@ -348,7 +352,11 @@ fn show(
             }
         }
     };
-    let watch = || tailscale::watch(client.address().ip());
+    let guest = options.guest.clone();
+    let watch = || match &guest {
+        Some(guest) => guest.routes(),
+        None => tailscale::watch(client.address().ip()),
+    };
     let mut routes = (options.stats.is_some() || options.overlay).then(watch);
     #[cfg(windows)]
     let _title_bar = TitleBar::watch(window);

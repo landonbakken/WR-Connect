@@ -65,7 +65,7 @@ use self::picture::{Bad, Picture, Raw};
 use self::saved::{Folder, Saved};
 
 #[cfg(windows)]
-pub use self::windows::{SystemClipboard, data_object, new_private_file};
+pub use self::windows::{SystemClipboard, copy_secret, data_object, new_private_file};
 
 /// How often to look whether something was copied. It is also the shortest time between two changes
 /// of the clipboard that the other computer can cause.
@@ -554,7 +554,7 @@ impl Exchange {
                     if !matches!(found, Found::Ours) {
                         self.changed_here(false);
                     }
-                    self.copied(found, tell);
+                    self.copied(without_secrets(found), tell);
                 }
                 Err(Busy) if self.may_try_again() => return,
                 Err(Busy) => {
@@ -933,6 +933,20 @@ impl Exchange {
         if !self.gone {
             self.received = hashes;
         }
+    }
+}
+
+/// An invite, or the Tailscale key that one is made of, stays on this computer, however it was copied.
+fn without_secrets(found: Found) -> Found {
+    let is_secret = |word: &str| {
+        let begins = ["wrc1-", "tskey-"]
+            .iter()
+            .any(|start| word.starts_with(start));
+        begins && word.len() > 20
+    };
+    match found {
+        Found::Text(text) if text.split_whitespace().any(is_secret) => Found::Nothing,
+        found => found,
     }
 }
 

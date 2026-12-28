@@ -9,6 +9,7 @@ use std::time::Duration;
 use sdl3::sys::surface::SDL_SavePNG;
 use wr_connect_client::attempt::Waiting;
 use wr_connect_client::connect::{NOT_FOUND, save_key};
+use wr_connect_client::guest::Why;
 use wr_connect_client::menu::{Menu, SIZE, Screen, TITLE, Wish};
 use wr_connect_client::picture::Picture;
 use wr_connect_client::session::{End, SESSION_SIZE};
@@ -79,10 +80,30 @@ fn main() -> Result<(), String> {
             ),
         ];
         for (name, why) in failures {
-            let wrong_key = name == "wrong-key";
-            menu.screen = Screen::Failed { why, wrong_key };
+            let fix = (name == "wrong-key").then_some(Wish::ChangeHost);
+            menu.screen = Screen::Failed { why, fix };
             save(name, &mut menu)?;
         }
+        menu.grant(Wish::NewInvite, || true);
+        save("new-invite", &mut menu)?;
+        menu.secret = "made up".into();
+        menu.grant(Wish::CopyInvite, || true);
+        save("new-invite-bad-key", &mut menu)?;
+        menu.copied(true);
+        save("invite-copied", &mut menu)?;
+        menu.grant(Wish::Invite, || true);
+        save("invite", &mut menu)?;
+        menu.secret = "wrc1-made-up".into();
+        menu.grant(Wish::Connect, || true);
+        save("invite-not-complete", &mut menu)?;
+        menu.screen = Screen::Replace;
+        save("invite-replaces", &mut menu)?;
+        let (why, fix) = (Why::Key.to_string(), Some(Wish::Invite));
+        menu.screen = Screen::Failed { why, fix };
+        save("invite-used", &mut menu)?;
+        fs::write(user.join("client.txt"), "host=100.64.0.1\ninvited=on")
+            .map_err(|e| e.to_string())?;
+        save("ready-guest", &mut Menu::new(Some(user.clone())))?;
         let name = format!("session-menu-{}.png", scale * 100.0);
         session_menu(&mut window, scale, &to.join(name))?;
     }

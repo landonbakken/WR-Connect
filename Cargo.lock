@@ -1834,6 +1834,7 @@ dependencies = [
  "egui",
  "sdl3",
  "serde_json",
+ "sha2",
  "windows",
  "wr-connect-clipboard",
  "wr-connect-keeper",
@@ -1842,6 +1843,8 @@ dependencies = [
  "wr-connect-setup",
  "wr-connect-sound",
  "wr-connect-update",
+ "wr-connect-winproc",
+ "zeroize",
 ]
 
 [[package]]

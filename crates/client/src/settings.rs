@@ -43,6 +43,8 @@ impl Quality {
 pub struct Settings {
     /// As typed, and good for [`args::address`]. Only the window saves it.
     pub host: Option<String>,
+    /// The host came with an invite, so [`crate::guest`] leads there.
+    pub invited: bool,
     pub quality: Quality,
     /// In percent.
     pub volume: u8,
@@ -56,6 +58,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             host: None,
+            invited: false,
             quality: Quality::Balanced,
             volume: 100,
             clipboard: true,
@@ -85,6 +88,7 @@ impl Settings {
         };
         match name {
             "host" if args::address(value).is_ok() => self.host = Some(value.into()),
+            "invited" => self.invited = on.unwrap_or(self.invited),
             "quality" => {
                 let named = |quality: &Quality| quality.name().eq_ignore_ascii_case(value);
                 self.quality = Quality::ALL.into_iter().find(named).unwrap_or(self.quality);
@@ -110,8 +114,9 @@ impl Settings {
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let on = |on| if on { "on" } else { "off" };
         let host = self.host.as_ref();
+        let invited = if self.invited { "invited=on\n" } else { "" };
         let text = format!(
-            "{}quality={}\nvolume={}\nclipboard={}\nimmersive={}\n",
+            "{}{invited}quality={}\nvolume={}\nclipboard={}\nimmersive={}\n",
             host.map_or(String::new(), |host| format!("host={host}\n")),
             self.quality.name().to_ascii_lowercase(),
             self.volume,

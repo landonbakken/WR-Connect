@@ -1,15 +1,18 @@
 //! What the window shows while there is no session: where to connect to, how that goes, and the
 //! settings.
 //!
-//! The host and its key are saved only once the host has accepted the key.
+//! The host and its key are saved only once the host has accepted the key, or once an invite has
+//! worked: it works only once.
 //!
 //! After a lost connection the window stays as it is, with the last picture dimmed, until there is
 //! a connection again or the user cancels.
 
 use std::ffi::OsString;
 use std::mem;
+use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -23,10 +26,13 @@ use wr_connect_net::{Connected, NotConnected};
 use wr_connect_protocol::handshake::{HostKey, Request};
 use wr_connect_update::Version;
 use wr_connect_update::client::{ASK_KEY_WORD, CONNECT_WORD, UPDATED_WORD};
+use zeroize::{Zeroize, Zeroizing};
 
-use crate::args::{self, BadAddress, Begin, NOT_AN_ADDRESS};
-use crate::attempt::{Attempt, GIVE_UP, Newest, Trouble, Waiting, too_old};
-use crate::connect::{KEY_FILE, read_key, save_key};
+use crate::args::{self, BadAddress, Begin, DEFAULT_PORT, NOT_AN_ADDRESS};
+use crate::attempt::{Attempt, GIVE_UP, Newest, Trouble, Waiting, Way, too_old};
+use crate::connect::{KEY_FILE, NOT_FOUND, find, read_key, save_key};
+use crate::guest::{Guest, PROGRAM};
+use crate::invite::{self, AuthKey, Invite, is_invite, is_tailscale};
 use crate::session::{self, End, Options, SESSION_SIZE, closes};
 use crate::settings::{Quality, SETTINGS_FILE, Settings};
 use crate::ui::Ui;
@@ -48,9 +54,19 @@ const LOOK: Duration = Duration::from_millis(50);
 /// What egui knows the boxes by.
 const ADDRESS_BOX: &str = "address";
 const KEY_BOX: &str = "key";
+const SECRET_BOX: &str = "secret";
+
+/// Where the owner makes a key for a guest.
+const KEYS_PAGE: &str = "https://login.tailscale.com/admin/settings/keys";
+/// The longest that the window waits for the address of the host. Looking begins well before.
+const LOOK_UP: Duration = Duration::from_secs(3);
 
 const IS_THE_KEY: &str = "That is the host key. Here goes only the host's name or IP address.";
 const NOT_SAVED: &str = "The host or its key could not be saved on this computer.";
+
+const NOT_TAILSCALE: &str = "A guest needs the host's Tailscale address, which begins with 100. \
+                             Enter that one under Change host first.";
+const NOT_COPIED: &str = "Another program is using the clipboard. Try again.";
 
 const TYPE_AGAIN: &str = "WR-Connect started again. Type the host key once more.";
 
@@ -66,13 +82,21 @@ pub enum Screen {
     Connecting,
     /// Over the last picture of a lost connection.
     Reconnecting,
-    /// `wrong_key` if another key could help.
+    /// `fix` is where to go if trying again may not be enough.
     Failed {
         why: String,
-        wrong_key: bool,
+        fix: Option<Wish>,
     },
     InUse,
     Settings,
+    /// The box for an invite.
+    Invite,
+    /// Whether the invite may replace what is saved.
+    Replace,
+    /// For the owner, to make one.
+    NewInvite,
+    /// It is on the clipboard.
+    Copied,
 }
 
 /// What the user asked for on a screen.
@@ -87,6 +111,12 @@ pub enum Wish {
     Back,
     ChangeHost,
     Settings,
+    /// To the box for an invite.
+    Invite,
+    /// To make one.
+    NewInvite,
+    OpenKeysPage,
+    CopyInvite,
 }
 
 /// Where to connect to.
@@ -97,7 +127,14 @@ struct Target {
     key: Arc<HostKey>,
     /// The key was typed, and the host has not accepted it yet.
     new_key: bool,
+    /// The host is one that a guest was invited to.
+    invited: bool,
+    /// From an invite that was not used yet.
+    auth: Option<Arc<AuthKey>>,
 }
+
+/// The host's address for an invite, or why there is none.
+type HostAddress = Result<(Ipv4Addr, u16), &'static str>;
 
 pub struct Menu {
     /// `None` if this user has none. Then nothing is remembered.
@@ -110,6 +147,17 @@ pub struct Menu {
     /// The two boxes. The key's is emptied once the host has accepted it.
     pub address: String,
     pub key: String,
+    /// The box for an invite, or for what the owner makes one from. It is wiped on every other screen.
+    pub secret: String,
+    /// The program that takes a guest to the host.
+    pub guest_program: PathBuf,
+    /// The way to an invited host, from connecting until the user is done with it.
+    guest: Option<Arc<Guest>>,
+    /// The newest one, which may still be ending.
+    last_guest: Weak<Guest>,
+    host_address: Option<Receiver<HostAddress>>,
+    /// For the clipboard.
+    made: Option<Zeroizing<String>>,
     /// What is wrong on this screen.
     note: Option<String>,
     target: Option<Target>,
@@ -122,7 +170,9 @@ pub struct Menu {
     pub newest: Option<Newest>,
     /// Why this client was not updated just before connecting, for when the host is newer.
     not_updated: Option<String>,
-    /// The host of a lost connection is back with this newer version.
+    /// It did not even look, because the invite would have to be pasted again.
+    not_looked: bool,
+    /// The host has this newer version, and this client did not just look for an update.
     newer: Option<Version>,
     /// The words that start this client again, if it was started to connect. Then the menu only
     /// shows what concerns that connection.
@@ -148,6 +198,14 @@ impl Menu {
             screen: Screen::Host,
             changing: false,
             key: String::new(),
+            secret: String::new(),
+            guest_program: std::env::current_exe()
+                .map(|exe| exe.with_file_name(PROGRAM))
+                .unwrap_or_default(),
+            guest: None,
+            last_guest: Weak::new(),
+            host_address: None,
+            made: None,
             note: None,
             target: None,
             attempt: None,
@@ -155,6 +213,7 @@ impl Menu {
             host_failed: false,
             newest: None,
             not_updated: None,
+            not_looked: false,
             newer: None,
             command_line: None,
             thread: None,
@@ -188,6 +247,8 @@ impl Menu {
             address: (host, port),
             key,
             new_key: false,
+            invited: false,
+            auth: None,
         });
         menu
     }
@@ -202,12 +263,19 @@ impl Menu {
     }
 
     fn go(&mut self, screen: Screen) {
+        if !self.secret.is_empty() && !matches!(screen, Screen::Replace) {
+            self.secret.zeroize();
+            self.forget = true;
+        }
         self.screen = screen;
         self.note = None;
         self.entered = true;
     }
 
     fn go_home(&mut self) {
+        self.keep_joined();
+        // It ends once connecting has stopped too, so that the host still hears of that.
+        self.guest = None;
         self.key_is_saved = self.file(KEY_FILE).is_some_and(|file| file.exists());
         self.go(match self.is_ready() && !self.changing {
             true => Screen::Ready,
@@ -237,16 +305,35 @@ impl Menu {
             Wish::TakeOver => self.connect(Request::TakeOver, false, wake),
             Wish::ChangeHost => {
                 self.changing = true;
-                self.key.clear();
+                self.key.zeroize();
                 self.forget = true;
                 self.go_home();
             }
             Wish::Settings => self.go(Screen::Settings),
+            Wish::Invite => self.go(Screen::Invite),
+            Wish::NewInvite => {
+                self.look_up();
+                self.go(Screen::NewInvite);
+            }
+            Wish::OpenKeysPage => {
+                if let Err(why) = sdl3::url::open_url(KEYS_PAGE) {
+                    self.note = Some(format!("Open {KEYS_PAGE} in your browser. {why}"));
+                }
+            }
+            Wish::CopyInvite => match self.make_invite() {
+                Ok(text) => self.made = Some(text),
+                Err(why) => {
+                    // The next try needs it again.
+                    self.look_up();
+                    self.note = Some(why);
+                    self.entered = true;
+                }
+            },
             Wish::Back => {
                 self.attempt = None;
                 if matches!(self.screen, Screen::Host) {
                     self.changing = false;
-                    self.key.clear();
+                    self.key.zeroize();
                     self.forget = true;
                     self.address = self.settings.host.clone().unwrap_or_default();
                 }
@@ -257,16 +344,127 @@ impl Menu {
 
     /// Takes what is saved or typed as the target. If it cannot be used, the screen says why.
     fn aim(&mut self) -> bool {
-        match self.typed() {
-            Ok(target) => {
+        // An invite in the box for the address is as good.
+        if matches!(self.screen, Screen::Host) && is_invite(&self.address) {
+            let text = mem::take(&mut self.address);
+            self.address = self.settings.host.clone().unwrap_or_default();
+            self.forget = true;
+            self.go(Screen::Invite);
+            self.secret = text;
+        }
+        let target = match self.screen {
+            Screen::Invite | Screen::Replace => self.read_invite(),
+            _ => self.typed().map(Some),
+        };
+        match target {
+            Ok(Some(target)) => {
+                // The one of the last target may lead somewhere else, or have a used key.
+                self.guest = None;
                 self.target = Some(target);
                 true
+            }
+            Ok(None) => {
+                self.go(Screen::Replace);
+                false
             }
             Err(why) => {
                 self.note = Some(why);
                 self.entered = true;
                 false
             }
+        }
+    }
+
+    /// Where the pasted invite leads. `None` if the user has to be asked first, because it replaces
+    /// what is saved.
+    fn read_invite(&mut self) -> Result<Option<Target>, String> {
+        let invite: Invite = self.secret.parse()?;
+        let key_file = self.file(KEY_FILE).ok_or(NOT_SAVED)?;
+        let (ip, port) = invite.address();
+        let host = match port {
+            DEFAULT_PORT => ip.to_string(),
+            _ => SocketAddrV4::new(ip, port).to_string(),
+        };
+        let other_host = |saved: &String| *saved != host;
+        let same_key =
+            || read_key(&key_file).is_ok_and(|key| key.to_text() == invite.key.to_text());
+        let replaces =
+            self.settings.host.as_ref().is_some_and(other_host) || self.key_is_saved && !same_key();
+        if replaces && !matches!(self.screen, Screen::Replace) {
+            return Ok(None);
+        }
+        Ok(Some(Target {
+            host,
+            address: (ip.to_string(), port),
+            key: Arc::new(invite.key),
+            new_key: true,
+            invited: true,
+            auth: Some(Arc::new(invite.auth)),
+        }))
+    }
+
+    /// Whether the target's invite was not used yet.
+    fn has_invite(&self) -> bool {
+        let target = self.target.as_ref();
+        target.is_some_and(|target| target.auth.is_some())
+    }
+
+    /// An invite works once, so what was in it is saved as soon as it has worked.
+    fn keep_joined(&mut self) {
+        if self.has_invite()
+            && self.guest.as_ref().is_some_and(|guest| guest.joined())
+            && let Err(why) = self.remember()
+        {
+            eprintln!("{why}");
+        }
+    }
+
+    /// Begins to look for the address of the saved host, for an invite.
+    fn look_up(&mut self) {
+        let host = self.settings.host.as_deref();
+        let Some((host, port)) = host.and_then(|host| args::address(host).ok()) else {
+            return;
+        };
+        let (tell, told) = mpsc::channel();
+        self.host_address = Some(told);
+        thread::spawn(move || {
+            let found = find(&host, port);
+            let ip = found.iter().find_map(|address| match address.ip() {
+                IpAddr::V4(ip) if is_tailscale(ip) => Some(ip),
+                _ => None,
+            });
+            let why = if found.is_empty() {
+                NOT_FOUND
+            } else {
+                NOT_TAILSCALE
+            };
+            // An error means that nobody waits for it any more.
+            let _ = tell.send(ip.map(|ip| (ip, port)).ok_or(why));
+        });
+    }
+
+    fn make_invite(&mut self) -> Result<Zeroizing<String>, String> {
+        let auth = self.secret.parse()?;
+        let key = read_key(&self.file(KEY_FILE).ok_or(NOT_SAVED)?)?;
+        let address = self.host_address.take();
+        let address = address.and_then(|told| told.recv_timeout(LOOK_UP).ok());
+        let (ip, port) = address.unwrap_or(Err(NOT_FOUND))?;
+        let invite = Invite::new(ip, port, key, auth).ok_or(NOT_TAILSCALE)?;
+        Ok(invite.to_text())
+    }
+
+    /// The invite that was just made. Say with [`Self::copied`] whether it is on the clipboard.
+    pub fn made_invite(&mut self) -> Option<Zeroizing<String>> {
+        self.made.take()
+    }
+
+    pub fn copied(&mut self, is_there: bool) {
+        if is_there {
+            self.go(Screen::Copied);
+        } else {
+            self.look_up();
+            self.note = Some(NOT_COPIED.into());
+            self.entered = true;
         }
     }
 
@@ -312,6 +510,11 @@ impl Menu {
                 self.forget = true;
                 return Err(IS_THE_KEY.into());
             }
+            Err(BadAddress::IsSecret) => {
+                self.address.clear();
+                self.forget = true;
+                return Err(NOT_AN_ADDRESS.into());
+            }
             Err(BadAddress::Wrong) => return Err(NOT_AN_ADDRESS.into()),
         };
         let new_key = !ready && !self.key.trim().is_empty();
@@ -325,10 +528,12 @@ impl Menu {
             _ => self.key.parse()?,
         };
         Ok(Target {
+            invited: self.settings.invited && self.settings.host.as_ref() == Some(&host),
             host,
             address,
             key: Arc::new(key),
             new_key,
+            auth: None,
         })
     }
 
@@ -342,12 +547,26 @@ impl Menu {
         let Some(target) = &self.target else {
             return self.go_home();
         };
-        let (address, key) = (target.address.clone(), target.key.clone());
+        let key = target.key.clone();
+        let (host, port) = &target.address;
+        let ip = host.parse().ok().filter(|ip| is_tailscale(*ip));
+        let way = match (ip, &self.folder) {
+            (Some(ip), Some(folder)) if target.invited => {
+                let guest = self.guest.get_or_insert_with(|| {
+                    let (program, auth) = (self.guest_program.clone(), target.auth.clone());
+                    let host = SocketAddrV4::new(ip, *port);
+                    Arc::new(Guest::new(program, folder, host, auth))
+                });
+                self.last_guest = Arc::downgrade(guest);
+                Way::Guest(guest.clone())
+            }
+            _ => Way::Address(host.clone(), *port),
+        };
         // Dropping the last one also cancels it, if it still runs.
         self.attempt = None;
         let before = self.thread.take();
         let newest = self.newest;
-        let (attempt, thread) = Attempt::start(address, key, first, newest, lost, before, wake);
+        let (attempt, thread) = Attempt::start(way, key, first, newest, lost, before, wake);
         self.attempt = Some(attempt);
         self.thread = Some(thread);
         self.waiting = None;
@@ -356,6 +575,14 @@ impl Menu {
             true => Screen::Reconnecting,
             false => Screen::Connecting,
         });
+    }
+
+    /// Before an update, which cannot replace the guest's program while that runs.
+    fn end_guest(&mut self) {
+        if let Some(guest) = self.last_guest.upgrade() {
+            self.hang_up();
+            guest.end();
+        }
     }
 
     /// The program ends. A connection that is just being made is closed, or the host would think for a
@@ -371,10 +598,13 @@ impl Menu {
         {
             thread::sleep(Duration::from_millis(10));
         }
+        self.keep_joined();
+        self.guest = None;
     }
 
     /// The connection, once there is one. If there is none, the screen says why.
     pub fn connected(&mut self) -> Option<Connected> {
+        self.keep_joined();
         let attempt = self.attempt.as_ref()?;
         let Some(result) = attempt.result(Duration::ZERO) else {
             let waiting = attempt.waiting();
@@ -384,7 +614,7 @@ impl Menu {
             return None;
         };
         self.attempt = None;
-        let (why, wrong_key) = match result {
+        let (why, fix) = match result {
             Ok(connected) => return Some(connected),
             Err(Trouble::NotConnected(NotConnected::InUse)) => {
                 self.go(Screen::InUse);
@@ -394,37 +624,52 @@ impl Menu {
             Err(Trouble::Cancelled) => return None,
             Err(Trouble::HostUpdate { why, gave_up }) => {
                 self.host_failed = gave_up;
-                (why, false)
+                (why, None)
+            }
+            Err(Trouble::Guest(why)) => {
+                let fix = why.needs_invite() || self.has_invite();
+                (why.to_string(), fix.then_some(Wish::Invite))
             }
             Err(Trouble::NotConnected(NotConnected::OtherVersion { host, answer })) => {
-                if answer.is_none() && matches!(self.screen, Screen::Reconnecting) {
+                let not_looked = mem::take(&mut self.not_looked);
+                let reconnecting = matches!(self.screen, Screen::Reconnecting);
+                if answer.is_none() && (reconnecting || not_looked) {
                     self.newer = Some(host);
                 }
-                (too_old(host, self.not_updated.as_deref()), false)
+                (too_old(host, self.not_updated.as_deref()), None)
             }
             Err(Trouble::NotConnected(why)) => {
+                let invited = self.target.as_ref().is_some_and(|target| target.invited);
+                let fix = match invited {
+                    true => Wish::Invite,
+                    false => Wish::ChangeHost,
+                };
                 let wrong_key = matches!(why, NotConnected::Refused(_));
-                (why.to_string(), wrong_key)
+                (why.to_string(), wrong_key.then_some(fix))
             }
         };
-        self.go(Screen::Failed { why, wrong_key });
+        self.go(Screen::Failed { why, fix });
         None
     }
 
-    /// The host has accepted the key.
+    /// The host has accepted the key, or the invite has worked.
     fn remember(&mut self) -> Result<(), String> {
-        self.key.clear();
+        self.key.zeroize();
         self.changing = false;
         let (Some(folder), Some(target)) = (&self.folder, &mut self.target) else {
             return Ok(());
         };
         self.address.clone_from(&target.host);
+        target.auth = None;
         if target.new_key {
             save_key(&folder.join(KEY_FILE), &target.key)?;
             target.new_key = false;
         }
-        if self.settings.host.as_ref() != Some(&target.host) {
+        if self.settings.host.as_ref() != Some(&target.host)
+            || self.settings.invited != target.invited
+        {
             self.settings.host = Some(target.host.clone());
+            self.settings.invited = target.invited;
             self.settings.save(&folder.join(SETTINGS_FILE))?;
         }
         Ok(())
@@ -435,7 +680,7 @@ impl Menu {
         style(ui);
         if mem::take(&mut self.forget) {
             ui.data_mut(|data| {
-                for id in [ADDRESS_BOX, KEY_BOX] {
+                for id in [ADDRESS_BOX, KEY_BOX, SECRET_BOX] {
                     data.remove::<TextEditState>(Id::unique(id));
                 }
             });
@@ -453,9 +698,13 @@ impl Menu {
                     Screen::Connecting => self.connecting(ui),
                     // Drawn above.
                     Screen::Reconnecting => None,
-                    Screen::Failed { why, wrong_key } => failed(ui, why, *wrong_key, self.entered),
+                    Screen::Failed { why, fix } => failed(ui, why, *fix, self.entered),
                     Screen::InUse => in_use(ui),
                     Screen::Settings => self.change_settings(ui),
+                    Screen::Invite => self.paste_invite(ui),
+                    Screen::Replace => replace(ui),
+                    Screen::NewInvite => self.new_invite(ui),
+                    Screen::Copied => copied(ui, self.entered),
                 };
             });
         });
@@ -476,12 +725,75 @@ impl Menu {
             problem(ui, self.note.as_deref());
         });
         ui.add_space(30.0);
-        pair(ui, |ui| {
+        let may_invite = !self.settings.invited;
+        row(ui, if may_invite { 372.0 } else { 230.0 }, |ui| {
             if ui.button("Settings").clicked() {
                 wish = Some(Wish::Settings);
             }
             if ui.button("Change host").clicked() {
                 wish = Some(Wish::ChangeHost);
+            }
+            if may_invite && ui.button("Invite someone").clicked() {
+                wish = Some(Wish::NewInvite);
+            }
+        });
+        wish
+    }
+
+    fn paste_invite(&mut self, ui: &mut egui::Ui) -> Option<Wish> {
+        heading(ui, "Connect with an invite");
+        let mut entered = false;
+        let shown = hidden_box(ui, &mut self.secret, "Invite", SECRET_BOX, &mut entered);
+        if self.entered {
+            shown.request_focus();
+        }
+        self.finish_boxes(ui, "Connect", Wish::Connect, entered, true)
+    }
+
+    fn new_invite(&mut self, ui: &mut egui::Ui) -> Option<Wish> {
+        heading(ui, "Invite someone");
+        let mut wish = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label("1. Open");
+            if ui.link("Tailscale's Keys page").clicked() {
+                wish = Some(Wish::OpenKeysPage);
+            }
+            ui.label("and choose Generate auth key.");
+        });
+        ui.label(
+            "2. Set Expiration to 1 day and add the tag tag:wr-guest. Leave Reusable and Ephemeral \
+             off.",
+        );
+        let mut entered = false;
+        let label = "3. Generate the key and paste it here:";
+        let shown = hidden_box(ui, &mut self.secret, label, SECRET_BOX, &mut entered);
+        if self.entered {
+            shown.request_focus();
+        }
+        let done = self.finish_boxes(ui, "Copy invite", Wish::CopyInvite, entered, true);
+        wish.or(done)
+    }
+
+    /// What is below the boxes of a screen.
+    fn finish_boxes(
+        &self,
+        ui: &mut egui::Ui,
+        text: &str,
+        main: Wish,
+        entered: bool,
+        back: bool,
+    ) -> Option<Wish> {
+        let mut wish = None;
+        ui.add_space(14.0);
+        ui.vertical_centered(|ui| {
+            if main_button(ui, text, false) || entered {
+                wish = Some(main);
+            }
+            ui.add_space(6.0);
+            problem(ui, self.note.as_deref());
+            if back && (ui.button("Back").clicked() || escape(ui)) {
+                wish = Some(Wish::Back);
             }
         });
         wish
@@ -490,37 +802,21 @@ impl Menu {
     fn boxes(&mut self, ui: &mut egui::Ui) -> Option<Wish> {
         // A hand-made key file is enough for the first start.
         let asks_key = self.changing || !self.key_is_saved;
-        heading(ui, "Connect to a computer");
-        // Nobody can see what is in the key's box to select it, so pasting replaces all of it.
-        let pasted = |input: &egui::InputState| {
-            let mut events = input.events.iter();
-            events.any(|event| matches!(event, egui::Event::Paste(_)))
-        };
-        if ui.memory(|memory| memory.has_focus(Id::unique(KEY_BOX))) && ui.input(pasted) {
-            self.key.clear();
-        }
+        let mut wish = None;
+        ui.horizontal(|ui| {
+            heading(ui, "Connect to a computer");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("I have an invite").clicked() {
+                    wish = Some(Wish::Invite);
+                }
+            });
+        });
         let mut entered = false;
-        let mut text_box = |ui: &mut egui::Ui, text: &mut String, label: &str, key: bool| {
-            let label = ui.label(label);
-            let max = if key { MAX_KEY } else { MAX_ADDRESS };
-            let text_box = TextEdit::singleline(text)
-                .id(Id::unique(if key { KEY_BOX } else { ADDRESS_BOX }))
-                .password(key)
-                .char_limit(max)
-                .margin(Vec2::new(10.0, 8.0))
-                .desired_width(f32::INFINITY);
-            let shown = ui.add(text_box).labelled_by(label.id);
-            entered |= shown.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
-            shown
-        };
-        let mut first = text_box(ui, &mut self.address, "Host address", false);
+        let address = TextEdit::singleline(&mut self.address).char_limit(MAX_ADDRESS);
+        let mut first = text_box(ui, address, "Host address", ADDRESS_BOX, &mut entered);
         ui.add_space(8.0);
         if asks_key {
-            let key = text_box(ui, &mut self.key, "Host key", true);
-            // No undo here. The state that egui keeps shares its history with this copy.
-            if let Some(mut state) = TextEditState::load(ui.ctx(), key.id) {
-                state.clear_undoer();
-            }
+            let key = hidden_box(ui, &mut self.key, "Host key", KEY_BOX, &mut entered);
             if self.note.is_some() && args::address(self.address.trim()).is_ok() {
                 first = key;
             }
@@ -535,19 +831,8 @@ impl Menu {
         if self.entered {
             first.request_focus();
         }
-        ui.add_space(14.0);
-        let mut wish = None;
-        ui.vertical_centered(|ui| {
-            if main_button(ui, "Connect", false) || entered {
-                wish = Some(Wish::Connect);
-            }
-            ui.add_space(6.0);
-            problem(ui, self.note.as_deref());
-            if self.is_ready() && (ui.button("Back").clicked() || escape(ui)) {
-                wish = Some(Wish::Back);
-            }
-        });
-        wish
+        let done = self.finish_boxes(ui, "Connect", Wish::Connect, entered, self.is_ready());
+        wish.or(done)
     }
 
     fn connecting(&self, ui: &mut egui::Ui) -> Option<Wish> {
@@ -629,7 +914,55 @@ impl Menu {
     }
 }
 
-fn failed(ui: &mut egui::Ui, why: &str, wrong_key: bool, entered: bool) -> Option<Wish> {
+/// A box with its label above it. `entered` becomes true with Enter.
+fn text_box(
+    ui: &mut egui::Ui,
+    text_box: TextEdit,
+    label: &str,
+    id: &str,
+    entered: &mut bool,
+) -> egui::Response {
+    let label = ui.label(label);
+    let text_box = text_box
+        .id(Id::unique(id))
+        .margin(Vec2::new(10.0, 8.0))
+        .desired_width(f32::INFINITY);
+    let shown = ui.add(text_box).labelled_by(label.id);
+    *entered |= shown.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
+    shown
+}
+
+/// One that shows only dots.
+fn hidden_box(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    label: &str,
+    id: &str,
+    entered: &mut bool,
+) -> egui::Response {
+    // Nobody can see what is in it to select it, so pasting replaces all of it.
+    let pasted = |input: &egui::InputState| {
+        let mut events = input.events.iter();
+        events.any(|event| matches!(event, egui::Event::Paste(_)))
+    };
+    if ui.memory(|memory| memory.has_focus(Id::unique(id))) && ui.input(pasted) {
+        text.zeroize();
+    }
+    let max = if id == KEY_BOX {
+        MAX_KEY
+    } else {
+        invite::MAX_TEXT
+    };
+    let hidden = TextEdit::singleline(text).password(true).char_limit(max);
+    let shown = text_box(ui, hidden, label, id, entered);
+    // No undo here. The state that egui keeps shares its history with this copy.
+    if let Some(mut state) = TextEditState::load(ui.ctx(), shown.id) {
+        state.clear_undoer();
+    }
+    shown
+}
+
+fn failed(ui: &mut egui::Ui, why: &str, fix: Option<Wish>, entered: bool) -> Option<Wish> {
     let mut wish = None;
     ui.vertical_centered(|ui| {
         ui.add_space(40.0);
@@ -639,10 +972,36 @@ fn failed(ui: &mut egui::Ui, why: &str, wrong_key: bool, entered: bool) -> Optio
             wish = Some(Wish::Again);
         }
         ui.add_space(12.0);
-        if wrong_key && ui.button("Change host").clicked() {
-            wish = Some(Wish::ChangeHost);
+        let text = match fix {
+            Some(Wish::Invite) => "Paste an invite",
+            Some(_) => "Change host",
+            None => "Back",
+        };
+        if ui.button(text).clicked() {
+            wish = fix.or(Some(Wish::Back));
+        } else if escape(ui) {
+            wish = Some(Wish::Back);
         }
-        if !wrong_key && ui.button("Back").clicked() || escape(ui) {
+    });
+    wish
+}
+
+fn replace(ui: &mut egui::Ui) -> Option<Wish> {
+    let text = "The invite replaces the host and the key that are saved on this computer.";
+    decide(ui, text, "Replace", Wish::Connect)
+}
+
+fn copied(ui: &mut egui::Ui, entered: bool) -> Option<Wish> {
+    let mut wish = None;
+    ui.vertical_centered(|ui| {
+        ui.add_space(50.0);
+        name(ui, "Invite copied");
+        ui.add_space(16.0);
+        ui.label(
+            "Send it privately. It works once. Until then, whoever has it can control the host.",
+        );
+        ui.add_space(24.0);
+        if main_button(ui, "Done", entered) || escape(ui) {
             wish = Some(Wish::Back);
         }
     });
@@ -769,16 +1128,21 @@ pub fn wait_for(
     }
 }
 
-/// Nothing has the keyboard at first, so that no key that is still held takes over.
 fn in_use(ui: &mut egui::Ui) -> Option<Wish> {
+    let text = "Another computer is connected to the host, or was a few seconds ago.";
+    decide(ui, text, "Take over", Wish::TakeOver)
+}
+
+/// Nothing has the keyboard at first, so that no key that is still held decides.
+fn decide(ui: &mut egui::Ui, text: &str, yes: &str, then: Wish) -> Option<Wish> {
     let mut wish = None;
     ui.vertical_centered(|ui| {
         ui.add_space(50.0);
-        ui.label("Another computer is connected to the host, or was a few seconds ago.");
+        ui.label(text);
         ui.add_space(24.0);
         let size = Vec2::new(200.0, 44.0);
-        if ui.add_sized(size, Button::new("Take over")).clicked() {
-            wish = Some(Wish::TakeOver);
+        if ui.add_sized(size, Button::new(yes)).clicked() {
+            wish = Some(then);
         }
         ui.add_space(12.0);
         if ui.button("Cancel").clicked() || escape(ui) {
@@ -837,10 +1201,10 @@ fn main_button(ui: &mut egui::Ui, text: &str, focus: bool) -> bool {
     button.clicked() || nothing && ui.input(|input| input.key_pressed(Key::Enter))
 }
 
-/// Two small buttons beside each other in the middle.
-fn pair(ui: &mut egui::Ui, buttons: impl FnOnce(&mut egui::Ui)) {
+/// Small buttons beside each other in the middle, which are about this wide together.
+fn row(ui: &mut egui::Ui, width: f32, buttons: impl FnOnce(&mut egui::Ui)) {
     ui.horizontal(|ui| {
-        ui.add_space((ui.available_width() - 230.0).max(0.0) / 2.0);
+        ui.add_space((ui.available_width() - width).max(0.0) / 2.0);
         buttons(ui);
     });
 }
@@ -857,11 +1221,21 @@ pub fn run(
     folder: Option<&Path>,
     updates: Option<Arc<dyn Updates>>,
     newest: Option<Newest>,
+    begin: Begin,
+) -> Result<(), String> {
+    let mut menu = Menu::new(folder.map(Path::to_owned));
+    menu.newest = newest;
+    run_menu(sdl, menu, updates, begin)
+}
+
+/// The same with a menu that was made before.
+pub fn run_menu(
+    sdl: &Sdl,
+    mut menu: Menu,
+    updates: Option<Arc<dyn Updates>>,
     mut begin: Begin,
 ) -> Result<(), String> {
     let mut window = Window::open(sdl, TITLE, (SIZE.0 as u32, SIZE.1 as u32))?;
-    let mut menu = Menu::new(folder.map(Path::to_owned));
-    menu.newest = newest;
     if updates.is_none() {
         menu.not_updated = Some(NEVER_UPDATES.into());
     }
@@ -902,6 +1276,7 @@ pub fn run(
             overlay,
             muted,
             game_mouse,
+            guest: menu.guest.clone(),
             notice: saved.map_err(|_| NOT_SAVED).and(updated).err(),
         };
         if !same_window {
@@ -925,10 +1300,7 @@ pub fn run(
             Ok(end) => end.in_words().unwrap_or_default(),
             Err(why) => why,
         };
-        menu.go(Screen::Failed {
-            why,
-            wrong_key: false,
-        });
+        menu.go(Screen::Failed { why, fix: None });
     }
 }
 
@@ -1006,17 +1378,18 @@ fn choose(
             if let Some(connected) = menu.connected() {
                 return Ok(Some((connected, dimmed)));
             }
-            // The host of a lost connection came back newer: this client follows it.
+            // The host of a lost connection or of an invite is newer: this client follows it.
             if let Some(host) = menu.newer.take()
                 && let Some(updates) = updates
             {
                 let words = menu.words();
+                menu.end_guest();
                 match update::run(window, &mut ui, updates, &words)? {
                     Next::GoOn(trouble) => {
                         let trouble = trouble.map(|it| it.to_string());
                         menu.go(Screen::Failed {
                             why: too_old(host, trouble.as_deref()),
-                            wrong_key: false,
+                            fix: None,
                         });
                     }
                     Next::End => {
@@ -1061,8 +1434,13 @@ fn choose(
                 if wish == Wish::Connect && !menu.aim() {
                     continue;
                 }
-                let next = match mem::replace(&mut look, true) {
-                    true => update::run(window, &mut ui, updates, &menu.words())?,
+                // Nor may an invite be lost. If the host is newer, there is time for that later.
+                menu.not_looked = menu.has_invite();
+                let next = match mem::replace(&mut look, true) && !menu.not_looked {
+                    true => {
+                        menu.end_guest();
+                        update::run(window, &mut ui, updates, &menu.words())?
+                    }
                     false => Next::GoOn(None),
                 };
                 match next {
@@ -1079,6 +1457,9 @@ fn choose(
                 menu.grant(wish, window.waker());
             } else if let Some(wish) = wish {
                 menu.grant(wish, window.waker());
+            }
+            if let Some(invite) = menu.made_invite() {
+                menu.copied(window.copy_secret(&invite));
             }
         }
         // Also after drawing: a large window can take longer to draw than the pause between two

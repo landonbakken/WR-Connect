@@ -151,6 +151,16 @@ To remove it, use **Settings** > **Apps** > **Installed apps**. It keeps the set
 
 **Who can connect:** your computers in Tailscale. To allow the local network too, make `C:\ProgramData\WR-Connect\host.json` as administrator containing `{"lan": true}`. A `"port"` can be there too (default 47850).
 
+### Invite someone
+
+The guest needs no Tailscale and no account, only `WR-Connect-Setup.exe` and one invite.
+
+1. On your client, choose **Invite someone**. It links to Tailscale's Keys page and says what to choose there: 1 day, the tag `tag:wr-guest`, not reusable, not ephemeral.
+2. Paste the new key and choose **Copy invite**. Send the invite privately: it holds the host key, and until it is used, whoever has it can control the host. If it went to the wrong person, revoke the key on the Keys page at once and make a new host key.
+3. The guest starts WR-Connect, chooses **I have an invite**, pastes it and chooses **Connect**. From then on, **Connect** is enough.
+
+To remove a guest, choose **Remove** for their `wr-guest` under **Machines** in Tailscale's console. They still have the host key, but no way to the host.
+
 **Try the host without installing,** for a client on the same PC (add `--input` to allow keyboard and mouse):
 
 ```powershell

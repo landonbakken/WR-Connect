@@ -210,6 +210,7 @@ fn session(on: &mut On, view_only: bool, script: impl FnOnce(Player) + Send + 's
         overlay: false,
         muted: false,
         game_mouse: false,
+        guest: None,
         notice: None,
     };
     let end = run(sdl, window, connected, &mut options).unwrap();
@@ -839,6 +840,7 @@ fn a_lost_connection(on: &mut On) {
         overlay: false,
         muted: false,
         game_mouse: true,
+        guest: None,
         notice: None,
     };
     for round in 0..2 {

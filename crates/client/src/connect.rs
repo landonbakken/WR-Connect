@@ -68,7 +68,8 @@ pub fn read_key(path: &Path) -> Result<HostKey, String> {
 }
 
 /// Replaces the key file as a whole. Only this user can read it, also while it is written. Call it
-/// only once the host has accepted the key, so that a wrong one never replaces a good one.
+/// only once the host has accepted the key, or an invite with it has worked, so that a wrong one never
+/// replaces a good one.
 pub fn save_key(path: &Path, key: &HostKey) -> Result<(), String> {
     let new = path.with_extension("new-key");
     let write = || {

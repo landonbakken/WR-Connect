@@ -17,7 +17,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{HSTRING, PCWSTR, w};
 use wr_connect_clipboard::picture::{Picture, Raw};
-use wr_connect_clipboard::{Busy, Clipboard, Content, Found, SystemClipboard};
+use wr_connect_clipboard::{Busy, Clipboard, Content, Found, SystemClipboard, copy_secret};
 use wr_connect_protocol::clipboard::MAX_TEXT_LEN;
 
 /// There is only one clipboard.
@@ -114,6 +114,11 @@ fn reads_and_writes() {
         copy(&[unicode("secret"), named(name, bytes)]);
         assert_eq!(found(clipboard), wanted, "{name}");
     }
+
+    assert!(copy_secret("secret"));
+    assert_eq!(found(clipboard), "(nothing)");
+    // SAFETY: it only takes a number.
+    assert!(unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT.0.into()) }.is_ok());
 
     // Writing leaves the text for everybody, with our mark.
     let before = clipboard.number();

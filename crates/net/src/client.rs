@@ -276,16 +276,38 @@ pub fn connect(
     connect_as(VERSION, address, key, request)
 }
 
+/// The same through a program on this computer that passes the packets on to the host. `tell` gets
+/// the UDP port that they come from, before there are any.
+pub fn connect_through(
+    address: SocketAddr,
+    key: &HostKey,
+    request: Request,
+    tell: impl FnOnce(u16) -> Result<(), String>,
+) -> Result<Connected, NotConnected> {
+    connect_from(VERSION, address, key, request, tell)
+}
+
 pub(crate) fn connect_as(
     version: Version,
     address: SocketAddr,
     key: &HostKey,
     request: Request,
 ) -> Result<Connected, NotConnected> {
+    connect_from(version, address, key, request, |_| Ok(()))
+}
+
+fn connect_from(
+    version: Version,
+    address: SocketAddr,
+    key: &HostKey,
+    request: Request,
+    tell: impl FnOnce(u16) -> Result<(), String>,
+) -> Result<Connected, NotConnected> {
     let cannot = |e| NotConnected::Failed(format!("The network cannot be used: {e}."));
     let runtime = runtime().map_err(cannot)?;
     let (endpoint, checked) = runtime.block_on(async {
         let endpoint = endpoint(from(address), None).map_err(cannot)?;
+        tell(endpoint.local_addr().map_err(cannot)?.port())?;
         let checked = check(&endpoint, version, address, key, request).await;
         if checked.is_err() {
             say_goodbye(&endpoint).await;

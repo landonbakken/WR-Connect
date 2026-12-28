@@ -4,18 +4,20 @@
 //!
 //! The rules are in [`follow`], which needs no clock and no network.
 
+use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use wr_connect_net::{Connected, NotConnected};
+use wr_connect_net::{Connected, NotConnected, connect_through};
 use wr_connect_protocol::handshake::{HostKey, Request, Status};
 use wr_connect_update::source::CLIENT_SETUP_FILE;
 use wr_connect_update::{VERSION, Version};
 
 use crate::connect::{connect, find};
+use crate::guest::{Guest, Why};
 
 /// How long to wait for the host's update.
 pub const GIVE_UP: Duration = Duration::from_secs(3 * 60);
@@ -48,6 +50,8 @@ pub enum Trouble {
         /// The host gave up on a version, so trying again needs [`Request::Retry`].
         gave_up: bool,
     },
+    /// A guest cannot get to the host.
+    Guest(Why),
 }
 
 impl From<NotConnected> for Trouble {
@@ -255,9 +259,23 @@ pub fn too_old(host: Version, trouble: Option<&str>) -> String {
     )
 }
 
+/// How to get to the host.
+pub enum Way {
+    /// To this name or IP address, and port.
+    Address(String, u16),
+    /// Without Tailscale installed.
+    Guest(Arc<Guest>),
+}
+
+impl From<(String, u16)> for Way {
+    fn from((host, port): (String, u16)) -> Self {
+        Self::Address(host, port)
+    }
+}
+
 /// The real [`Outside`].
 struct Real<W> {
-    host: (String, u16),
+    way: Way,
     key: Arc<HostKey>,
     /// Found once, because a name does not change while the host starts again.
     addresses: Vec<std::net::SocketAddr>,
@@ -267,15 +285,49 @@ struct Real<W> {
     begin: Instant,
     cancelled: Arc<AtomicBool>,
     waiting: Arc<Mutex<Option<Waiting>>>,
+    /// After a lost connection.
+    lost: bool,
+    /// The host of a guest has answered, but has another version.
+    reached: bool,
+    /// Why a guest need not try again.
+    stopped: Option<Why>,
     wake: W,
+}
+
+impl<W: Fn() -> bool> Real<W> {
+    /// Nothing that it says names 127.0.0.1, which would only confuse the user.
+    fn through(&mut self, guest: &Guest, request: Request) -> Result<Connected, NotConnected> {
+        let failed = |why: Why| NotConnected::Failed(why.to_string());
+        let port = guest.ready(|| self.cancelled()).map_err(|why| {
+            if why.is_final() || !(self.lost || self.reached) {
+                self.stopped = Some(why);
+            }
+            failed(why)
+        })?;
+        let address = (Ipv4Addr::LOCALHOST, port).into();
+        let result = connect_through(address, &self.key, request, |port| guest.tell(port));
+        self.reached |= matches!(result, Err(NotConnected::OtherVersion { .. }));
+        result.map_err(|why| match why {
+            NotConnected::Unreachable(_) => failed(Why::Host),
+            NotConnected::Failed(text) if text.contains("127.0.0.1") => failed(Why::Broken),
+            why => why,
+        })
+    }
 }
 
 impl<W: Fn() -> bool> Outside for Real<W> {
     type Connected = Connected;
 
     fn connect(&mut self, request: Request) -> Result<Connected, NotConnected> {
+        let (host, port) = match &self.way {
+            Way::Address(host, port) => (host, *port),
+            Way::Guest(guest) => {
+                let guest = guest.clone();
+                return self.through(&guest, request);
+            }
+        };
         if self.addresses.is_empty() {
-            self.addresses = find(&self.host.0, self.host.1);
+            self.addresses = find(host, port);
             if self.cancelled() {
                 return Err(NotConnected::Busy);
             }
@@ -312,7 +364,7 @@ impl<W: Fn() -> bool> Outside for Real<W> {
     }
 
     fn cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Relaxed)
+        self.stopped.is_some() || self.cancelled.load(Ordering::Relaxed)
     }
 
     fn show(&mut self, waiting: Waiting) {
@@ -344,7 +396,7 @@ impl Drop for Attempt {
 impl Attempt {
     /// It first waits for the thread of the one `before`, which may still be connected for a moment.
     pub fn start(
-        host: (String, u16),
+        way: impl Into<Way>,
         key: Arc<HostKey>,
         first: Request,
         newest: Option<Newest>,
@@ -355,6 +407,7 @@ impl Attempt {
         let (tell, result) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
         let waiting = Arc::default();
+        let way = way.into();
         let attempt = Self {
             result,
             waiting: Arc::clone(&waiting),
@@ -366,7 +419,7 @@ impl Attempt {
                 let _ = before.join();
             }
             let mut real = Real {
-                host,
+                way,
                 key,
                 addresses: Vec::new(),
                 newest,
@@ -375,9 +428,16 @@ impl Attempt {
                 begin: Instant::now(),
                 cancelled,
                 waiting,
+                lost,
+                reached: false,
+                stopped: None,
                 wake,
             };
             let result = follow(&mut real, VERSION, first, lost);
+            let result = match real.stopped {
+                Some(why) => Err(Trouble::Guest(why)),
+                None => result,
+            };
             // If nobody wants it any more, this says goodbye to the host.
             if tell.send(result).is_ok() {
                 (real.wake)();

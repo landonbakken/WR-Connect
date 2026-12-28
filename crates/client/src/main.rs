@@ -183,6 +183,8 @@ fn run(wanted: Wanted, notice: Option<&'static str>, again: Again) -> Result<End
         Ok(connected) => connected,
         Err(Trouble::Cancelled) => return Ok(End::Closed),
         Err(Trouble::HostUpdate { why, .. }) => return Err(why),
+        // Never from the command line.
+        Err(Trouble::Guest(why)) => return Err(why.to_string()),
         Err(Trouble::NotConnected(NotConnected::OtherVersion { host, .. })) => {
             return Err(too_old(host, again.not_updated));
         }
@@ -210,6 +212,7 @@ fn run(wanted: Wanted, notice: Option<&'static str>, again: Again) -> Result<End
         overlay: wanted.overlay,
         muted: false,
         game_mouse: false,
+        guest: None,
         notice,
     };
     let mut window = Window::open(&sdl, TITLE, SESSION_SIZE)?;
