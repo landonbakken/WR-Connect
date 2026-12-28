@@ -57,14 +57,9 @@ Measure before and after each change.
 - Owner try-out, then stop.
   Also double-click `WR-Connect-Setup.exe` on a real PC: the SmartScreen warning, Start menu entry, installing over an old version, and uninstalling from *Installed apps*.
   With the release after that one: the installed client updates itself and goes on connecting. Watch whether its window comes to the front. Do this before anyone else relies on it.
+  With a newer client than the host: *Updating the host...*, then it connects by itself.
 
 ## Stage 4: Quality of life
-
-### Client updates
-
-- Handle version mismatches.
-  Follow §10. Between mismatched versions allow only the version check and "update now", after the host key check.
-- Finish host updates: no checks during a session, immediate check when a keyed client asks, rollback reported to the client (§10). A request never supplies a file, URL or version.
 
 ### Client window and menus
 
