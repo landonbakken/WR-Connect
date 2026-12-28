@@ -73,10 +73,11 @@ Measure before and after each change.
 
 Other people reach the owner's host. The owner's wish (2026-12-27): install WR-Connect, sign in to Tailscale, enter a key from the owner, connect, and nothing else. Fewer steps are better.
 
-- Connect a guest with one invite from the owner. `[design]`
-  The owner approved one invite and no account on 2026-12-27; the detailed design still needs a yes. Tailscale built into the client (`tsnet`, a Go library), so there is nothing else to install and no account. The invite holds the host's address, the shared host key, and a Tailscale key that works once and joins the guest's client as a tagged device that may reach only the host's port. Done when a PC without Tailscale goes from download to connected with only the invite.
-  Try first: speed and delay next to the normal Tailscale program, UDP from Rust (its C library may lack it), size, licence, and a PC that already runs Tailscale. If it is too slow: fetch Tailscale's own installer, sign in, and accept a shared host.
+- Connect a guest with one invite from the owner.
+  Design approved 2026-12-27, speed test passed (as fast as normal Tailscale at 15 Mbps). A small Go program beside the client joins the tailnet with `tsnet` and relays UDP; no account, no other install. The invite holds the host's address, the shared host key, and a Tailscale key that works once and joins the guest's client as a tagged device that may reach only the host's port. Done when a PC without Tailscale goes from download to connected with only the invite.
   An invite is a secret: it expires, works for one computer, and is never logged.
+  Still to try: over 15 Mbps, other networks, a PC that never had Tailscale, *Cancel* at Windows' firewall question.
+- Owner, together with Claude and while near the host: change Tailscale's access rules so that guests reach only the host's port, and decide whether the host may reach the owner's other devices. Before the first guest.
 - Decide what happens when a second person connects while someone is on the host, and show who is connected. `[design]`
   The host is a PC that several people share. All use the one host key and may do everything: no guest keys, limits or roles (owner, 2026-12-27). Removing one person means a new key for all. The client window will offer *Take over* or *Cancel* to anyone with the key (approved).
 
