@@ -18,4 +18,6 @@ pub mod run;
 pub mod security;
 pub mod smart_app_control;
 #[cfg(windows)]
+pub mod tailscale;
+#[cfg(windows)]
 pub mod video;

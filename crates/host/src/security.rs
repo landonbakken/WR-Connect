@@ -9,7 +9,8 @@ pub const DATA_FOLDER: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
 #[cfg(windows)]
 pub use windows_only::{
     enable_owner_privileges, give_new_files_to_administrators, is_of_administrators,
-    make_private_folder, secure_tree,
+    make_private_folder, only_administrators_can_write, sddl_only_administrators_can_write,
+    secure_tree,
 };
 
 #[cfg(windows)]
@@ -23,16 +24,17 @@ mod windows_only {
         CloseHandle, ERROR_ACCESS_DENIED, HANDLE, HLOCAL, LUID, LocalFree,
     };
     use windows::Win32::Security::Authorization::{
-        ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW,
-        SDDL_REVISION_1, SE_FILE_OBJECT, SetSecurityInfo,
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        GetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT, SetSecurityInfo,
     };
     use windows::Win32::Security::{
-        ACL, AdjustTokenPrivileges, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl,
-        GetSecurityDescriptorOwner, IsWellKnownSid, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW,
-        OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
-        PSID, SE_PRIVILEGE_ENABLED, SE_RESTORE_NAME, SE_TAKE_OWNERSHIP_NAME, SECURITY_ATTRIBUTES,
-        SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_PRIVILEGES, TOKEN_OWNER,
-        TOKEN_PRIVILEGES, TokenOwner, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+        ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, AdjustTokenPrivileges, DACL_SECURITY_INFORMATION,
+        GetAce, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, IsWellKnownSid,
+        LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, OWNER_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_PRIVILEGE_ENABLED,
+        SE_RESTORE_NAME, SE_TAKE_OWNERSHIP_NAME, SECURITY_ATTRIBUTES, SetTokenInformation,
+        TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_PRIVILEGES, TOKEN_OWNER, TOKEN_PRIVILEGES, TokenOwner,
+        WinBuiltinAdministratorsSid, WinLocalSystemSid,
     };
     use windows::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
@@ -41,7 +43,7 @@ mod windows_only {
         OPEN_EXISTING, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
     };
     use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-    use windows::core::{HSTRING, PCWSTR};
+    use windows::core::{HSTRING, PCWSTR, PWSTR};
     use wr_connect_update::Outcome;
 
     /// Lets an administrator take over a folder that somebody else made and locked. Without
@@ -180,6 +182,109 @@ mod windows_only {
                 || IsWellKnownSid(owner, WinLocalSystemSid).as_bool();
             LocalFree(Some(HLOCAL(descriptor.0)));
             Ok(trusted)
+        }
+    }
+
+    /// Whether nobody but SYSTEM, administrators and Windows' own installer may change this file
+    /// or folder, or its permissions. False for a link and whenever it cannot tell.
+    pub fn only_administrators_can_write(path: &Path) -> bool {
+        if !path.symlink_metadata().is_ok_and(|info| !is_link(&info)) {
+            return false;
+        }
+        let mut owner = PSID::default();
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: valid out pointers. The owner and list point into the descriptor, which is
+        // freed after their last use.
+        unsafe {
+            let result = GetNamedSecurityInfoW(
+                &HSTRING::from(path.as_os_str()),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                Some(&mut owner),
+                None,
+                Some(&mut dacl),
+                None,
+                &mut descriptor,
+            );
+            if result.ok().is_err() {
+                return false;
+            }
+            let only = only_trusted_may_write(owner, dacl);
+            LocalFree(Some(HLOCAL(descriptor.0)));
+            only
+        }
+    }
+
+    /// The same for permissions written as SDDL.
+    pub fn sddl_only_administrators_can_write(sddl: &str) -> bool {
+        // SAFETY: the owner and list point into the descriptor, which lives until the end.
+        parse(sddl).is_ok_and(|d| unsafe { only_trusted_may_write(d.owner, d.dacl) })
+    }
+
+    /// # Safety
+    ///
+    /// `owner` and `dacl` must be null or point into a valid security descriptor.
+    unsafe fn only_trusted_may_write(owner: PSID, dacl: *const ACL) -> bool {
+        /// Writing, adding, deleting and changing permissions, also as generic rights.
+        const CHANGES: u32 = 0x500D_0156;
+        const ALLOW: [u8; 2] = [0, 9];
+        const DENY: [u8; 4] = [1, 6, 10, 12];
+        const INHERIT_ONLY: u8 = 8;
+        // No list lets everyone in.
+        // SAFETY: the caller's promise.
+        if dacl.is_null() || owner.is_invalid() || !unsafe { is_trusted(owner) } {
+            return false;
+        }
+        // SAFETY: a valid list, and `GetAce` checks the number.
+        for number in 0..u32::from(unsafe { (*dacl).AceCount }) {
+            let mut ace = std::ptr::null_mut();
+            // SAFETY: a valid list and out pointer.
+            if unsafe { GetAce(dacl, number, &mut ace) }.is_err() {
+                return false;
+            }
+            // SAFETY: every entry starts with this header.
+            let header = unsafe { *ace.cast::<ACE_HEADER>() };
+            // Those that only pass on to new files say nothing about this one.
+            if header.AceFlags & INHERIT_ONLY != 0 || DENY.contains(&header.AceType) {
+                continue;
+            }
+            if !ALLOW.contains(&header.AceType) {
+                return false;
+            }
+            let allow = ace.cast::<ACCESS_ALLOWED_ACE>();
+            // SAFETY: both kinds of entry that allow are laid out like this, with the SID from
+            // `SidStart` on.
+            let (mask, sid) = unsafe { ((*allow).Mask, &raw mut (*allow).SidStart) };
+            // SAFETY: as above.
+            if mask & CHANGES != 0 && !unsafe { is_trusted(PSID(sid.cast())) } {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// # Safety
+    ///
+    /// `sid` must point to a valid SID.
+    unsafe fn is_trusted(sid: PSID) -> bool {
+        const TRUSTED: [&str; 3] = [
+            "S-1-5-18",
+            "S-1-5-32-544",
+            // TrustedInstaller, which owns Windows' own folders.
+            "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
+        ];
+        let mut text = PWSTR::null();
+        // SAFETY: the caller's promise; Windows allocates the text, which is freed below.
+        unsafe {
+            if ConvertSidToStringSidW(sid, &mut text).is_err() {
+                return false;
+            }
+            let trusted = text
+                .to_string()
+                .is_ok_and(|t| TRUSTED.contains(&t.as_str()));
+            LocalFree(Some(HLOCAL(text.0.cast())));
+            trusted
         }
     }
 
