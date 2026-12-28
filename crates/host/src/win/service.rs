@@ -16,9 +16,8 @@ const WAIT: Duration = Duration::from_secs(30);
 /// A service that is still running this long after starting did not fail at once.
 const SETTLE: Duration = Duration::from_secs(5);
 /// Seconds before Windows restarts a keeper that failed once, twice, and every time after that.
-const RESTART_DELAYS: [u32; 3] = [5, 5, 5];
-/// A restart that was already waiting has happened by now. Keepers up to 0.1.6 can wait 30 seconds
-/// for one.
+const RESTART_DELAYS: [u32; 3] = [5, 5, 30];
+/// A restart that was already waiting has happened by now.
 const RESTART_OVER: Duration = Duration::from_secs(35);
 
 struct Handle(SC_HANDLE);

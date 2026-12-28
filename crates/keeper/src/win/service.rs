@@ -31,8 +31,9 @@ use wr_connect_update::layout::SERVICE_NAME;
 use wr_connect_update::{Outcome, title};
 
 /// Seconds before Windows restarts a keeper that failed once, twice, and every time after that.
-/// The same as the installer's.
-const RESTART_DELAYS: [u32; 3] = [5, 5, 5];
+/// The same as the installer's. The last is long, because every start of a keeper counts as a try of
+/// the host, and the fourth one goes back a version.
+const RESTART_DELAYS: [u32; 3] = [5, 5, 30];
 /// How long stopping may take, told to Windows.
 const STOP_HINT: Duration = Duration::from_secs(30);
 
