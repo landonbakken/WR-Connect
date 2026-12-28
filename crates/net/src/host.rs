@@ -21,7 +21,7 @@ use wr_connect_protocol::handshake::{
     Status, Versions, check_client,
 };
 use wr_connect_protocol::messages::{
-    ClientControl, Cursor, HostControl, Input, MAX_STAT_PACKETS, Opening, Welcome,
+    ClientControl, Cursor, HostControl, Input, MAX_STAT_PACKETS, Opening, Welcome, clean_name,
 };
 use wr_connect_protocol::sound::Packet;
 use wr_connect_protocol::video::{Frame, FrameInfo, KeyframeLimit};
@@ -152,6 +152,8 @@ pub(crate) struct Shared {
     waiting: Mutex<Vec<(IpAddr, Arc<Notify>)>>,
     /// Whoever holds it is the one client, and gets the frames.
     seat: Arc<Seat<mpsc::UnboundedReceiver<Given>>>,
+    /// The user of the one client, or of the one that is taking over from it.
+    name: Mutex<String>,
     /// How many clients there have been, with the one that is connected.
     clients: AtomicU32,
     /// Tells the one client to leave.
@@ -277,6 +279,7 @@ pub(crate) fn parts(
         told: told.clone(),
         waiting: Mutex::default(),
         seat: Arc::new(Seat::new(seat)),
+        name: Mutex::new(clean_name("")),
         clients: AtomicU32::new(0),
         leave: Notify::new(),
     });
@@ -460,10 +463,12 @@ impl Shared {
 
     /// Tells the one client to leave until the seat is free, which is after its `Disconnected`.
     /// Others may be waiting for the seat too. Whoever gets it first must hear it as well, so once
-    /// is not enough. It can take for ever if nobody reads the events.
-    async fn free_seat(&self) -> OwnedMutexGuard<mpsc::UnboundedReceiver<Given>> {
+    /// is not enough. It can take for ever if nobody reads the events. `taker` is who it is told of.
+    async fn free_seat(&self, taker: &str) -> OwnedMutexGuard<mpsc::UnboundedReceiver<Given>> {
         let mut free = pin!(self.seat.clone().lock_owned());
         loop {
+            // Each time, because whoever got the seat in between has written its own name.
+            *lock(&self.name) = taker.to_owned();
             self.leave.notify_waiters();
             if let Ok(seat) = timeout(TELL_AGAIN, &mut free).await {
                 return seat;
@@ -530,14 +535,16 @@ struct Seated {
 async fn take_seat(shared: &Shared, mut client: Client, _ready: Ready) -> Option<Seated> {
     let opening: Opening = timeout(STEP, read(&mut client.receive)).await.ok()?.ok()?;
     let frames = match opening.take_over {
-        true => timeout(STEP, shared.free_seat()).await.ok(),
+        true => timeout(STEP, shared.free_seat(&opening.name)).await.ok(),
         false => shared.seat.clone().try_lock_owned().ok(),
     };
     let Some(frames) = frames else {
-        let bytes = encode(&Welcome::InUse).ok()?;
+        let name = lock(&shared.name).clone();
+        let bytes = encode(&Welcome::InUse { name }).ok()?;
         last_words(&client.connection, &mut client.send, &bytes).await;
         return None;
     };
+    *lock(&shared.name) = opening.name;
     Some(Seated { client, frames })
 }
 
@@ -586,10 +593,12 @@ impl Seated {
         };
         let Some(problem) = problem else {
             let why = "Another computer took over.".into();
+            // Before the seat is free, or the next one could have written over it.
+            let name = lock(&shared.name).clone();
             shared.emit(HostEvent::Disconnected { why }).await;
             // The next client need not wait for this one, which may be gone.
             drop(frames);
-            if let Ok(bytes) = encode(&HostControl::TakenOver) {
+            if let Ok(bytes) = encode(&HostControl::TakenOver { name }) {
                 last_words(&client.connection, &mut client.send, &bytes).await;
             }
             return;

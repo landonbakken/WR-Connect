@@ -19,7 +19,7 @@ use wr_connect_protocol::handshake::{
 };
 use wr_connect_protocol::messages::{
     ClientControl, Cursor, HostControl, Input, InputQueue, MAX_BITRATE_KBPS, MIN_BITRATE_KBPS,
-    Opening, Welcome,
+    Opening, Welcome, clean_name,
 };
 use wr_connect_protocol::sound::Packet;
 use wr_connect_protocol::video::{Frame, FrameInfo, MAX_FRAME_LEN, Ordered};
@@ -60,8 +60,8 @@ pub enum NotConnected {
     Refused(Refused),
     /// A computer is connected, or was until less than 10 seconds ago: the host cannot tell at once
     /// that one crashed or lost its network, and it may have been this one. Ask the owner whether to connect with
-    /// [`Request::TakeOver`].
-    InUse,
+    /// [`Request::TakeOver`]. With the name of its user.
+    InUse(String),
     /// If the host is newer, this computer must update, and nothing was asked. If it is older,
     /// this is its answer to the request.
     OtherVersion {
@@ -84,11 +84,7 @@ impl fmt::Display for NotConnected {
                 "The host is busy with other connections. Try again in a few seconds."
             ),
             Self::Refused(refused) => refused.fmt(f),
-            Self::InUse => write!(
-                f,
-                "A computer is connected to the host, or was until a few seconds ago. It may have \
-                 been this one, if its connection broke. Taking over works in both cases."
-            ),
+            Self::InUse(name) => write!(f, "{name} is connected, or was a few seconds ago."),
             Self::OtherVersion { host, answer } => match answer {
                 None => write!(
                     f,
@@ -158,8 +154,8 @@ pub enum ClientEvent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ended {
     /// Do not connect again unless the owner asks for it, or two computers would keep throwing
-    /// each other out.
-    TakenOver,
+    /// each other out. With the name of who took over.
+    TakenOver(String),
     /// Connecting again may help. Why is plain English.
     Lost(String),
 }
@@ -290,7 +286,7 @@ pub fn connect_through(
     request: Request,
     tell: impl FnOnce(u16) -> Result<(), String>,
 ) -> Result<Connected, NotConnected> {
-    connect_from(VERSION, address, key, request, tell)
+    connect_from(VERSION, None, address, key, request, tell)
 }
 
 pub(crate) fn connect_as(
@@ -299,22 +295,36 @@ pub(crate) fn connect_as(
     key: &HostKey,
     request: Request,
 ) -> Result<Connected, NotConnected> {
-    connect_from(version, address, key, request, |_| Ok(()))
+    connect_from(version, None, address, key, request, |_| Ok(()))
+}
+
+/// As [`connect`], with a made-up name in place of this computer's user.
+#[cfg(test)]
+pub(crate) fn connect_named(
+    name: &str,
+    address: SocketAddr,
+    key: &HostKey,
+    request: Request,
+) -> Result<Connected, NotConnected> {
+    connect_from(VERSION, Some(name), address, key, request, |_| Ok(()))
 }
 
 fn connect_from(
     version: Version,
+    name: Option<&str>,
     address: SocketAddr,
     key: &HostKey,
     request: Request,
     tell: impl FnOnce(u16) -> Result<(), String>,
 ) -> Result<Connected, NotConnected> {
     let cannot = |e| NotConnected::Failed(format!("The network cannot be used: {e}."));
+    let user = std::env::var(if cfg!(windows) { "USERNAME" } else { "USER" });
+    let name = clean_name(name.unwrap_or(&user.unwrap_or_default()));
     let runtime = runtime().map_err(cannot)?;
     let (endpoint, checked) = runtime.block_on(async {
         let endpoint = endpoint(from(address), None).map_err(cannot)?;
         tell(endpoint.local_addr().map_err(cannot)?.port())?;
-        let checked = check(&endpoint, version, address, key, request).await;
+        let checked = check(&endpoint, version, &name, address, key, request).await;
         if checked.is_err() {
             say_goodbye(&endpoint).await;
         }
@@ -382,6 +392,7 @@ pub(crate) type Checked = (Connection, SendStream, RecvStream);
 pub(crate) async fn check(
     endpoint: &Endpoint,
     version: Version,
+    name: &str,
     address: SocketAddr,
     key: &HostKey,
     request: Request,
@@ -404,7 +415,7 @@ pub(crate) async fn check(
     // Everything after the TLS handshake is a few round trips, but the host may need one step to
     // disconnect another computer.
     let checks = async {
-        let (send, receive) = check_host(&connection, version, key, request).await?;
+        let (send, receive) = check_host(&connection, version, name, key, request).await?;
         Ok((connection.clone(), send, receive))
     };
     let checked = timeout(2 * STEP, checks).await.unwrap_or_else(|_| {
@@ -427,6 +438,7 @@ impl From<String> for NotConnected {
 async fn check_host(
     connection: &Connection,
     version: Version,
+    name: &str,
     key: &HostKey,
     request: Request,
 ) -> Result<(SendStream, RecvStream), NotConnected> {
@@ -457,14 +469,15 @@ async fn check_host(
 
     allow_streams(connection, STREAMS);
     let take_over = request == Request::TakeOver;
-    write(&mut send, &Opening { take_over }).await?;
+    let name = name.to_owned();
+    write(&mut send, &Opening { take_over, name }).await?;
     match read(&mut receive).await? {
         Welcome::Started => Ok((send, receive)),
-        Welcome::InUse if take_over => Err(NotConnected::Failed(
+        Welcome::InUse { .. } if take_over => Err(NotConnected::Failed(
             "The host could not disconnect the other computer yet. Try again in a few seconds."
                 .into(),
         )),
-        Welcome::InUse => Err(NotConnected::InUse),
+        Welcome::InUse { name } => Err(NotConnected::InUse(name)),
     }
 }
 
@@ -521,7 +534,7 @@ impl Session {
         };
         let ended = ended.map(|ended| match ended {
             Ended::Lost(problem) => Ended::Lost(close(&self.connection, problem)),
-            Ended::TakenOver => ended,
+            Ended::TakenOver(_) => ended,
         });
         say_goodbye(&endpoint).await;
         drop((self.frames, self.sounds));
@@ -553,7 +566,7 @@ impl Session {
                     lost,
                 },
                 HostControl::Target { kbps } => ClientEvent::Target { kbps },
-                HostControl::TakenOver => return Err(Ended::TakenOver),
+                HostControl::TakenOver { name } => return Err(Ended::TakenOver(name)),
             };
             self.emit(event).await;
         }

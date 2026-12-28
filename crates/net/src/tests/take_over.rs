@@ -64,6 +64,8 @@ fn all_get_their_turn() {
     let ends = clients
         .iter_mut()
         .map(|client| wait_ended(&mut client.events));
-    let told = ends.filter(|end| *end == Ended::TakenOver).count();
+    let told = ends
+        .filter(|end| matches!(end, Ended::TakenOver(_)))
+        .count();
     assert_eq!(told, disconnected);
 }

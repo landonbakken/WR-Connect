@@ -92,7 +92,8 @@ fn a_wrong_key_and_a_host_in_use() {
 
     let first = connect(&address, &key(), Request::Check).unwrap();
     let why = refusal(connect(&address, &key(), Request::Check));
-    assert!(why.contains("--take-over"), "{why}");
+    // No message: it names the user of this computer.
+    assert!(why.ends_with("To take over, add \"--take-over\"."));
     let second = connect(&address, &key(), Request::TakeOver);
     assert!(second.is_ok());
     drop(first);

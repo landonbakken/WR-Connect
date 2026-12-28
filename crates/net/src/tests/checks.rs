@@ -20,7 +20,7 @@ use wr_connect_update::status::{CheckResult, UpdateStatus};
 
 use super::*;
 use crate::NotConnected;
-use crate::client::connect_as;
+use crate::client::{connect_as, connect_named};
 use crate::tls::{SERVER_NAME, certificate, client_config, exported, server_config};
 use crate::wire::read_bytes;
 
@@ -255,19 +255,20 @@ fn an_update_never_ends_a_session() {
 #[test]
 fn in_use_and_take_over() {
     let (host, mut events) = listen();
-    let mut old = join(&host);
+    let mut old = connect_named("Anna", host.address(), &key(), Request::Check).unwrap();
     wait_connected(&mut events);
-    let again = error(connect(host.address(), &key(), Request::Check));
-    assert_eq!(again, NotConnected::InUse);
+    let ben = |key, request| connect_named("Ben", host.address(), &key, request);
+    let again = error(ben(key(), Request::Check));
+    assert_eq!(again, NotConnected::InUse("Anna".into()));
     // Whoever has no key learns nothing about that, and cannot take over.
-    let wrong = error(connect(host.address(), &wrong_key(), Request::TakeOver));
+    let wrong = error(ben(wrong_key(), Request::TakeOver));
     assert_eq!(wrong, NotConnected::Refused(Refused::WrongKey));
 
     // The old one is in the middle of using it.
     host.send_cursor(Cursor::Place(None));
     old.client.input(Input::ReleaseAll);
-    let _new = connect(host.address(), &key(), Request::TakeOver).unwrap();
-    assert_eq!(wait_ended(&mut old.events), Ended::TakenOver);
+    let _new = ben(key(), Request::TakeOver).unwrap();
+    assert_eq!(wait_ended(&mut old.events), Ended::TakenOver("Ben".into()));
     assert!(old.video.wait().is_none());
     let why = wait_disconnected(&mut events);
     assert_eq!(why, "Another computer took over.");

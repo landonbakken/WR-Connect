@@ -132,19 +132,44 @@ impl Message for Input {
     }
 }
 
+/// The most characters in the name of a computer's user.
+const MAX_NAME: usize = 32;
+
+/// A user's name as it may be sent and shown: letters, digits, spaces and `.-_'`, so that it
+/// cannot break a line or turn the text around. "Someone" if nothing is left.
+pub fn clean_name(name: &str) -> String {
+    let kept: String = name
+        .chars()
+        .filter(|c| c.is_alphanumeric() || " .-_'".contains(*c))
+        .collect();
+    let joined = kept.split_whitespace().collect::<Vec<_>>().join(" ");
+    let short: String = joined.chars().take(MAX_NAME).collect();
+    match short.trim_end() {
+        "" => "Someone".into(),
+        name => name.into(),
+    }
+}
+
+/// A received name must be one that its sender has cleaned.
+fn check_name(name: &str) -> Result<(), Error> {
+    in_range(clean_name(name) == name)
+}
+
 /// The first message on the control stream, from the client. Only then does the client count as
 /// connected, if the host answers with [`Welcome::Started`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Opening {
     /// Disconnect another computer if one is connected. Only when the owner has agreed.
     pub take_over: bool,
+    /// Who uses the client, as its computer says. Only to be shown, never to decide anything.
+    pub name: String,
 }
 
 impl Message for Opening {
-    const LIMIT: usize = 16;
+    const LIMIT: usize = 160;
 
     fn check(&self) -> Result<(), Error> {
-        Ok(())
+        check_name(&self.name)
     }
 }
 
@@ -153,14 +178,20 @@ impl Message for Opening {
 pub enum Welcome {
     Started,
     /// Another computer is connected. Nothing follows. To take over, connect again.
-    InUse,
+    InUse {
+        /// Of whoever is connected.
+        name: String,
+    },
 }
 
 impl Message for Welcome {
-    const LIMIT: usize = 16;
+    const LIMIT: usize = 160;
 
     fn check(&self) -> Result<(), Error> {
-        Ok(())
+        match self {
+            Self::Started => Ok(()),
+            Self::InUse { name } => check_name(name),
+        }
     }
 }
 
@@ -210,7 +241,10 @@ pub enum HostControl {
     /// while the connection cannot carry that.
     Target { kbps: u32 },
     /// The last message: another computer took over. Do not connect again without being asked.
-    TakenOver,
+    TakenOver {
+        /// Of whoever did.
+        name: String,
+    },
 }
 
 impl Message for HostControl {
@@ -218,7 +252,8 @@ impl Message for HostControl {
 
     fn check(&self) -> Result<(), Error> {
         match self {
-            Self::Heartbeat { .. } | Self::TakenOver => Ok(()),
+            Self::Heartbeat { .. } => Ok(()),
+            Self::TakenOver { name } => check_name(name),
             Self::Stats {
                 encode_us,
                 sent,

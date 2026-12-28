@@ -200,7 +200,7 @@ async fn play(
     let (told, frames, shared, mut events) = parts(VERSION, key());
     tokio::spawn(serve(shared, host, Arc::new(Notify::new())));
 
-    let checked = check(&client, VERSION, HOST, &key(), Request::Check).await;
+    let checked = check(&client, VERSION, "Anna", HOST, &key(), Request::Check).await;
     let (connection, _send, mut control) = checked.unwrap();
     let start = Instant::now();
     let out = Arc::new(Mutex::new(vec![Second::default(); seconds + 1]));

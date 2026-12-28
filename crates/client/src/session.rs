@@ -86,7 +86,8 @@ pub enum End {
     /// The user chose it in the menu.
     Disconnected,
     /// Do not connect again unless the user asks for it.
-    TakenOver,
+    /// With the name of who took over.
+    TakenOver(String),
     /// Why, in plain English.
     Lost(String),
     /// No picture was ever shown, because the video cannot be decoded. Why, in plain English.
@@ -99,9 +100,7 @@ impl End {
         Some(match self {
             Self::Closed | Self::Disconnected => return None,
             Self::Lost(why) => format!("The connection to the host ended. {why}"),
-            Self::TakenOver => {
-                "Another computer took over the host, so this one was disconnected.".into()
-            }
+            Self::TakenOver(name) => format!("{name} took over, so you were disconnected."),
             Self::Undecodable(why) => format!(
                 "The host's screen cannot be shown, because its video cannot be decoded. {why}"
             ),
@@ -304,7 +303,7 @@ fn read_events(
             ClientEvent::Ended(ended) => {
                 // An error means that the window is closing anyway.
                 let _ = tell.send(match ended {
-                    Ended::TakenOver => End::TakenOver,
+                    Ended::TakenOver(name) => End::TakenOver(name),
                     Ended::Lost(why) => End::Lost(why),
                 });
             }

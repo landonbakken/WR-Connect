@@ -64,7 +64,7 @@ fn main() -> Result<(), String> {
         save("change-host", &mut menu)?;
         menu.grant(Wish::Settings, || true);
         save("settings", &mut menu)?;
-        menu.screen = Screen::InUse;
+        menu.screen = Screen::InUse("Anna".into());
         save("in-use", &mut menu)?;
 
         let address = ([192, 0, 2, 1], 47850).into();
@@ -77,6 +77,10 @@ fn main() -> Result<(), String> {
                 End::Lost("The other computer ended the connection.".into())
                     .in_words()
                     .unwrap_or_default(),
+            ),
+            (
+                "taken-over",
+                End::TakenOver("Ben".into()).in_words().unwrap_or_default(),
             ),
         ];
         for (name, why) in failures {

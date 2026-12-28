@@ -138,9 +138,7 @@ pub fn connect(
 /// For somebody who started the program with words.
 pub fn explain(why: &NotConnected) -> String {
     match why {
-        NotConnected::InUse => {
-            format!("{why} To disconnect it and use this computer instead, add \"--take-over\".")
-        }
+        NotConnected::InUse(_) => format!("{why} To take over, add \"--take-over\"."),
         NotConnected::Failed(text) if text == NOT_FOUND => {
             format!("{text} The host's IP address works too.")
         }

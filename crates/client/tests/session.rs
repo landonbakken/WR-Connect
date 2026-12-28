@@ -698,7 +698,8 @@ fn taken_over(on: &mut On) {
         drop(second);
         player.wait_disconnected();
     });
-    assert_eq!(outcome.end, End::TakenOver);
+    // Not compared as a whole: it names the user of this computer.
+    assert!(matches!(outcome.end, End::TakenOver(_)));
 }
 
 fn the_host_stops(on: &mut On) {

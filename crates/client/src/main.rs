@@ -76,7 +76,7 @@ fn main() -> ExitCode {
             match end {
                 End::Closed | End::Disconnected => 0,
                 End::Lost(_) => 3,
-                End::TakenOver => 4,
+                End::TakenOver(_) => 4,
                 End::Undecodable(_) => 5,
             },
         ),

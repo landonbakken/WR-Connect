@@ -154,7 +154,11 @@ fn another_version_cannot_do_anything_else() {
         (endpoint, connection, send, receive)
     };
     let input = encode(&Input::ReleaseAll).unwrap();
-    let opening = encode(&Opening { take_over: true }).unwrap();
+    let opening = Opening {
+        take_over: true,
+        name: "Anna".into(),
+    };
+    let opening = encode(&opening).unwrap();
     play(async {
         // Messages of a session, also after a good request, are never read as such.
         for bytes in [&opening[..], &input, &[1], &[4], &[0], &[255], &[2; 5000]] {

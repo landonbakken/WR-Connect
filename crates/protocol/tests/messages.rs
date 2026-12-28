@@ -112,12 +112,37 @@ fn control() {
     for bitrate_kbps in [MIN_BITRATE_KBPS - 1, MAX_BITRATE_KBPS + 1] {
         out_of_range(ClientControl::Settings { bitrate_kbps });
     }
-    for take_over in [false, true] {
-        round_trip(Opening { take_over });
+    // The longest name in bytes fits.
+    for name in ["Anna", &"\u{1D538}".repeat(32)] {
+        let name = || name.to_string();
+        for take_over in [false, true] {
+            round_trip(Opening {
+                take_over,
+                name: name(),
+            });
+        }
+        round_trip(Welcome::InUse { name: name() });
+        round_trip(HostControl::TakenOver { name: name() });
     }
     round_trip(Welcome::Started);
-    round_trip(Welcome::InUse);
-    round_trip(HostControl::TakenOver);
+    // Too long, a line end and right-to-left.
+    for name in [&"a".repeat(33), "Anna\nBen", "Anna\u{202E}neB"] {
+        let name = || name.to_string();
+        out_of_range(Opening {
+            take_over: true,
+            name: name(),
+        });
+        out_of_range(Welcome::InUse { name: name() });
+        out_of_range(HostControl::TakenOver { name: name() });
+    }
+    for (raw, clean) in [
+        ("  Anna   O'Neil-2._ ", "Anna O'Neil-2._"),
+        ("<Ben>\r\n", "Ben"),
+        (&format!("{} b", "a".repeat(31)), &"a".repeat(31)),
+        ("\u{202E}!", "Someone"),
+    ] {
+        assert_eq!(clean_name(raw), clean);
+    }
     round_trip(HostControl::Heartbeat { last_frame: None });
     round_trip(HostControl::Heartbeat {
         last_frame: Some(u32::MAX),

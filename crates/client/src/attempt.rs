@@ -136,7 +136,7 @@ pub fn follow<O: Outside>(
             return Err(Trouble::Cancelled);
         }
         let now = outside.now();
-        if !matches!(result, Err(NotConnected::InUse)) {
+        if !matches!(result, Err(NotConnected::InUse(_))) {
             in_use_since = None;
         }
         let waiting = match result {
@@ -200,7 +200,7 @@ pub fn follow<O: Outside>(
                 None if lost => Waiting::Reconnecting,
                 None => return Err(why.into()),
             },
-            Err(NotConnected::InUse)
+            Err(NotConnected::InUse(_))
                 if lost && now.saturating_sub(*in_use_since.get_or_insert(now)) < OWN_SEAT =>
             {
                 Waiting::Reconnecting

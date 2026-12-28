@@ -95,6 +95,10 @@ fn fine() -> Reply {
     )
 }
 
+fn in_use() -> NotConnected {
+    NotConnected::InUse("Anna".into())
+}
+
 fn away() -> Reply {
     Err(NotConnected::Unreachable(([127, 0, 0, 1], 1).into()))
 }
@@ -218,7 +222,7 @@ fn everything_else_ends_it() {
         answer: None,
     };
     let wrong = NotConnected::Refused(Refused::WrongKey);
-    for why in [newer, wrong, NotConnected::InUse] {
+    for why in [newer, wrong, in_use()] {
         for before in [None, Some(fine())] {
             let mut host = Host::new(before.into_iter().chain([Err(why.clone())]));
             let trouble = Trouble::NotConnected(why.clone());
@@ -235,7 +239,7 @@ fn after_a_lost_connection_it_tries_until_the_host_is_back_and_takes_nothing_ove
     let refused = NotConnected::Refused(Refused::WrongKey);
     // Longer than it takes to give up on an update.
     let mut replies = vec![away(); 100];
-    replies.extend([Err(NotConnected::InUse), Ok("connected")]);
+    replies.extend([Err(in_use()), Ok("connected")]);
     let mut host = Host::new(replies);
     assert_eq!(back(&mut host), Ok("connected"));
     assert!(host.now > GIVE_UP);
@@ -243,8 +247,8 @@ fn after_a_lost_connection_it_tries_until_the_host_is_back_and_takes_nothing_ove
     assert!(host.asked.iter().all(|request| *request == Request::Check));
 
     // Somebody else, who stays.
-    let mut host = Host::new([away(), Err(NotConnected::InUse)]);
-    assert_eq!(back(&mut host), Err(NotConnected::InUse.into()));
+    let mut host = Host::new([away(), Err(in_use())]);
+    assert_eq!(back(&mut host), Err(in_use().into()));
     assert!(host.now >= OWN_SEAT);
     assert!(!host.asked.contains(&Request::TakeOver));
 

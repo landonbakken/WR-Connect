@@ -87,7 +87,8 @@ pub enum Screen {
         why: String,
         fix: Option<Wish>,
     },
-    InUse,
+    /// With the name of who is connected.
+    InUse(String),
     Settings,
     /// The box for an invite.
     Invite,
@@ -617,8 +618,8 @@ impl Menu {
         self.attempt = None;
         let (why, fix) = match result {
             Ok(connected) => return Some(connected),
-            Err(Trouble::NotConnected(NotConnected::InUse)) => {
-                self.go(Screen::InUse);
+            Err(Trouble::NotConnected(NotConnected::InUse(name))) => {
+                self.go(Screen::InUse(name));
                 return None;
             }
             // Only by the user, who is on another screen by now.
@@ -700,7 +701,7 @@ impl Menu {
                     // Drawn above.
                     Screen::Reconnecting => None,
                     Screen::Failed { why, fix } => failed(ui, why, *fix, self.entered),
-                    Screen::InUse => in_use(ui),
+                    Screen::InUse(name) => in_use(ui, name),
                     Screen::Settings => self.change_settings(ui),
                     Screen::Invite => self.paste_invite(ui),
                     Screen::Replace => replace(ui),
@@ -1134,9 +1135,9 @@ pub fn wait_for(
     }
 }
 
-fn in_use(ui: &mut egui::Ui) -> Option<Wish> {
-    let text = "Another computer is connected to the host, or was a few seconds ago.";
-    decide(ui, text, "Take over", Wish::TakeOver)
+fn in_use(ui: &mut egui::Ui, name: &str) -> Option<Wish> {
+    let text = format!("{name} is connected, or was a few seconds ago.");
+    decide(ui, &text, "Take over", Wish::TakeOver)
 }
 
 /// Nothing has the keyboard at first, so that no key that is still held decides.

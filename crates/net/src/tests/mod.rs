@@ -112,7 +112,7 @@ fn play<T>(work: impl Future<Output = T>) -> T {
 /// A client up to the start of its session, which then does whatever the test wants.
 async fn joined(address: SocketAddr) -> (Endpoint, Checked) {
     let endpoint = endpoint(ANY, None).unwrap();
-    let checked = check(&endpoint, VERSION, address, &key(), Request::Check).await;
+    let checked = check(&endpoint, VERSION, "Anna", address, &key(), Request::Check).await;
     (endpoint, checked.unwrap())
 }
 
