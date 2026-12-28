@@ -7,10 +7,13 @@ mod roles;
 mod service;
 mod system;
 
-use std::io::{BufRead, Write};
+use std::io::{BufRead, IsTerminal, Write};
 use std::process::ExitCode;
+use std::time::SystemTime;
+use windows::Win32::UI::Shell::FOLDERID_ProgramFiles;
 use wr_connect_host::args::{self, After, Command, Request};
 use wr_connect_host::roles::start;
+use wr_connect_host::tailscale::{self, Found};
 use wr_connect_host::{firewall, key, security, smart_app_control};
 use wr_connect_update::layout::SERVICE_NAME;
 use wr_connect_update::{Outcome, PRODUCT};
@@ -99,7 +102,12 @@ fn perform(command: Command, silent: bool) -> Outcome<()> {
     match command {
         Command::Install => install(silent),
         Command::Uninstall => uninstall(silent),
-        Command::Status => machine::status(),
+        Command::Status => {
+            let status = machine::status();
+            println!();
+            check_tailscale(false);
+            status
+        }
         Command::ShowKey => show_key(),
         Command::Proof => proof::run(),
         Command::ProofReport => proof::report(),
@@ -139,7 +147,7 @@ fn install(silent: bool) -> Outcome<()> {
     println!("Installing. This takes up to two minutes.");
     let version = wr_connect_update::VERSION;
     let installed = wr_connect_host::install::install(&mut machine, version)?;
-    match installed.not_running {
+    let result = match installed.not_running {
         None => {
             println!("{PRODUCT} {version} is installed, and its service is running.");
             println!("It starts by itself with Windows.");
@@ -150,7 +158,28 @@ fn install(silent: bool) -> Outcome<()> {
              Windows will keep trying. Run \"Status\" in a minute, or \"Install or repair\" \
              again."
         )),
-    }
+    };
+    // Last, and only told: nothing about Tailscale changes how the install ended.
+    println!();
+    check_tailscale(!silent && std::io::stdin().is_terminal());
+    result
+}
+
+/// Says whether Tailscale is set up to keep this PC reachable. Only with `may_offer` does it ask
+/// to turn on "Run unattended", which is all that it ever changes.
+fn check_tailscale(may_offer: bool) {
+    let found = match system::known_folder(&FOLDERID_ProgramFiles) {
+        Ok(folder) => tailscale::find(&folder),
+        Err(_) => Found::Unknown,
+    };
+    let mut agree = |question: &str| agreed(question);
+    tailscale::check(
+        &found,
+        &mut |line| println!("{line}"),
+        may_offer.then_some(&mut agree as &mut dyn FnMut(&str) -> bool),
+        SystemTime::now(),
+        tailscale::PATIENCE,
+    );
 }
 
 fn uninstall(silent: bool) -> Outcome<()> {

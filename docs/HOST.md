@@ -87,8 +87,11 @@ For a first install, a repair, new keys or a newer keeper. First check that your
    ```
 
 3. Double-click it. At **Windows protected your PC**, choose **More info** > **Run anyway**.
-4. Type `1` and Enter, then **Yes**. It must end with `is installed, and its service is running.`
-5. Set the PC never to sleep when plugged in, and to turn on after a power cut (BIOS). Use a network cable if you can.
+4. Type `1` and Enter, then **Yes**. It must say `is installed, and its service is running.`
+5. Read the **Tailscale** lines below that (Status, `2`, shows them again). Without these the PC can drop off the network while nobody is there:
+   - **Run unattended** on. The installer offers to turn it on; by hand: Tailscale icon by the clock > **Preferences** > **Run unattended**.
+   - Key expiry off: [admin console](https://login.tailscale.com/admin/machines) > the menu at the far right of the host > **Disable Key Expiry**.
+6. Set the PC never to sleep when plugged in, and to turn on after a power cut (BIOS). Use a network cable if you can.
 
 | What you see | What to do |
 |---|---|
