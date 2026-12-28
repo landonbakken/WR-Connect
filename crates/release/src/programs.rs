@@ -76,8 +76,17 @@ pub fn contains(whole: &[u8], part: &[u8]) -> bool {
     find(whole, part).is_some()
 }
 
+/// The same program with zeros in place of `part`, or `None` if it is not in it. Nothing moves, so the
+/// rest can still be read as a program.
+pub fn blank(whole: &[u8], part: &[u8]) -> Option<Vec<u8>> {
+    let at = find(whole, part)?;
+    let mut blanked = whole.to_vec();
+    blanked[at..at + part.len()].fill(0);
+    Some(blanked)
+}
+
 /// Where `part` starts.
-pub fn find(whole: &[u8], part: &[u8]) -> Option<usize> {
+fn find(whole: &[u8], part: &[u8]) -> Option<usize> {
     match part.first() {
         None => Some(0),
         Some(first) => whole

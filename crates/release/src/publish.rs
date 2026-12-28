@@ -717,13 +717,12 @@ impl<W: World> Run<'_, W> {
         };
         // Exactly this package is in the setup program, and it comes out as it went in.
         let setup = read(&built.setup)?;
-        let at = programs::find(&setup, &built.package)
+        // Compressed bytes say nothing, and could look like a short user name by chance.
+        let without = programs::blank(&setup, &built.package)
             .ok_or("The built setup does not contain the client that was just built.")?;
         if unpack(&built.package)? != built.files {
             return Err("The packed client does not come out as it went in.".into());
         }
-        // Compressed bytes say nothing, and could look like a short user name by chance.
-        let without = [&setup[..at], &setup[at + built.package.len()..]].concat();
         programs::check_program(&without, &private, SYSTEM32_ONLY)
             .map_err(|why| format!("The built setup {why}."))?;
         for (file, name, flags) in [

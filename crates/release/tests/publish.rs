@@ -4,6 +4,7 @@ mod common;
 
 use common::{Fake, keys};
 use wr_connect_release::keys::TEST_PUBLIC_KEYS;
+use wr_connect_release::programs;
 use wr_connect_release::publish::{Mode, release};
 use wr_connect_update::keys::PublicKeys;
 use wr_connect_update::manifest::{
@@ -537,4 +538,16 @@ fn a_release_from_before_the_client_is_not_called_wrong() {
     fake.publish_manifest(json.to_string().as_bytes());
     fake.verify().unwrap();
     assert!(fake.said.contains("before the client"));
+}
+
+#[test]
+fn a_program_can_be_read_without_what_is_packed_in_it() {
+    let program = common::program("VERSION.dll", 0x800, b"");
+    // Between the headers and the list of DLLs, which must not move.
+    let mut packed = program.clone();
+    packed[0x250..0x258].copy_from_slice(b"packaged");
+    let blanked = programs::blank(&packed, b"packaged").unwrap();
+    assert!(blanked == program);
+    assert_eq!(programs::imports(&blanked).unwrap(), ["VERSION.dll"]);
+    assert!(programs::blank(&program, b"packaged").is_none());
 }
