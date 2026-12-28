@@ -6,6 +6,7 @@
 
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -35,9 +36,10 @@ pub fn start(sdl: &Sdl) -> Option<AudioSubsystem> {
         .ok()
 }
 
-/// Plays until the connection is over, at this volume in percent. SDL's sound must be started, and
-/// stay so.
-pub fn play(mut sound: Sound, volume: u8) {
+/// Plays until the connection is over, at this volume in percent, or silently while it is `muted`.
+/// SDL's sound must be started, and stay so.
+pub fn play(mut sound: Sound, volume: u8, muted: &AtomicBool) {
+    let mut now_at = None;
     let mut output: Option<Output> = None;
     let mut said = String::new();
     let mut look_at = Instant::now();
@@ -46,13 +48,29 @@ pub fn play(mut sound: Sound, volume: u8) {
         let now = Instant::now();
         if now >= look_at {
             look_at = now + LOOK_EVERY;
-            if let Err(why) = follow(&mut output, volume) {
+            let before = output.is_some();
+            if let Err(why) = follow(&mut output) {
                 // Once, because it is tried again and again.
                 if why != said {
                     eprintln!("{why}");
                     said = why;
                 }
             }
+            if !before {
+                now_at = None;
+            }
+        }
+        // Only this program's own sound, not the volume in Windows' settings.
+        let wanted = if muted.load(Ordering::Relaxed) {
+            0
+        } else {
+            volume
+        };
+        if let Some(output) = &output
+            && now_at != Some(wanted)
+        {
+            output.set_volume(wanted);
+            now_at = Some(wanted);
         }
         if let Some(output) = &output {
             output.add(packet, now);
@@ -62,7 +80,7 @@ pub fn play(mut sound: Sound, volume: u8) {
 
 /// Opens the default device if there is one and it is not open. SDL would pretend to play when the
 /// last one is gone.
-fn follow(output: &mut Option<Output>, volume: u8) -> Result<(), String> {
+fn follow(output: &mut Option<Output>) -> Result<(), String> {
     if !any_device() {
         *output = None;
         return Err(
@@ -72,7 +90,7 @@ fn follow(output: &mut Option<Output>, volume: u8) -> Result<(), String> {
         );
     }
     if output.is_none() {
-        *output = Some(Output::open(volume).map_err(|why| {
+        *output = Some(Output::open().map_err(|why| {
             format!("The host's sound cannot be played now. It is tried again. {why}")
         })?);
     }
@@ -94,7 +112,7 @@ struct Output {
 }
 
 impl Output {
-    fn open(volume: u8) -> Result<Self, String> {
+    fn open() -> Result<Self, String> {
         let buffer = Box::new(Mutex::new(Buffer::new()?));
         let spec = SDL_AudioSpec {
             format: SDL_AUDIO_F32,
@@ -113,14 +131,16 @@ impl Output {
         let output = Self { stream, buffer };
         // It starts paused.
         // SAFETY: the stream is alive.
-        let started = unsafe {
-            SDL_SetAudioStreamGain(stream, f32::from(volume) / 100.0)
-                && SDL_ResumeAudioStreamDevice(stream)
-        };
+        let started = unsafe { SDL_ResumeAudioStreamDevice(stream) };
         match started {
             true => Ok(output),
             false => Err(sdl3::get_error().to_string()),
         }
+    }
+
+    fn set_volume(&self, percent: u8) {
+        // SAFETY: the stream is alive. It only fails without one.
+        unsafe { SDL_SetAudioStreamGain(self.stream, f32::from(percent) / 100.0) };
     }
 
     fn add(&self, packet: Packet, now: Instant) {

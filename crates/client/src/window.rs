@@ -24,7 +24,12 @@ use crate::letterbox::Letterbox;
 #[cfg(windows)]
 use crate::media_keys::MediaKeys;
 use crate::picture::Picture;
+use crate::session_menu::SessionMenu;
 use crate::ui::Painter;
+
+/// What our own event says: something is in the slots, or the user wants the session's menu.
+const LOOK: i32 = 0;
+const MENU: i32 = 1;
 
 /// A picture that owns its planes, without gaps between rows.
 #[derive(Default)]
@@ -332,6 +337,9 @@ pub struct Window {
     // Before `canvas`, so they are dropped before the renderer and the video system.
     texture: Option<Texture>,
     painter: Painter,
+    /// For the session's menu, which keeps its letters from one session to the next.
+    menu_painter: Painter,
+    session_menu: Option<SessionMenu>,
     pointer: Pointer,
     canvas: WindowCanvas,
     events: EventPump,
@@ -344,6 +352,8 @@ pub struct Window {
     /// The picture is the last one of a lost connection. It is dimmed, and no input goes by it.
     stale: bool,
     immersive: bool,
+    /// The session's menu is open, which needs the mouse.
+    menu: bool,
     /// Only while immersive mode is on and the window has the keyboard.
     #[cfg(windows)]
     media_keys: Option<MediaKeys>,
@@ -379,9 +389,11 @@ impl Window {
 
         // The next session makes others.
         let (cursor_in, cursors) = cursor::slot(|| true);
-        Ok(Self {
+        let mut window = Self {
             texture: None,
             painter: Painter::default(),
+            menu_painter: Painter::default(),
+            session_menu: None,
             pointer: Pointer::new(cursors, cursor_in),
             canvas,
             events,
@@ -392,23 +404,53 @@ impl Window {
             shown: 0,
             stale: false,
             immersive: false,
+            menu: false,
             #[cfg(windows)]
             media_keys: None,
             message: None,
             overlay: Vec::new(),
             scale: None,
-        })
+        };
+        // In a session it would hold up the first pictures.
+        window.session_menu = Some(SessionMenu::new(&mut window)?);
+        Ok(window)
+    }
+
+    /// The menu for a session, closed. `keep_menu` keeps it for the next one.
+    pub fn take_menu(&mut self) -> Result<SessionMenu, String> {
+        match self.session_menu.take() {
+            Some(menu) => Ok(menu),
+            None => SessionMenu::new(self),
+        }
+    }
+
+    pub fn keep_menu(&mut self, mut menu: SessionMenu) {
+        menu.forget();
+        self.session_menu = Some(menu);
     }
 
     /// What another thread calls to make `wait` return, and look in the slots.
     pub fn waker(&self) -> impl Fn() -> bool + Send + use<> {
+        self.sender(LOOK)
+    }
+
+    /// What makes `wait` return an event that `asks_for_menu` knows.
+    pub fn menu_asker(&self) -> impl Fn() -> bool + Send + use<> {
+        self.sender(MENU)
+    }
+
+    pub fn asks_for_menu(&self, event: &Event) -> bool {
+        matches!(event, Event::User { type_, code: MENU, .. } if *type_ == self.wake)
+    }
+
+    fn sender(&self, code: i32) -> impl Fn() -> bool + Send + use<> {
         let (sender, wake) = (self.subsystem.event_sender(), self.wake);
         move || {
             let event = Event::User {
                 timestamp: 0,
                 window_id: 0,
                 type_: wake,
-                code: 0,
+                code,
                 data1: ptr::null_mut(),
                 data2: ptr::null_mut(),
             };
@@ -439,9 +481,11 @@ impl Window {
         self.pointer.at = at;
         self.pictures = pictures;
         self.shown = 0;
+        self.menu = false;
         self.message = None;
         self.overlay.clear();
         self.painter = Painter::default();
+        self.menu_painter.clear();
         self.type_text(None);
         self.draw()?;
         self.canvas.present();
@@ -492,18 +536,60 @@ impl Window {
         self.scale() / density
     }
 
+    /// A place in the window as egui measures it.
+    pub fn to_points(&self, x: f32, y: f32) -> egui::Pos2 {
+        let scale = self.units_per_point();
+        egui::Pos2::new(x / scale, y / scale)
+    }
+
+    /// Where the mouse is, or `None` outside the window.
+    pub fn mouse(&self) -> Option<(f32, f32)> {
+        self.pointer.at
+    }
+
     pub fn has_focus(&self) -> bool {
         self.canvas.window().has_input_focus()
     }
 
-    /// Draws this over everything else from now on.
+    /// Draws this over everything else from now on. While the session's menu is open, it is that.
     pub fn paint(
         &mut self,
         textures: egui::TexturesDelta,
         shapes: Vec<egui::ClippedPrimitive>,
         scale: f32,
     ) -> Result<(), String> {
-        self.painter.set(textures, shapes, scale);
+        let painter = match self.menu {
+            true => &mut self.menu_painter,
+            false => &mut self.painter,
+        };
+        painter.set(textures, shapes, scale);
+        self.draw()?;
+        self.canvas.present();
+        Ok(())
+    }
+
+    /// Gets the letters of the session's menu ready to draw, without drawing.
+    pub fn prepare(&mut self, textures: egui::TexturesDelta, scale: f32) -> Result<(), String> {
+        self.menu_painter.set(textures, Vec::new(), scale);
+        self.menu_painter.load(&self.canvas)
+    }
+
+    /// The mouse is an arrow that can go anywhere, also in immersive mode, until `menu_closes`.
+    pub fn menu_opens(&mut self) {
+        self.menu = true;
+        self.sdl_window().set_mouse_grab(false);
+        // It only shows the arrow, which cannot fail.
+        let _ = self.show_cursor();
+    }
+
+    /// Clears the menu away and goes back to the host's cursor.
+    pub fn menu_closes(&mut self) -> Result<(), String> {
+        self.menu = false;
+        let grab = self.immersive;
+        self.sdl_window().set_mouse_grab(grab);
+        // As in `wait`.
+        let _ = self.show_cursor();
+        self.menu_painter.clear();
         self.draw()?;
         self.canvas.present();
         Ok(())
@@ -600,7 +686,8 @@ impl Window {
     fn show_cursor(&mut self) -> Result<(), String> {
         let letterbox = self.letterbox();
         let over = self.pointer.at.zip(letterbox);
-        let over = over.is_some_and(|((x, y), letterbox)| letterbox.to_host(x, y).is_some());
+        let over =
+            over.is_some_and(|((x, y), letterbox)| letterbox.to_host(x, y).is_some()) && !self.menu;
         let sizes = letterbox
             .zip(self.pointer.host.shape())
             .zip(self.canvas.output_size().ok())
@@ -619,7 +706,9 @@ impl Window {
 
     fn handle(&mut self, event: Event) -> Result<Option<Event>, String> {
         match event {
-            Event::User { type_, .. } if type_ == self.wake => {
+            Event::User {
+                type_, code: LOOK, ..
+            } if type_ == self.wake => {
                 if self.pictures.take(&mut self.held) {
                     self.stale = false;
                     self.upload()?;
@@ -656,6 +745,7 @@ impl Window {
             Event::RenderDeviceReset { .. } | Event::RenderTargetsReset { .. } => {
                 self.texture = None;
                 self.painter.reset();
+                self.menu_painter.reset();
                 self.upload()?;
                 self.draw()?;
                 self.canvas.present();
@@ -800,7 +890,8 @@ impl Window {
         self.draw_overlay()
             .and_then(|()| self.draw_message())
             .map_err(|e| format!("Could not draw the text: {e}"))?;
-        self.painter.draw(&self.canvas)
+        self.painter.draw(&self.canvas)?;
+        self.menu_painter.draw(&self.canvas)
     }
 
     /// White on a dark box, at the top left. Sized by the display's scaling, not the picture's.

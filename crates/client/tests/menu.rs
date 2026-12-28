@@ -204,7 +204,7 @@ fn a_key_does_not_come_back(sdl: &Sdl) {
 }
 
 /// The host refuses the saved key and a typed one, and then the right one is pasted over some digits.
-/// The session is lost, comes back by itself, and is then taken over.
+/// The session is lost, comes back by itself, is ended in its menu, and the next one is taken over.
 fn from_the_menu_to_a_session_and_back(sdl: &Sdl) {
     let folder = folder("menu");
     save_key(&folder.join(KEY_FILE), &old_key()).unwrap();
@@ -272,12 +272,31 @@ fn play_user(user: User, folder: &Path) {
     host.send_frame(frame(0, true, 0, &clip()[0]));
     thread::sleep(Duration::from_millis(500));
 
+    // The user disconnects, which it does not undo by itself.
+    let mut shortcut = key_down(Keycode::M, Mod::LCTRLMOD | Mod::LSHIFTMOD);
+    if let Event::KeyDown { scancode, .. } = &mut shortcut {
+        *scancode = Some(Scancode::M);
+    }
+    user.push(shortcut);
+    thread::sleep(Duration::from_millis(300));
+    for keycode in [Keycode::Down, Keycode::Down, Keycode::Return] {
+        user.press(keycode, none);
+    }
+    stays_away(&mut events, 3);
+    user.press(Keycode::Return, none);
+    connected(&mut events);
+
     // Somebody takes over, and leaves. That was meant, so it does not come back.
     let second = connect(&[address], &key(), Request::TakeOver).unwrap();
     connected(&mut events);
     drop(second);
+    stays_away(&mut events, 4);
+}
+
+/// The client disconnects, or has, and does not come back.
+fn stays_away(events: &mut HostEvents, most: u32) {
     let mut seconds = 0;
-    while seconds < 4 {
+    while seconds < most {
         match events.wait().unwrap() {
             HostEvent::Alive => seconds += 1,
             HostEvent::Connected => panic!("it connected again"),

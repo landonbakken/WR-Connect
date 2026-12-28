@@ -81,13 +81,29 @@ impl Ui {
         })
     }
 
+    /// After a time in which the window's events went elsewhere.
+    pub fn start_again(&mut self, window: &Window) {
+        self.focused = window.has_focus();
+        self.events.clear();
+        // egui forgets what was held.
+        self.events.push(egui::Event::WindowFocused(false));
+        self.events.push(match window.mouse() {
+            Some((x, y)) => egui::Event::PointerMoved(window.to_points(x, y)),
+            None => egui::Event::PointerGone,
+        });
+        self.redraw();
+    }
+
     /// Takes an event of the window.
     pub fn event(&mut self, event: &Event, window: &Window) {
-        let points = |x: f32, y: f32| {
-            let scale = window.units_per_point();
-            Pos2::new(x / scale, y / scale)
-        };
+        let points = |x, y| window.to_points(x, y);
         match event {
+            // Holding it must not also press what comes next.
+            Event::KeyDown {
+                keycode: Some(Keycode::Return | Keycode::KpEnter | Keycode::Space),
+                repeat: true,
+                ..
+            } => return,
             Event::KeyDown {
                 keycode: Some(keycode),
                 keymod,
@@ -204,6 +220,25 @@ impl Ui {
         window: &mut Window,
         show: impl FnMut(&mut egui::Ui),
     ) -> Result<(), String> {
+        let (textures, shapes, scale) = self.run(window, show);
+        window.paint(textures, shapes, scale)
+    }
+
+    /// Makes the letters that `show` needs for the session's menu, and draws nothing.
+    pub fn prepare(
+        &mut self,
+        window: &mut Window,
+        show: impl FnMut(&mut egui::Ui),
+    ) -> Result<(), String> {
+        let (textures, _, scale) = self.run(window, show);
+        window.prepare(textures, scale)
+    }
+
+    fn run(
+        &mut self,
+        window: &mut Window,
+        show: impl FnMut(&mut egui::Ui),
+    ) -> (TexturesDelta, Vec<ClippedPrimitive>, f32) {
         let now = Instant::now();
         let size = window.sdl_window().size();
         let points = Vec2::new(size.0 as f32, size.1 as f32) / window.units_per_point();
@@ -226,7 +261,7 @@ impl Ui {
         self.follow(output.platform_output, window);
         let scale = output.pixels_per_point;
         let shapes = self.context.tessellate(output.shapes, scale);
-        window.paint(output.textures_delta, shapes, scale)
+        (output.textures_delta, shapes, scale)
     }
 
     fn follow(&mut self, output: egui::PlatformOutput, window: &mut Window) {
@@ -374,6 +409,18 @@ impl Painter {
         self.unused.extend(mem::take(&mut delta.free));
         self.shapes = shapes;
         self.scale = scale;
+    }
+
+    /// Draws nothing from now on, but keeps the letters.
+    pub fn clear(&mut self) {
+        self.shapes.clear();
+    }
+
+    /// Makes the textures before they are needed.
+    pub fn load(&mut self, canvas: &WindowCanvas) -> Result<(), String> {
+        self.images
+            .values_mut()
+            .try_for_each(|image| image.texture(canvas).map(drop))
     }
 
     /// The graphics driver restarted and the textures are gone. They are made again when needed.

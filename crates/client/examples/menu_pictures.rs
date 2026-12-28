@@ -1,15 +1,18 @@
-//! Draws every screen of the menu in memory, and saves them as PNG files in the folder that is
+//! Draws every screen of the menu, and the menu of a session, in memory, and saves them as PNG files in the folder that is
 //! named. Nothing is shown on the display, and the user's own settings and key are not read.
 
 use std::ffi::CString;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use sdl3::sys::surface::SDL_SavePNG;
 use wr_connect_client::attempt::Waiting;
 use wr_connect_client::connect::{NOT_FOUND, save_key};
 use wr_connect_client::menu::{Menu, SIZE, Screen, TITLE, Wish};
-use wr_connect_client::session::End;
+use wr_connect_client::picture::Picture;
+use wr_connect_client::session::{End, SESSION_SIZE};
+use wr_connect_client::session_menu::Entry;
 use wr_connect_client::ui::Ui;
 use wr_connect_client::window::Window;
 use wr_connect_net::NotConnected;
@@ -80,8 +83,49 @@ fn main() -> Result<(), String> {
             menu.screen = Screen::Failed { why, wrong_key };
             save(name, &mut menu)?;
         }
+        let name = format!("session-menu-{}.png", scale * 100.0);
+        session_menu(&mut window, scale, &to.join(name))?;
     }
     fs::remove_dir_all(user).map_err(|e| e.to_string())
+}
+
+/// Over a plain picture, with the statistics on.
+fn session_menu(window: &mut Window, scale: f32, file: &Path) -> Result<(), String> {
+    let (width, height) = SESSION_SIZE;
+    window.show(
+        TITLE,
+        (
+            (width as f32 * scale) as u32,
+            (height as f32 * scale) as u32,
+        ),
+    );
+    let mut pictures = window.clear()?;
+    let half = (width * height / 4) as usize;
+    pictures.send(&Picture {
+        width,
+        height,
+        y: &vec![120; half * 4],
+        u: &vec![150; half],
+        v: &vec![110; half],
+        y_stride: width as usize,
+        uv_stride: width as usize / 2,
+    });
+    while window.shown() == 0 {
+        window.wait(Duration::from_secs(1))?;
+    }
+    let mut menu = window.take_menu()?;
+    menu.open(window);
+    for _ in 0..3 {
+        std::thread::sleep(
+            menu.rest()
+                .unwrap_or_default()
+                .min(Duration::from_millis(20)),
+        );
+        menu.draw(window, |entry| entry == Entry::Statistics)?;
+    }
+    save_picture(window, file)?;
+    window.keep_menu(menu);
+    window.clear().map(drop)
 }
 
 fn picture(window: &mut Window, menu: &mut Menu, file: &Path) -> Result<(), String> {
@@ -92,6 +136,10 @@ fn picture(window: &mut Window, menu: &mut Menu, file: &Path) -> Result<(), Stri
             menu.show(ui);
         })?;
     }
+    save_picture(window, file)
+}
+
+fn save_picture(window: &mut Window, file: &Path) -> Result<(), String> {
     let file = CString::new(file.to_string_lossy().as_ref()).map_err(|e| e.to_string())?;
     let pixels = window.read_back()?;
     // SAFETY: the picture and the name are alive during the call.

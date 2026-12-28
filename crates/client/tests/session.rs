@@ -122,6 +122,9 @@ struct Outcome {
     last: Report,
     /// Whether SDL's cursor was ever hidden, which only the host asks for.
     hidden: bool,
+    /// What the user turned on.
+    overlay: bool,
+    muted: bool,
 }
 
 /// The window is the same for all sessions, as in the program.
@@ -186,6 +189,7 @@ fn session(on: &mut On, view_only: bool, script: impl FnOnce(Player) + Send + 's
         stats: Some((Duration::from_millis(20), &mut report)),
         hardware_decoding: false,
         overlay: false,
+        muted: false,
         notice: None,
     };
     let end = run(sdl, window, connected, &mut options).unwrap();
@@ -195,6 +199,8 @@ fn session(on: &mut On, view_only: bool, script: impl FnOnce(Player) + Send + 's
     script.join().unwrap();
     Outcome {
         end,
+        overlay: options.overlay,
+        muted: options.muted,
         last: last.unwrap(),
         hidden,
     }
@@ -319,6 +325,70 @@ fn pictures_and_input(on: &mut On) {
     });
     assert_eq!(outcome.end, End::Closed);
     assert_eq!(outcome.last.skipped, 0);
+}
+
+/// Opened with keys and with the title bar, in a window and in immersive mode.
+fn the_menu(on: &mut On) {
+    let title_bar = on.window.menu_asker();
+    let outcome = session(on, false, move |mut player| {
+        // Until it is drawn.
+        let pause = || thread::sleep(Duration::from_millis(300));
+        let shortcut = |scancode| key_event(scancode, Mod::LCTRLMOD | Mod::LSHIFTMOD, true);
+        let choose = |player: &Player, downs: u32| {
+            for keycode in (0..downs).map(|_| Keycode::Down).chain([Keycode::Return]) {
+                pause();
+                let mut event = press(Scancode::Return);
+                if let Event::KeyDown { keycode: code, .. } = &mut event {
+                    *code = Some(keycode);
+                }
+                player.push(event);
+            }
+            pause();
+        };
+        player.play(0..1);
+        player.wait_shown(1);
+
+        // What is held is released, and nothing goes to the host until it closes.
+        player.push(press(Scancode::A));
+        player.push(click(640.0, 360.0));
+        player.expect(down(A));
+        assert!(matches!(player.input(), Input::MouseMove { .. }));
+        assert!(matches!(player.input(), Input::Button { .. }));
+        player.push(shortcut(Scancode::M));
+        player.expect(Input::ReleaseAll);
+        player.push(press(Scancode::B));
+        player.push(mouse_move(600.0, 300.0));
+        player.push(key_event(Scancode::A, Mod::NOMOD, false));
+        // Statistics.
+        choose(&player, 0);
+        player.push(key_event(Scancode::Return, Mod::NOMOD, false));
+        player.push(press(Scancode::B));
+        player.expect(down(B));
+
+        // Mute.
+        assert!(title_bar());
+        player.expect(Input::ReleaseAll);
+        choose(&player, 1);
+
+        player.push(shortcut(Scancode::I));
+        player.expect(Input::ReleaseAll);
+        player.push(shortcut(Scancode::M));
+        player.expect(Input::ReleaseAll);
+        pause();
+        // The click beside it only closes it.
+        player.push(click(640.0, 360.0));
+        player.push(press(Scancode::B));
+        player.expect(down(B));
+
+        player.push(shortcut(Scancode::M));
+        player.expect(Input::ReleaseAll);
+        // Disconnect.
+        choose(&player, 2);
+        player.expect(Input::ReleaseAll);
+        player.wait_disconnected();
+    });
+    assert_eq!(outcome.end, End::Disconnected);
+    assert!(outcome.overlay && outcome.muted);
 }
 
 fn a_damaged_frame(on: &mut On) {
@@ -619,6 +689,7 @@ fn a_lost_connection(on: &mut On) {
         stats: Some((Duration::from_millis(20), &mut report)),
         hardware_decoding: false,
         overlay: false,
+        muted: false,
         notice: None,
     };
     for round in 0..2 {
@@ -661,6 +732,7 @@ fn sessions() {
     let window = Window::open(&sdl, "Test", (480, 420)).unwrap();
     let on = &mut On { sdl, window };
     pictures_and_input(on);
+    the_menu(on);
     no_typing_before_the_first_picture(on);
     a_stalled_loop(on);
     video_that_cannot_be_decoded(on);

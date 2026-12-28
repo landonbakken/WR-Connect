@@ -788,7 +788,7 @@ fn in_use(ui: &mut egui::Ui) -> Option<Wish> {
     wish
 }
 
-fn style(ui: &mut egui::Ui) {
+pub(crate) fn style(ui: &mut egui::Ui) {
     let style = ui.style_mut();
     for font in style.text_styles.values_mut() {
         *font = FontId::proportional(16.0);
@@ -845,7 +845,7 @@ fn pair(ui: &mut egui::Ui, buttons: impl FnOnce(&mut egui::Ui)) {
     });
 }
 
-fn escape(ui: &egui::Ui) -> bool {
+pub(crate) fn escape(ui: &egui::Ui) -> bool {
     ui.input(|input| input.key_pressed(Key::Escape))
 }
 
@@ -865,6 +865,8 @@ pub fn run(
     if updates.is_none() {
         menu.not_updated = Some(NEVER_UPDATES.into());
     }
+    // They last for a session, and also when it is lost and comes back.
+    let (mut overlay, mut muted) = (false, false);
     loop {
         let begin = mem::replace(&mut begin, Begin::Updated);
         let mut updated = Ok(());
@@ -878,6 +880,9 @@ pub fn run(
         let Some((connected, same_window)) = chosen else {
             return Ok(());
         };
+        if !same_window {
+            (overlay, muted) = (false, false);
+        }
         // In case that was faster than drawing.
         update::report(updates.as_ref());
         let saved = menu.remember().inspect_err(|why| eprintln!("{why}"));
@@ -894,7 +899,8 @@ pub fn run(
             },
             stats: None,
             hardware_decoding: false,
-            overlay: false,
+            overlay,
+            muted,
             notice: saved.map_err(|_| NOT_SAVED).and(updated).err(),
         };
         if !same_window {
@@ -902,8 +908,13 @@ pub fn run(
         }
         let end = session::run(sdl, &mut window, connected, &mut options);
         menu.settings.immersive = options.settings.immersive;
+        (overlay, muted) = (options.overlay, options.muted);
         let why = match end {
             Ok(End::Closed) => return Ok(()),
+            Ok(End::Disconnected) => {
+                menu.go_home();
+                continue;
+            }
             Ok(End::Lost(why)) => {
                 eprintln!("The connection to the host ended. {why}");
                 menu.reconnect(window.waker());
