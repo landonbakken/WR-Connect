@@ -192,11 +192,15 @@ fn copies_that_start_together_agree_on_one_key() {
                 .map(|copy| copy.join().unwrap())
                 .collect()
         });
-        // One that came at a bad moment may fail, but never shows a key that is not used.
         let kept = load(&folder).unwrap().key.to_text();
-        for found in found.into_iter().flatten() {
-            assert!(found.key.to_text() == kept);
-        }
+        assert!(found.iter().all(|found| {
+            // None shows a key that is not used.
+            found
+                .as_ref()
+                .is_ok_and(|found| found.key.to_text() == kept)
+        }));
+        let new = found.iter().flatten().filter(|found| found.is_new).count();
+        assert_eq!(new, 1);
     }
 }
 
