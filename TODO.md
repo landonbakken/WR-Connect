@@ -59,6 +59,7 @@ Measure before and after each change.
   With the release after that one: the installed client updates itself and goes on connecting. Watch whether its window comes to the front. Do this before anyone else relies on it.
   With a newer client than the host: *Updating the host...*, then it connects by itself.
   Reconnecting: restart the host during an immersive session; laptop sleep and wake; Wi-Fi off for 30 s; a key held while the connection drops; *Cancel*; no reconnect after somebody takes over.
+  Host awake: with a short display timeout, the display stays on while connected, also at the lock screen, and an off display comes on when connecting (Windows does not promise that). Sleep from the Start menu still works.
 
 ## Stage 4: Quality of life
 
@@ -78,10 +79,6 @@ Other people reach the owner's host. The owner's wish (2026-12-27): install WR-C
   An invite is a secret: it expires, works for one computer, and is never logged.
 - Decide what happens when a second person connects while someone is on the host, and show who is connected. `[design]`
   The host is a PC that several people share. All use the one host key and may do everything: no guest keys, limits or roles (owner, 2026-12-27). Removing one person means a new key for all. The client window will offer *Take over* or *Cancel* to anyone with the key (approved).
-
-### Host comfort
-
-- Keep the host awake, display on, while a client is connected.
 
 ### Ubuntu client
 
