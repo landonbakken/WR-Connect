@@ -65,7 +65,8 @@ Measure before and after each change.
 
 ### Client window and menus
 
-- Add a small session menu when immersive mode is off: Ctrl+Alt+Del, lock host, desktop or game mouse, statistics, mute, disconnect. `[design]`
+- Add a small session menu: statistics, mute, disconnect; Ctrl+Alt+Del, lock host and game mouse once they work.
+  Design approved 2026-12-27: opened by right-clicking the title bar, clicking its icon, or Ctrl+Shift+M (never sent to the host), also in immersive mode; drawn over the picture only while open.
 - Make Ctrl+Alt+Del (`SendSAS`) and host lock work from the menu; the installer sets the policy that allows it and tells the owner. after: Add a small session menu
 - Add game mouse mode: relative motion with locked pointer, switched only from the menu, never automatically when the host cursor hides. after: Add a small session menu
 
