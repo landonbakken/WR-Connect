@@ -60,14 +60,13 @@ Measure before and after each change.
   With a newer client than the host: *Updating the host...*, then it connects by itself.
   Reconnecting: restart the host during an immersive session; laptop sleep and wake; Wi-Fi off for 30 s; a key held while the connection drops; *Cancel*; no reconnect after somebody takes over.
   Host awake: with a short display timeout, the display stays on while connected, also at the lock screen, and an off display comes on when connecting (Windows does not promise that). Sleep from the Start menu still works.
-  Session menu: with a video playing, open it from the title bar and its icon, in a normal and a maximised window, and with Ctrl+Shift+M in immersive mode; no key stuck after closing. Mute leaves Windows' volume alone and survives a reconnect. Dragging, double-click to maximise and Alt+F4 still work.
+  Session menu: with a video playing, open it from the title bar and its icon, in a normal and a maximised window, and with Ctrl+Shift+M in immersive mode; no key stuck after closing. Mute leaves Windows' volume alone and survives a reconnect. *Lock host* locks the host, and the session then shows the lock screen. Dragging, double-click to maximise and Alt+F4 still work.
   Game mouse, in a real game: slow and fast turns, clicking while turning, the game's own menu shows the pointer, Alt+Tab away and back without a jump, also maximised and immersive.
 
 ## Stage 4: Quality of life
 
 ### Client window and menus
 
-- Add *Lock host* to the session menu. No Ctrl+Alt+Del: the owner does not want the Windows policy it needs (2026-12-28).
 
 ### Guests
 
