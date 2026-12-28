@@ -526,7 +526,8 @@ fn waiting_without_the_menu_can_be_closed(sdl: &Sdl) {
     });
     let result = wait_for(|| Ok(sdl.clone()), &attempt).unwrap();
     assert!(matches!(result, Err(Trouble::Cancelled)));
-    assert_eq!(attempt.waiting(), Some(Waiting::Updating));
+    let looking = "The host is looking for an update.";
+    assert_eq!(attempt.waiting(), Some(Waiting::Updating(looking.into())));
     script.join().unwrap();
     // It hears of that, and does not go on for minutes.
     drop(attempt);

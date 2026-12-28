@@ -86,7 +86,11 @@ fn says(host: &str, status: Option<Status>, text: &str) -> Reply {
 }
 
 fn fine() -> Reply {
-    says("0.1.6", Some(Status::Fine), "Looking.")
+    says(
+        "0.1.6",
+        Some(Status::Fine),
+        "Looking. Try again in a minute.",
+    )
 }
 
 fn away() -> Reply {
@@ -95,7 +99,7 @@ fn away() -> Reply {
 
 fn failure(result: Result<&'static str, Trouble>) -> String {
     match result {
-        Err(Trouble::HostUpdate(why)) => why,
+        Err(Trouble::HostUpdate { why, .. }) => why,
         other => panic!("{other:?}"),
     }
 }
@@ -110,7 +114,8 @@ fn it_connects_by_itself_once_the_host_is_back() {
     // One request, and then only how it goes.
     assert_eq!(host.asked[0], Request::Check);
     assert!(host.asked[1..].iter().all(|it| *it == Request::Status));
-    let shown = [Waiting::InUse, Waiting::Updating, Waiting::Restarting];
+    let looking = Waiting::Updating("Looking.".into());
+    let shown = [Waiting::InUse, looking, Waiting::Restarting];
     assert_eq!(host.shown, shown);
 }
 
@@ -141,8 +146,11 @@ fn the_user_can_cancel() {
 fn a_failure_is_shown_at_once_and_try_again_does_not_repeat_it() {
     let failed = || says("0.1.6", Some(Status::Failed), "It did not start.");
     let mut host = Host::new([failed()]);
-    let why = failure(host.follow(Request::Check));
-    assert!(why.ends_with("0.1.6. It did not start."), "{why}");
+    let why = "The host still has version 0.1.6. It did not start.".into();
+    // Only this makes *Try again* ask for the version that failed.
+    let gave_up = true;
+    let trouble = Trouble::HostUpdate { why, gave_up };
+    assert_eq!(host.follow(Request::Check), Err(trouble));
     assert_eq!(host.asked.len(), 1);
 
     // An answer from before the new try does not count, but one that stays does.
@@ -152,11 +160,32 @@ fn a_failure_is_shown_at_once_and_try_again_does_not_repeat_it() {
     let mut host = Host::new([fine(), failed()]);
     failure(host.follow(Request::Retry));
     assert!(host.now >= OLD_NEWS && host.now <= OLD_NEWS + ASK_EVERY);
+}
 
-    // What a later version may answer is shown as it is.
-    for status in [Some(Status::UnknownRequest), None] {
-        let why = failure(Host::new([says("0.1.6", status, "News.")]).follow(Request::Check));
-        assert!(why.ends_with("News."), "{why}");
+/// The host only tells of the check before, for example because this one takes long. What a later
+/// version may answer is the same: a reason to wait, with its text.
+#[test]
+fn only_a_version_that_was_given_up_on_ends_the_waiting() {
+    for (status, text) in [
+        (Some(Status::Fine), "At its last check, it found nothing."),
+        (None, "Something new."),
+    ] {
+        let slow = (0..20).map(|_| says("0.1.6", status, text));
+        let mut host = Host::new(slow.chain([Ok("connected")]));
+        host.newest = Some(version("0.2.0"));
+        assert_eq!(host.follow(Request::Check), Ok("connected"));
+        assert!(host.now >= Duration::from_secs(60));
+        assert_eq!(host.shown, [Waiting::Updating(text.into())]);
+
+        // Also if GitHub does not answer this computer. In the end the text explains it.
+        let mut host = Host::new([says("0.1.6", status, text)]);
+        match host.follow(Request::Check) {
+            Err(Trouble::HostUpdate { why, gave_up }) => {
+                assert!(why.contains(text) && !gave_up, "{why}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(host.now >= GIVE_UP);
     }
 }
 

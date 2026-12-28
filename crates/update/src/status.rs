@@ -24,30 +24,30 @@ pub struct UpdateStatus {
     pub check: CheckResult,
 }
 
-/// How far the check for an update is that a client asked for.
+/// How the keeper's last check for an update went. It can be from before a client asked, because the
+/// keeper does not say when a check begins, or that it ended like the one before.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CheckResult {
-    /// Still looking, or nobody asked.
+    /// Not known, or it was followed by an update.
     #[default]
     Unknown,
-    /// There is a newer version, which is being downloaded or installed.
+    /// There is a newer version, which is being downloaded or checked now.
     Installing,
-    /// The newest release is not newer than the host.
+    /// The newest release is not newer than the host, or is the one that was given up on.
     Nothing,
     /// Why, in plain English, at most [`MAX_REASON_BYTES`].
     Failed(String),
 }
 
 impl CheckResult {
-    /// The newest result in the end of the keeper's log, with its whole line, which tells it from
-    /// others. The first and the last line may be cut off, and do not count then.
-    pub fn newest(log: &[u8]) -> Option<(String, Self)> {
+    /// The newest result in the end of the keeper's log. The first and the last line may be cut off,
+    /// and do not count then.
+    pub fn newest(log: &[u8]) -> Option<Self> {
         let end = log.iter().rposition(|byte| *byte == b'\n')?;
         let mut lines = log[..end].rsplit(|byte| *byte == b'\n');
         lines.find_map(|line| {
-            let line = String::from_utf8_lossy(line).trim_end().to_owned();
-            let result = Self::read(line.get(TIME_BYTES..)?)?;
-            Some((line, result))
+            let line = String::from_utf8_lossy(line);
+            Self::read(line.trim_end().get(TIME_BYTES..)?)
         })
     }
 
@@ -73,7 +73,7 @@ impl CheckResult {
             .iter()
             .find_map(|start| text.strip_prefix(start))
             .and_then(|rest| version(rest.strip_suffix('.')?))
-            .map(|_| Self::Installing)
+            .map(|_| Self::Unknown)
     }
 }
 
@@ -89,8 +89,9 @@ pub fn plain(reason: &str) -> String {
                 .next_back()
                 .map_or(0, |(letter, _)| letter),
             None => rest[..slash]
-                .rfind(char::is_whitespace)
-                .map_or(0, |space| space + 1),
+                .char_indices()
+                .rfind(|(_, letter)| letter.is_whitespace())
+                .map_or(0, |(at, space)| at + space.len_utf8()),
         };
         // Folders can have spaces in their names, so it goes on to the word after the last `\`.
         let last = rest.rfind('\\').unwrap_or(slash);

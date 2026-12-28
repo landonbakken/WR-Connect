@@ -166,7 +166,7 @@ fn run(
     let connected = match menu::wait_for(start_sdl, &attempt)? {
         Ok(connected) => connected,
         Err(Trouble::Cancelled) => return Ok(End::Closed),
-        Err(Trouble::HostUpdate(why)) => return Err(why),
+        Err(Trouble::HostUpdate { why, .. }) => return Err(why),
         Err(Trouble::NotConnected(NotConnected::OtherVersion { host, .. })) => {
             return Err(too_old(host, not_updated));
         }

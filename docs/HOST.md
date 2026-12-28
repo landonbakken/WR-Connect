@@ -115,7 +115,7 @@ If a new version does not start after 3 tries, WR-Connect says so and uses the o
 
 If it could not look for an update or install one, it says so and connects with the version that is there. If installing a version is cut off twice, it leaves that version out too. **If WR-Connect no longer updates itself, run the newest `WR-Connect-Setup.exe` by hand:** that repairs it, and keeps the settings and the host key.
 
-**If the host is older**, the client shows **Updating the host...**, asks it to look for an update, and connects by itself when the host is back, for up to 3 minutes. Somebody who is connected to the host is not disconnected for that: it updates once nobody is. If the update fails, the client says why and offers **Try again**. A client that is newer than the newest release says so, because the host cannot follow it.
+**If the host is older**, the client shows **Updating the host...**, asks it to look for an update, and connects by itself when the host is back, for up to 3 minutes. Somebody who is connected to the host is not disconnected for that: it updates once nobody is. Meanwhile it shows what the host says about it. If the host went back from a new version, the client says why at once, and **Try again** tries that version again. A client that is newer than the newest release says so, because the host cannot follow it.
 
 A host with 0.1.6 or older does not say that it found nothing or could not download it. Look in its `keeper.log` then (section 5).
 

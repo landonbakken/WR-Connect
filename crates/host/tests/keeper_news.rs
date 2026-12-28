@@ -35,9 +35,18 @@ fn a_rolled_back_version_and_the_last_check() {
     fs::write(programs.join("wr-connect-host.exe.new"), "").unwrap();
     let news = read().unwrap();
     assert!(news.installing);
-    let (line, result) = news.last_check.unwrap();
     let why = "The update server could not be reached (error 12007).";
-    assert!(line.ends_with(why), "{line}");
-    assert_eq!(result, CheckResult::Failed(why.into()));
+    assert_eq!(news.last_check, Some(CheckResult::Failed(why.into())));
+
+    // Nothing in the log can keep the rest from being read.
+    fs::write(
+        data.join("logs").join("keeper.log"),
+        [0xC2, 0xA0, b'\\', b'\n'].repeat(9000),
+    )
+    .unwrap();
+    let news = read().unwrap();
+    assert!(news.rolled_back.is_some() && news.last_check.is_none());
+    fs::write(data.join("state.json"), "{}").unwrap();
+    assert_eq!(read(), None);
     fs::remove_dir_all(folder).unwrap();
 }

@@ -203,25 +203,19 @@ fn older_host() {
     assert_eq!(ask(&host, Request::Check).0, Some(Status::Fine));
     assert!(matches!(next(&mut events), HostEvent::Check));
 
-    // How the check went. A new request does not hear of the one before.
-    for (check, status, words) in [
-        (CheckResult::Installing, Status::Fine, "installing"),
-        (CheckResult::Nothing, Status::Failed, "no newer release"),
-        (
-            CheckResult::Failed("No disk.".into()),
-            Status::Failed,
-            "No disk.",
-        ),
+    // How the last check went is never final, because the update may only just be there.
+    for (check, words) in [
+        (CheckResult::Installing, "downloading"),
+        (CheckResult::Nothing, "nothing new"),
+        (CheckResult::Failed("No disk.".into()), "No disk."),
     ] {
         host.set_update_status(UpdateStatus {
             rolled_back: None,
             check,
         });
-        let (answer, text) = ask(&host, Request::Status);
-        assert_eq!(answer, Some(status));
+        let (status, text) = ask(&host, Request::Status);
+        assert_eq!(status, Some(Status::Fine));
         assert!(text.contains(words), "{text}");
-        assert_eq!(ask(&host, Request::Check).0, Some(Status::Fine));
-        assert!(matches!(next(&mut events), HostEvent::Check));
     }
 }
 

@@ -24,6 +24,7 @@ use super::main_loop::{Event, KeeperNews};
 use super::start::Mode;
 use crate::config::Config;
 use crate::firewall::Rule;
+use crate::run::contained;
 use crate::{address, config, firewall, key};
 
 /// How often the settings and the address are looked at.
@@ -72,6 +73,11 @@ pub fn start(home: Home, key: SharedKey, tell: SyncSender<Event>, log: Log) -> i
         }
         Home::Console { .. } => None,
     };
+    if let Home::Installed(layout) = &home {
+        let (layout, tells) = (*layout, tell.clone());
+        // An error means only that clients hear less.
+        let _ = Builder::new().spawn(move || look_for_news(layout, &tells));
+    }
     let (mode, tells, logs) = (home.mode(), tell.clone(), log.clone());
     Builder::new().spawn(move || look_for_user(mode, &tells, &logs))?;
     Builder::new().spawn(move || {
@@ -89,6 +95,23 @@ pub fn start(home: Home, key: SharedKey, tell: SyncSender<Event>, log: Log) -> i
         }
     })?;
     Ok(())
+}
+
+/// Until main ends. It has a thread of its own and may fail in any way, because this version of the
+/// host must start and work whatever the keeper's files say.
+fn look_for_news(layout: fn() -> Outcome<Layout>, tell: &SyncSender<Event>) {
+    loop {
+        let news = contained(|| {
+            let layout = layout().ok()?;
+            keeper_news(&key::data_folder(&layout).ok()?, &layout.program_folder)
+        });
+        if let Some(Some(news)) = news
+            && tell.send(Event::Keeper(news)).is_err()
+        {
+            return;
+        }
+        sleep(LOOK_EVERY);
+    }
 }
 
 /// Until main ends. An error says nothing about the user, so main then goes on as it was.
@@ -152,11 +175,6 @@ fn look(
             Err(why) => problems.key.say(log, Some(why)),
         }
     }
-    if matches!(home, Home::Installed(_))
-        && let Some(news) = keeper_news(&folder, &programs)
-    {
-        let _ = tell.send(Event::Keeper(news));
-    }
     let (config, problem) = config::load(&folder);
     problems.config.say(log, problem);
     let ip = match home {
@@ -191,7 +209,7 @@ pub fn keeper_news(folder: &Path, programs: &Path) -> Option<KeeperNews> {
     })
 }
 
-fn last_check(log: &Path) -> Option<(String, CheckResult)> {
+fn last_check(log: &Path) -> Option<CheckResult> {
     let mut log = File::open(log).ok()?;
     let start = log.metadata().ok()?.len().saturating_sub(LOG_END);
     log.seek(SeekFrom::Start(start)).ok()?;

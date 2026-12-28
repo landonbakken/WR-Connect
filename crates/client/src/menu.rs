@@ -110,7 +110,7 @@ pub struct Menu {
     attempt: Option<Attempt>,
     /// What the attempt waits for, as it was drawn last.
     pub waiting: Option<Waiting>,
-    /// The host could not update itself, so *Try again* asks for the version that failed too.
+    /// The host gave up on a version, so *Try again* asks for that one too.
     host_failed: bool,
     /// How to find out what the newest release is.
     pub newest: Option<Newest>,
@@ -340,8 +340,8 @@ impl Menu {
             }
             // Only by the user, who is on another screen by now.
             Err(Trouble::Cancelled) => return None,
-            Err(Trouble::HostUpdate(why)) => {
-                self.host_failed = true;
+            Err(Trouble::HostUpdate { why, gave_up }) => {
+                self.host_failed = gave_up;
                 (why, false)
             }
             Err(Trouble::NotConnected(NotConnected::OtherVersion { host, .. })) => {
@@ -491,7 +491,7 @@ impl Menu {
     }
 
     fn connecting(&self, ui: &mut egui::Ui) -> Option<Wish> {
-        if let Some(waiting) = self.waiting {
+        if let Some(waiting) = &self.waiting {
             return updating_host(ui, waiting).then_some(Wish::Back);
         }
         let mut wish = None;
@@ -610,7 +610,7 @@ pub fn updating(ui: &mut egui::Ui, progress: Option<(Version, u8)>) {
 }
 
 /// While an older host updates itself. True if the user cancels.
-fn updating_host(ui: &mut egui::Ui, waiting: Waiting) -> bool {
+fn updating_host(ui: &mut egui::Ui, waiting: &Waiting) -> bool {
     let mut cancel = false;
     ui.vertical_centered(|ui| {
         ui.add_space(50.0);
@@ -649,7 +649,7 @@ pub fn wait_for(
         if let Some(result) = attempt.result(Duration::ZERO) {
             return Ok(result);
         }
-        let now = attempt.waiting().unwrap_or(shown);
+        let now = attempt.waiting().unwrap_or_else(|| shown.clone());
         if now != shown {
             shown = now;
             ui.redraw();
@@ -660,7 +660,7 @@ pub fn wait_for(
                 style(ui);
                 let margin = egui::Frame::central_panel(ui.style()).inner_margin(28);
                 egui::CentralPanel::default().frame(margin).show(ui, |ui| {
-                    cancel |= updating_host(ui, shown);
+                    cancel |= updating_host(ui, &shown);
                 });
             })?;
             if cancel {

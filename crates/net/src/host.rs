@@ -478,14 +478,14 @@ impl Shared {
             Request::Check | Request::TakeOver => Some(HostEvent::Check),
             Request::Retry => Some(HostEvent::Retry),
         };
-        let asks = event.is_some();
         if let Some(event) = event {
             // If it takes too long it must not happen later, when nobody expects it any more.
             let in_time = timeout(STEP, self.emit(event)).await.is_ok();
-            if !in_time {
-                let text = "The host is too busy to look for an update. Try again in a minute.";
+            if !in_time && request == Request::Retry {
+                let text = "The host is too busy to try the update again now.";
                 return asked.answer(Status::Failed, text);
             }
+            // A check that was left out comes by itself, because the keeper checks regularly.
         }
         if self.seat.try_lock().is_err() {
             let text = "Another computer is connected to the host, or was until a few seconds ago. \
@@ -503,30 +503,21 @@ impl Shared {
             );
             return asked.answer(Status::Failed, &text);
         }
-        // What is known is from before this request.
-        if asks {
-            return asked.answer(Status::Fine, LOOKING);
-        }
-        let (status, text) = match status.check {
-            CheckResult::Unknown => (Status::Fine, LOOKING.into()),
-            CheckResult::Installing => {
-                let text = "The host is installing an update. Try again in a minute.";
-                (Status::Fine, text.into())
-            }
+        // None of this is final: it may be from before the update that this client waits for, and the
+        // keeper goes on checking by itself.
+        let text = match status.check {
+            CheckResult::Unknown => "The host is looking for an update.".into(),
+            CheckResult::Installing => "The host is downloading an update.".into(),
             CheckResult::Nothing => {
-                let text = format!(
-                    "It found no newer release. Version {} may not be released yet.",
-                    asked.theirs()
-                );
-                (Status::Failed, text)
+                "At its last check, the host found nothing new to install.".into()
             }
-            CheckResult::Failed(why) => (Status::Failed, format!("It could not update. {why}")),
+            CheckResult::Failed(why) => {
+                format!("The host's last try to update failed, and it goes on trying. {why}")
+            }
         };
-        asked.answer(status, &text)
+        asked.answer(Status::Fine, &text)
     }
 }
-
-const LOOKING: &str = "The host is looking for an update. Try again in a minute.";
 
 /// The one client.
 struct Seated {

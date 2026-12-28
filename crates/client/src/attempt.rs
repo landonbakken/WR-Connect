@@ -20,8 +20,9 @@ use crate::connect::{connect, find};
 pub const GIVE_UP: Duration = Duration::from_secs(3 * 60);
 /// How often to ask how it goes.
 pub const ASK_EVERY: Duration = Duration::from_secs(3);
-/// After *Try again* the host can still tell of the failure before it for so long.
-pub const OLD_NEWS: Duration = Duration::from_secs(10);
+/// After *Try again* a host up to 0.1.6 can still tell of the failure before it for so long. A
+/// version that fails again takes longer than this, because it is started several times.
+pub const OLD_NEWS: Duration = Duration::from_secs(30);
 /// How often to look whether the user cancelled.
 const LOOK: Duration = Duration::from_millis(50);
 
@@ -33,8 +34,13 @@ pub type Newest = fn() -> Option<Version>;
 pub enum Trouble {
     Cancelled,
     NotConnected(NotConnected),
-    /// The host is older and did not update. Why, in plain English. [`Request::Retry`] may help.
-    HostUpdate(String),
+    /// The host is older and did not update.
+    HostUpdate {
+        /// In plain English.
+        why: String,
+        /// The host gave up on a version, so trying again needs [`Request::Retry`].
+        gave_up: bool,
+    },
 }
 
 impl From<NotConnected> for Trouble {
@@ -44,10 +50,10 @@ impl From<NotConnected> for Trouble {
 }
 
 /// What the user sees while the host is updated.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Waiting {
-    /// The host looks for the update, or installs it.
-    Updating,
+    /// The host looks for the update, or installs it. With what it says about that.
+    Updating(String),
     /// Somebody is connected to it.
     InUse,
     /// It does not answer, as while it starts again.
@@ -55,9 +61,10 @@ pub enum Waiting {
 }
 
 impl Waiting {
-    pub fn in_words(self) -> &'static str {
+    pub fn in_words(&self) -> &str {
         match self {
-            Self::Updating => "The host has an older version and is updating itself.",
+            Self::Updating(text) if text.is_empty() => "The host was asked to update itself.",
+            Self::Updating(text) => text,
             Self::InUse => {
                 "Another computer is connected to the host. It is not disconnected for this: the \
                  host updates itself once nobody is connected."
@@ -117,23 +124,31 @@ pub fn follow<O: Outside>(
                 if let Some(newest) = outside.newest()
                     && newest < ours
                 {
-                    return Err(Trouble::HostUpdate(format!(
+                    let why = format!(
                         "The host has version {host}. This computer has version {ours}, but the \
                          newest release is {newest}, so the host cannot update to the same \
                          version. Install the released version here with {CLIENT_SETUP_FILE}."
-                    )));
+                    );
+                    return Err(Trouble::HostUpdate {
+                        why,
+                        gave_up: false,
+                    });
                 }
                 let retried = first == Request::Retry && now.saturating_sub(since) < OLD_NEWS;
                 let waiting = match answer.status {
                     Some(Status::InUse) => Waiting::InUse,
-                    Some(Status::Fine) => Waiting::Updating,
-                    Some(Status::Failed) if retried => Waiting::Updating,
-                    // Also what this version does not know.
-                    _ => {
-                        return Err(Trouble::HostUpdate(format!(
-                            "The host still has version {host}. {}",
-                            answer.text
-                        )));
+                    Some(Status::Failed) if retried => Waiting::Updating(String::new()),
+                    Some(status @ (Status::Failed | Status::UnknownRequest)) => {
+                        return Err(Trouble::HostUpdate {
+                            why: format!("The host still has version {host}. {}", answer.text),
+                            gave_up: status == Status::Failed,
+                        });
+                    }
+                    // A later version may have a new reason to wait, which its text explains.
+                    Some(Status::Fine) | None => {
+                        // Version 0.1.6 says so, but this does that by itself.
+                        let text = answer.text.trim_end_matches(" Try again in a minute.");
+                        Waiting::Updating(text.into())
                     }
                 };
                 // One that did update, but not far enough, has to be asked again.
@@ -146,7 +161,7 @@ pub fn follow<O: Outside>(
                 older = Some(Older {
                     version: host,
                     since,
-                    waiting,
+                    waiting: waiting.clone(),
                 });
                 waiting
             }
@@ -165,21 +180,24 @@ pub fn follow<O: Outside>(
         if let Some(older) = &older
             && now.saturating_sub(older.since) >= GIVE_UP
         {
-            return Err(Trouble::HostUpdate(gave_up(older)));
+            return Err(Trouble::HostUpdate {
+                why: too_long(older),
+                gave_up: false,
+            });
         }
         outside.show(waiting);
         outside.pause(ASK_EVERY);
     }
 }
 
-fn gave_up(older: &Older) -> String {
+fn too_long(older: &Older) -> String {
     let minutes = GIVE_UP.as_secs() / 60;
     let version = older.version;
-    match older.waiting {
-        Waiting::Updating => format!(
-            "The host still has version {version} after {minutes} minutes. It looks for updates by \
-             itself, so try again in a few minutes. If that does not help, install the newest \
-             version on the host by hand."
+    match &older.waiting {
+        Waiting::Updating(text) => format!(
+            "The host still has version {version} after {minutes} minutes. {text} It looks for \
+             updates by itself, so try again in a few minutes. If that does not help, install the \
+             newest version on the host by hand."
         ),
         Waiting::InUse => format!(
             "The host still has version {version}, because another computer is connected to it. It \
@@ -268,7 +286,7 @@ impl<W: Fn() -> bool> Outside for Real<W> {
             .waiting
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .replace(waiting);
+            .replace(waiting.clone());
         if before != Some(waiting) {
             (self.wake)();
         }
@@ -354,6 +372,7 @@ impl Attempt {
 
     /// What it waits for, if the host is being updated.
     pub fn waiting(&self) -> Option<Waiting> {
-        *self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
+        let waiting = self.waiting.lock();
+        waiting.unwrap_or_else(PoisonError::into_inner).clone()
     }
 }

@@ -52,14 +52,7 @@ pub const COUNT_EVERY: Duration = Duration::from_secs(60);
 pub const SAY_AGAIN_AFTER: Duration = Duration::from_secs(600);
 /// The keeper hears the same request of a client again only after this. Until then it has just begun
 /// to check, or keeps the first request for later, so nothing is lost.
-pub const CHECK_AGAIN_AFTER: Duration = Duration::from_secs(10);
-/// The same for a version that was rolled back. Trying it restarts the host several times, so a
-/// request that comes too soon is only one to check.
-pub const RETRY_AGAIN_AFTER: Duration = Duration::from_secs(60);
-/// The keeper does not log a result that is the same as the one before. So this long after a request
-/// without a new line in its log, the last line is the result. It needs a second or two for a check,
-/// and what it downloads can be seen meanwhile.
-pub const CHECKED_AFTER: Duration = Duration::from_secs(10);
+pub const ASK_AGAIN_AFTER: Duration = Duration::from_secs(10);
 /// The most packets of sound in a second. There are 100, and what a short pause held up. The helper
 /// belongs to the user, so another program could make it send more, which the video would pay for.
 pub const MOST_SOUND: u32 = 150;
@@ -76,8 +69,8 @@ pub struct KeeperNews {
     pub rolled_back: Option<Failure>,
     /// It is downloading a new version, or checks one.
     pub installing: bool,
-    /// The last result in its log, with the whole line, which has the time in it.
-    pub last_check: Option<(String, CheckResult)>,
+    /// The last result in its log.
+    pub last_check: Option<CheckResult>,
 }
 
 /// Something that happened. `run` is the number that came with the start of that process.
@@ -154,9 +147,9 @@ pub struct MainLoop {
     user: Option<u32>,
     session: Option<Session>,
     keeper: KeeperNews,
-    /// When the keeper last could begin with a check that a client asked for, and the last line about
-    /// a check in its log then.
-    check: Option<(Instant, Option<String>)>,
+    /// The failure that a client wants to try again. It is no news any more, but the keeper forgets it
+    /// only when it begins.
+    retried: Option<Failure>,
     /// What the network process knows about the update.
     update_status: UpdateStatus,
     /// The number of the newest process.
@@ -243,7 +236,7 @@ impl MainLoop {
             user: None,
             session: None,
             keeper: KeeperNews::default(),
-            check: None,
+            retried: None,
             update_status: UpdateStatus::default(),
             last_run: 0,
             last_frame: 0,
@@ -284,7 +277,12 @@ impl MainLoop {
                 }
                 self.network.wanted = address;
             }
-            Event::Keeper(news) => self.keeper = news,
+            Event::Keeper(news) => {
+                if news.rolled_back != self.retried {
+                    self.retried = None;
+                }
+                self.keeper = news;
+            }
             Event::Network { run, message } => {
                 if self.network.running() == Some(run) {
                     self.heard_network(message, now);
@@ -335,14 +333,8 @@ impl MainLoop {
             NetworkToMain::Alive => self.network.alive(now, &mut self.actions),
             NetworkToMain::Listening => self.say("Clients can connect.".into(), now),
             NetworkToMain::Problem(text) => self.say(format!("Network process: {text}"), now),
-            NetworkToMain::Check => {
-                self.ask(ToKeeper::Check, now);
-            }
-            NetworkToMain::Retry => {
-                if !self.ask(ToKeeper::Retry, now) {
-                    self.ask(ToKeeper::Check, now);
-                }
-            }
+            NetworkToMain::Check => self.ask(ToKeeper::Check, now),
+            NetworkToMain::Retry => self.ask(ToKeeper::Retry, now),
             NetworkToMain::Connected => {
                 self.end_session(now);
                 self.session = Some(Session {
@@ -558,10 +550,6 @@ impl MainLoop {
             self.tell_agent(MainToAgent::End);
             self.tell_helper(MainToHelper::End);
             self.report(now);
-            // The keeper kept the request for later, and only begins now.
-            if self.check.is_some() {
-                self.check_begins(now);
-            }
         }
     }
 
@@ -593,42 +581,15 @@ impl MainLoop {
         }));
     }
 
-    /// False if it was asked for not long ago.
-    fn ask(&mut self, word: ToKeeper, now: Instant) -> bool {
-        self.asked.retain(|(asked, at)| {
-            let again_after = match asked {
-                ToKeeper::Retry => RETRY_AGAIN_AFTER,
-                _ => CHECK_AGAIN_AFTER,
-            };
-            now.saturating_duration_since(*at) < again_after
-        });
-        let news = self.asked.iter().all(|(asked, _)| *asked != word);
-        if news {
+    fn ask(&mut self, word: ToKeeper, now: Instant) {
+        self.asked
+            .retain(|(_, at)| now.saturating_duration_since(*at) < ASK_AGAIN_AFTER);
+        if self.asked.iter().all(|(asked, _)| *asked != word) {
             self.asked.push((word, now));
             self.actions.push(Action::Keeper(word));
-            self.check_begins(now);
-        }
-        news
-    }
-
-    fn check_begins(&mut self, now: Instant) {
-        let line = self.keeper.last_check.as_ref();
-        self.check = Some((now, line.map(|(line, _)| line.clone())));
-    }
-
-    /// How the check stands that a client asked for last.
-    fn check_result(&self, now: Instant) -> CheckResult {
-        if self.keeper.installing {
-            return CheckResult::Installing;
-        }
-        match (&self.check, &self.keeper.last_check) {
-            (Some((since, before)), Some((line, result)))
-                if before.as_ref() != Some(line)
-                    || now.saturating_duration_since(*since) >= CHECKED_AFTER =>
-            {
-                result.clone()
+            if word == ToKeeper::Retry {
+                self.retried.clone_from(&self.keeper.rolled_back);
             }
-            _ => CheckResult::Unknown,
         }
     }
 
@@ -672,9 +633,15 @@ impl MainLoop {
             };
             self.log(line);
         }
+        let rolled_back = self.keeper.rolled_back.as_ref();
         let status = UpdateStatus {
-            rolled_back: self.keeper.rolled_back.clone(),
-            check: self.check_result(now),
+            rolled_back: rolled_back
+                .filter(|failure| Some(*failure) != self.retried.as_ref())
+                .cloned(),
+            check: match self.keeper.installing {
+                true => CheckResult::Installing,
+                false => self.keeper.last_check.clone().unwrap_or_default(),
+            },
         };
         if status != self.update_status {
             self.update_status = status;

@@ -63,7 +63,9 @@
 //!
 //! - A result this version does not know is a refusal. Whatever follows it is not read.
 //! - A request this version does not know is answered with [`Status::UnknownRequest`].
-//! - A status this version does not know still comes with its text, which is shown.
+//! - A status this version does not know still comes with its text. It means the same as
+//!   [`Status::Fine`]: the client shows the text, and goes on waiting for as long as it does for an
+//!   update. So a new status can never mean that the client must stop.
 //!
 //! # Rules for the caller
 //!
@@ -89,10 +91,12 @@
 //!
 //! - [`Request::Check`] once, and then [`Request::Status`] every few seconds on a new connection
 //!   each, until the versions match or the client gives up.
-//! - A host up to 0.1.6 answers [`Status::Failed`] only for a version that was rolled back, or if it
-//!   is overloaded. That it found nothing newer, or could not download it, looks like
-//!   [`Status::Fine`] there. Later ones answer [`Request::Status`] with `Failed` for these too.
-//! - After [`Request::Retry`], the next answers can still be about the failure before it.
+//! - [`Status::Failed`] is only for a version that was rolled back, or if the host is overloaded. It
+//!   ends the waiting. That the host found nothing newer, or could not download it, is never final,
+//!   because a slow check may not have seen the newest release yet. It is [`Status::Fine`], and the
+//!   text says it, but not from a host up to 0.1.6.
+//! - After [`Request::Retry`], the next answers of a host up to 0.1.6 can still be about the failure
+//!   before it.
 
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
@@ -435,13 +439,14 @@ pub enum Request {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Status {
-    /// Nothing is wrong. Connect again in a while to see whether the version has changed.
+    /// The host may still update. Show the text, and connect again in a while to see whether the
+    /// version has changed.
     Fine = 1,
-    /// The update failed or was rolled back, or there is nothing newer. The text says why. Offer
-    /// *Try again*.
+    /// The update failed or was rolled back. The text says why. Offer *Try again*, which sends
+    /// [`Request::Retry`].
     ///
-    /// A rolled back version counts only if it is the client's own ([`Asked::theirs`]) or newer.
-    /// After an older one failed, the client's version may still work.
+    /// Only for a failed version that is the client's own ([`Asked::theirs`]) or newer. After an
+    /// older one failed, the client's version may still work, so the answer is `Fine`.
     Failed = 2,
     /// The host is too old for this request.
     UnknownRequest = 3,
@@ -537,7 +542,7 @@ impl AwaitText {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Answer {
-    /// `None` is a status from a later version. Show the text.
+    /// `None` is a status from a later version. Treat it like [`Status::Fine`].
     pub status: Option<Status>,
     /// One line without control characters. It may be empty.
     pub text: String,

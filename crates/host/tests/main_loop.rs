@@ -213,63 +213,55 @@ fn stop_releases_everything_then_exits() {
     assert_eq!(test.event(Event::Tick), [""; 0]);
 }
 
-fn news(line: &str, result: CheckResult) -> Event {
-    Event::Keeper(KeeperNews {
-        last_check: Some((line.into(), result)),
-        ..Default::default()
-    })
-}
-
 #[test]
-fn clients_hear_how_the_check_went() {
-    let nothing = || news("12:00 nothing", CheckResult::Nothing);
+fn clients_hear_how_the_update_stands() {
+    let news = |news| Event::Keeper(news);
     let mut test = Test::running();
-    // From before anybody asked.
-    assert!(test.event(nothing()).is_empty());
-    let asked = test.network(1, NetworkToMain::Check);
-    assert_eq!(asked, ["keeper Check"]);
-    // The keeper says nothing when the result is the same again, so that takes a while.
-    assert!(test.wait(CHECKED_AFTER - SECOND, &[1, 2]).is_empty());
-    let told = test.wait(SECOND, &[1, 2]);
-    assert_eq!(told, ["network: update Nothing"]);
-
-    // The next request begins afresh, and a new line is a result at once.
-    test.wait(CHECK_AGAIN_AFTER, &[1, 2]);
-    let asked = test.network(1, NetworkToMain::Check);
-    assert_eq!(asked, ["keeper Check", "network: update Unknown"]);
-    let why = CheckResult::Failed("No disk.".into());
-    let told = test.event(news("12:01 failed", why));
+    let last_check = Some(CheckResult::Failed("No disk.".into()));
+    let failed = KeeperNews {
+        last_check,
+        ..Default::default()
+    };
+    let told = test.event(news(failed.clone()));
     assert_eq!(told, ["network: update Failed(\"No disk.\")"]);
-
-    // A download can be seen, and so can a version that was given up on.
-    let installing = Event::Keeper(KeeperNews {
+    assert!(test.event(news(failed.clone())).is_empty());
+    let installing = KeeperNews {
         installing: true,
-        ..Default::default()
-    });
-    assert_eq!(test.event(installing), ["network: update Installing"]);
-    let rolled_back = Event::Keeper(KeeperNews {
-        rolled_back: Some(Failure {
-            version: "9.0.0".parse().unwrap(),
-            reason: "it crashed".into(),
-        }),
-        ..Default::default()
-    });
-    assert_eq!(test.event(rolled_back), ["network: rolled back it crashed"]);
+        ..failed
+    };
+    let told = test.event(news(installing));
+    assert_eq!(told, ["network: update Installing"]);
 }
 
-/// The keeper keeps the request until the session is over, so nothing from before is its result.
+/// The keeper may begin late, and until then its file still has the failure.
 #[test]
-fn a_check_waits_for_the_end_of_the_session() {
-    let mut test = Test::connected();
-    test.event(news("12:00 nothing", CheckResult::Nothing));
-    test.network(1, NetworkToMain::Check);
-    let told = test.wait(CHECKED_AFTER * 2, &[1, 2]);
-    assert!(told.contains(&"network: update Nothing".into()));
-    let ended = test.network(1, NetworkToMain::Disconnected);
-    assert!(ended.contains(&"keeper Alive".into()));
-    assert!(ended.contains(&"network: update Unknown".into()));
-    let told = test.wait(CHECKED_AFTER, &[1, 2]);
-    assert_eq!(told, ["network: update Nothing"]);
+fn a_failure_that_is_tried_again_is_not_told_again() {
+    let rolled_back = || {
+        Event::Keeper(KeeperNews {
+            rolled_back: Some(Failure {
+                version: "9.0.0".parse().unwrap(),
+                reason: "it crashed".into(),
+            }),
+            ..Default::default()
+        })
+    };
+    let mut test = Test::running();
+    assert_eq!(
+        test.event(rolled_back()),
+        ["network: rolled back it crashed"]
+    );
+    let asked = test.network(1, NetworkToMain::Retry);
+    assert_eq!(asked, ["keeper Retry", "network: update Unknown"]);
+    for _ in 0..100 {
+        assert!(test.wait(SECOND, &[1, 2]).is_empty());
+        assert!(test.event(rolled_back()).is_empty());
+    }
+    // It has begun. The same failure after that is a new one.
+    assert!(test.event(Event::Keeper(KeeperNews::default())).is_empty());
+    assert_eq!(
+        test.event(rolled_back()),
+        ["network: rolled back it crashed"]
+    );
 }
 
 #[test]
@@ -288,15 +280,7 @@ fn requests_that_come_too_often_never_reach_the_keeper() {
         }
     }
     // In a minute.
-    assert_eq!((checks, retries), (6, 1));
-    // Trying again too soon at least looks for a newer version.
-    let mut test = Test::running();
-    let retry = |test: &mut Test| test.network(1, NetworkToMain::Retry);
-    assert_eq!(retry(&mut test), ["keeper Retry"]);
-    test.now += SECOND;
-    assert_eq!(retry(&mut test), ["keeper Check"]);
-    test.now += SECOND;
-    assert!(retry(&mut test).is_empty());
+    assert_eq!((checks, retries), (6, 6));
 }
 
 /// A small fixed-seed generator, so a failure can be repeated.

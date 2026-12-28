@@ -9,9 +9,7 @@ fn the_newest_result_in_the_keepers_log() {
         2026-01-31 12:01:00 No update to install. Version 1.0.0 is not newer.\r\n\
         2026-01-31 12:01:01 Version 1.0.0 works.\r\n\
         2026-01-31 12:02:00 The update check failed. Still being wr";
-    let (line, result) = CheckResult::newest(log).unwrap();
-    assert!(line.starts_with("2026-01-31 12:01:00"), "{line}");
-    assert_eq!(result, CheckResult::Nothing);
+    assert_eq!(CheckResult::newest(log), Some(CheckResult::Nothing));
     for nothing in [&b""[..], b"\n", b"\n\n\xFF\xFE\n", b"short\n"] {
         assert_eq!(CheckResult::newest(nothing), None);
     }
@@ -21,8 +19,8 @@ fn the_newest_result_in_the_keepers_log() {
 fn each_kind_of_result() {
     let failed = |why: &str| Some(CheckResult::Failed(why.into()));
     for (text, result) in [
-        ("Downloaded version 1.2.3.", Some(CheckResult::Installing)),
-        ("Installed version 1.2.3.", Some(CheckResult::Installing)),
+        ("Downloaded version 1.2.3.", Some(CheckResult::Unknown)),
+        ("Installed version 1.2.3.", Some(CheckResult::Unknown)),
         ("Installed version 1.2.3 cannot be used: it is gone.", None),
         ("Version 1.2.3 failed: It ended by itself.", None),
         ("The update check failed. No disk.", failed("No disk.")),
@@ -69,5 +67,22 @@ fn a_reason_names_no_files() {
     ] {
         assert_eq!(plain(reason), shown);
     }
+    // Spaces and letters of more than one byte, anywhere around it.
+    let parts = [
+        "\u{A0}", "\u{202F}", "\u{3000}", "é", "😀", "\\", ":", " ", "a",
+    ];
+    for number in 0..parts.len().pow(5) {
+        let part = |place: u32| parts[number / parts.len().pow(place) % parts.len()];
+        let text: String = (0..5).map(part).collect();
+        let shown = plain(&text);
+        assert!(!shown.contains('\\'), "{text}");
+        let line = format!("2026-01-31 12:00:00 The update check failed. {text}\r\n");
+        let _ = CheckResult::newest(line.as_bytes());
+        let _ = CheckResult::newest(format!("{}\n", text.repeat(5)).as_bytes());
+    }
+    assert_eq!(
+        plain("No\u{A0}a\\b\u{202F}here"),
+        "No\u{A0}a file\u{202F}here"
+    );
     assert!(plain(&"é".repeat(1000)).len() <= 500);
 }

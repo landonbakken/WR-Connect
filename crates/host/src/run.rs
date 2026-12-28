@@ -5,8 +5,10 @@
 //! network, a file, the firewall or the log: each has a thread of its own. So whatever goes wrong
 //! with them, the keeper hears that this version works.
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::Builder;
 use std::time::{Duration, Instant};
@@ -38,6 +40,9 @@ pub struct Setup {
 /// log first.
 pub fn end_on_panic(write: fn(&str), end: fn() -> !) {
     std::panic::set_hook(Box::new(move |info| {
+        if CONTAINED.get() {
+            return;
+        }
         // Not the message, which can repeat what the program was working on.
         let place = info.location().map(ToString::to_string).unwrap_or_default();
         let line = format!("The host ends, because of a mistake in it at {place}.");
@@ -47,6 +52,19 @@ pub fn end_on_panic(write: fn(&str), end: fn() -> !) {
         }
         end()
     }));
+}
+
+thread_local! {
+    static CONTAINED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Does work that the host can do without. `None` if it panics, which then does not end the program.
+/// Do not start threads in it.
+pub fn contained<T>(work: impl FnOnce() -> T) -> Option<T> {
+    CONTAINED.set(true);
+    let result = catch_unwind(AssertUnwindSafe(work));
+    CONTAINED.set(false);
+    result.ok()
 }
 
 /// Runs until `STOP` arrives or `input` closes. An error means that the output could no longer be
