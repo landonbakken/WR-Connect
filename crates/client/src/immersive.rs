@@ -11,23 +11,32 @@ pub const MESSAGE_TIME: Duration = Duration::from_secs(2);
 
 pub fn message(on: bool) -> &'static str {
     match on {
-        true => "Immersive mode on. Ctrl+Shift+I to leave.",
+        true => "Ctrl+Shift+M: menu. Ctrl+Shift+I: leave.",
         false => "Immersive mode off. Ctrl+Shift+I to turn it on.",
     }
 }
 
-/// Whether this is Ctrl+Shift+I, with either Ctrl and either Shift. Other modifiers do not matter,
-/// so that one that seems held, but is not, can never lock the user in. Holding it changes the
-/// mode only once.
+/// Whether this is Ctrl+Shift+I.
 pub fn is_toggle(event: &Event) -> bool {
+    is_shortcut(event, Scancode::I)
+}
+
+/// Whether this is Ctrl+Shift+M, which opens and closes the session's menu.
+pub fn is_menu(event: &Event) -> bool {
+    is_shortcut(event, Scancode::M)
+}
+
+/// With either Ctrl and either Shift. Other modifiers do not matter, so that one that seems held,
+/// but is not, can never lock the user in. Holding it counts only once.
+fn is_shortcut(event: &Event, key: Scancode) -> bool {
     matches!(
         event,
         Event::KeyDown {
-            scancode: Some(Scancode::I),
+            scancode: Some(scancode),
             keymod,
             repeat: false,
             ..
-        } if has(*keymod, CTRL) && has(*keymod, SHIFT)
+        } if *scancode == key && has(*keymod, CTRL) && has(*keymod, SHIFT)
     )
 }
 

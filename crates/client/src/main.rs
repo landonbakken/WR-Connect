@@ -74,7 +74,7 @@ fn main() -> ExitCode {
         Ok(end) => (
             end.in_words(),
             match end {
-                End::Closed => 0,
+                End::Closed | End::Disconnected => 0,
                 End::Lost(_) => 3,
                 End::TakenOver => 4,
                 End::Undecodable(_) => 5,
@@ -208,6 +208,7 @@ fn run(wanted: Wanted, notice: Option<&'static str>, again: Again) -> Result<End
         stats: wanted.stats.then_some((STATS_EVERY, &mut print)),
         hardware_decoding: wanted.hardware_decoding,
         overlay: wanted.overlay,
+        muted: false,
         notice,
     };
     let mut window = Window::open(&sdl, TITLE, SESSION_SIZE)?;

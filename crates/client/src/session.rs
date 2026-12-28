@@ -9,6 +9,7 @@
 //! | clipboard | shares what is copied, and ends soon after the connection |
 //! | Tailscale | for statistics only, asks now and then whether the connection is relayed |
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -21,12 +22,15 @@ use wr_connect_protocol::messages::InputQueue;
 use crate::clipboard::{self, Copies};
 use crate::cursor::CursorSender;
 use crate::decode::{Decoder, Fallback};
-use crate::immersive::{MESSAGE_TIME, is_toggle, message};
+use crate::immersive::{MESSAGE_TIME, is_menu, is_toggle, message};
 use crate::input::Controls;
+use crate::session_menu::{Entry, SessionMenu};
 use crate::settings::Settings;
 use crate::sound;
 use crate::stats::{Report, Stats};
 use crate::tailscale::{self, Route};
+#[cfg(windows)]
+use crate::title_bar::TitleBar;
 use crate::window::{PictureSender, Window};
 
 /// How long the decoder may be busy without once catching up.
@@ -59,8 +63,10 @@ pub struct Options<'a> {
     /// Decode on the graphics hardware if it can. Not the default, because software was 2 to 3 ms
     /// faster for a mostly still desktop, and starts and changes resolution sooner.
     pub hardware_decoding: bool,
-    /// Whether to show statistics over the picture.
+    /// Whether to show statistics over the picture. The user can change it.
     pub overlay: bool,
+    /// Whether the host's sound is silent on this computer. The user can change it.
+    pub muted: bool,
     /// Something to tell the user when it starts.
     pub notice: Option<&'static str>,
 }
@@ -69,6 +75,8 @@ pub struct Options<'a> {
 pub enum End {
     /// The user closed the window.
     Closed,
+    /// The user chose it in the menu.
+    Disconnected,
     /// Do not connect again unless the user asks for it.
     TakenOver,
     /// Why, in plain English.
@@ -78,10 +86,10 @@ pub enum End {
 }
 
 impl End {
-    /// `None` if the user closed the window, who knows that.
+    /// `None` if the user ended it, who knows that.
     pub fn in_words(&self) -> Option<String> {
         Some(match self {
-            Self::Closed => return None,
+            Self::Closed | Self::Disconnected => return None,
             Self::Lost(why) => format!("The connection to the host ended. {why}"),
             Self::TakenOver => {
                 "Another computer took over the host, so this one was disconnected.".into()
@@ -95,7 +103,7 @@ impl End {
 
 /// Shows the host in the window until either side ends it. Then the window is hidden, or if the
 /// connection was lost it stays, with the last picture dimmed and the mouse and keyboard let go.
-/// `options` keep the immersive mode that the user chose, and lose the notice, for the next session.
+/// `options` keep what the user chose, and lose the notice, for the next session.
 /// Must be called on the main thread.
 pub fn run(
     sdl: &Sdl,
@@ -109,15 +117,11 @@ pub fn run(
         sound,
         events,
     } = connected;
+    let mut menu = window.take_menu()?;
     let decoder = Fallback::open(options.hardware_decoding)?;
-    let title = match options.view_only {
-        true => "WR-Connect (view only)",
-        false => "WR-Connect",
-    };
-    let waiting = format!("{title} - waiting for the first picture");
     let pictures = window.begin()?;
     // Only the title would be wrong.
-    let _ = window.sdl_window().set_title(&waiting);
+    let _ = window.sdl_window().set_title(&title(options, true));
     client.set_bitrate(options.settings.quality.kbps());
     let cursors = window.cursor_sender();
     let audio = sound::start(sdl);
@@ -125,6 +129,7 @@ pub fn run(
     let leave_clipboard = options.view_only || !options.settings.clipboard;
     let (copies, messages) = clipboard::start(window, leave_clipboard, client.clips());
     let stats = &Stats::new(Instant::now());
+    let muted = &AtomicBool::new(options.muted);
     let (tell, ended) = mpsc::channel();
     let end = thread::scope(|scope| {
         let failed = tell.clone();
@@ -135,13 +140,11 @@ pub fn run(
             }
         });
         if audio.is_some() {
-            scope.spawn(move || sound::play(sound, volume));
+            scope.spawn(move || sound::play(sound, volume, muted));
         }
         scope.spawn(move || read_events(events, &cursors, &copies, stats, &tell));
-        let wanted = options.stats.is_some() || options.overlay;
-        let routes = wanted.then(|| tailscale::watch(client.address().ip()));
-        let news = (&ended, &messages, routes);
-        let end = show(window, title, &client, news, stats, options);
+        let news = (&ended, &messages);
+        let end = show(window, &mut menu, &client, news, stats, muted, options);
         // What follows may take a while, and nothing handles keys then.
         // The count begins again with a dimmed window.
         let shown = window.shown();
@@ -160,6 +163,7 @@ pub fn run(
         drop(client);
         dimmed.and(end)
     });
+    window.keep_menu(menu);
     // The program may end after this, and a paste that is running must hear why it failed.
     let limit = Instant::now() + CLIPBOARD_ENDS;
     while messages
@@ -301,18 +305,30 @@ fn read_events(
 }
 
 /// What the other threads tell the one that shows the window.
-type News<'a> = (
-    &'a Receiver<End>,
-    &'a Receiver<&'static str>,
-    Option<Receiver<Option<Route>>>,
-);
+type News<'a> = (&'a Receiver<End>, &'a Receiver<&'static str>);
+
+/// `waiting` is before the first picture.
+fn title(options: &Options, waiting: bool) -> String {
+    let state = match (options.view_only, options.muted) {
+        (true, true) => " (view only, muted)",
+        (true, false) => " (view only)",
+        (false, true) => " (muted)",
+        (false, false) => "",
+    };
+    let rest = match waiting {
+        true => "waiting for the first picture",
+        false => "Menu: right-click here or Ctrl+Shift+M",
+    };
+    format!("WR-Connect{state} - {rest}")
+}
 
 fn show(
     window: &mut Window,
-    title: &str,
+    menu: &mut SessionMenu,
     client: &Client,
-    (ended, messages, routes): News,
+    (ended, messages): News,
     stats: &Stats,
+    muted: &AtomicBool,
     options: &mut Options,
 ) -> Result<End, String> {
     let view_only = options.view_only;
@@ -324,6 +340,10 @@ fn show(
             }
         }
     };
+    let watch = || tailscale::watch(client.address().ip());
+    let mut routes = (options.stats.is_some() || options.overlay).then(watch);
+    #[cfg(windows)]
+    let _title_bar = TitleBar::watch(window);
     let mut now = Instant::now();
     let mut controls = Controls::new(now);
     let mut queue = InputQueue::default();
@@ -336,7 +356,8 @@ fn show(
     }
     let mut waiting = true;
     let mut reported = now;
-    let mut overlaid = now;
+    // `None` to show them at once.
+    let mut overlaid = Some(now);
     // Said when no other message is up. That it is relayed is said once each time it becomes so.
     let mut notice = options.notice.take();
     let mut relayed = false;
@@ -360,8 +381,8 @@ fn show(
             reported = now;
             report(stats.report(now, window.shown()));
         }
-        if options.overlay && now - overlaid >= OVERLAY_EVERY {
-            overlaid = now;
+        if options.overlay && overlaid.is_none_or(|last| now - last >= OVERLAY_EVERY) {
+            overlaid = Some(now);
             window.show_overlay(stats.overlay_report(now, window.shown()).parts())?;
         }
         if let Some(route) = routes.as_ref().and_then(|routes| routes.try_recv().ok()) {
@@ -384,9 +405,38 @@ fn show(
             window.show_message(text, now + 2 * MESSAGE_TIME)?;
         }
         window.expire_message(now)?;
+        let ticked = |entry| match entry {
+            Entry::Statistics => options.overlay,
+            Entry::Mute => options.muted,
+            Entry::Disconnect => false,
+        };
+        match menu.draw(window, ticked)? {
+            Some(Entry::Statistics) => {
+                options.overlay = !options.overlay;
+                overlaid = None;
+                if options.stats.is_none() {
+                    routes = options.overlay.then(watch);
+                }
+                if !options.overlay {
+                    window.show_overlay(Vec::new())?;
+                }
+                // Shows them.
+                continue;
+            }
+            Some(Entry::Mute) => {
+                options.muted = !options.muted;
+                muted.store(options.muted, Ordering::Relaxed);
+                let _ = window.sdl_window().set_title(&title(options, waiting));
+            }
+            Some(Entry::Disconnect) => break Ok(End::Disconnected),
+            None => {}
+        }
         let mut timeout = controls.next_heartbeat().saturating_duration_since(now);
         if let Some(end) = window.message_end() {
             timeout = timeout.min(end.saturating_duration_since(now));
+        }
+        if let Some(rest) = menu.rest() {
+            timeout = timeout.min(rest);
         }
         // Everything that is waiting goes first, so that a heartbeat never names a key whose
         // release is still queued, as after the system has held up this loop.
@@ -394,7 +444,22 @@ fn show(
             match window.wait(timeout) {
                 Ok(None) => {}
                 Ok(Some(event)) if closes(&event) => break 'session Ok(End::Closed),
+                Ok(Some(event)) if is_menu(&event) || window.asks_for_menu(&event) => {
+                    if !menu.is_open() {
+                        // Its Ctrl and Shift too.
+                        controls.release_all(&mut queue);
+                        send(&mut queue);
+                        menu.open(window);
+                    } else if let Err(why) = menu.close(window) {
+                        break 'session Err(why);
+                    }
+                }
                 Ok(Some(event)) if !view_only && is_toggle(&event) => {
+                    if menu.is_open()
+                        && let Err(why) = menu.close(window)
+                    {
+                        break 'session Err(why);
+                    }
                     let on = !controls.immersive();
                     if let Err(why) = set_immersive(on, window, &mut controls, &mut queue) {
                         break 'session Err(why);
@@ -402,6 +467,16 @@ fn show(
                     send(&mut queue);
                     options.settings.immersive = on;
                     (options.immersive_changed)(on);
+                }
+                Ok(Some(event)) if menu.is_open() => {
+                    // Of these, the host's side needs only whether the window has the keyboard.
+                    if matches!(event, Event::Window { .. }) {
+                        controls.event(&event, None, &mut queue);
+                        send(&mut queue);
+                    }
+                    if let Err(why) = menu.event(&event, window) {
+                        break 'session Err(why);
+                    }
                 }
                 // Nobody should type into a screen that they cannot see.
                 Ok(Some(Event::KeyDown { .. })) if window.shown() == 0 => {}
@@ -419,7 +494,7 @@ fn show(
         now = Instant::now();
         if waiting && window.shown() > 0 {
             waiting = false;
-            let _ = window.sdl_window().set_title(title);
+            let _ = window.sdl_window().set_title(&title(options, false));
         }
     };
     controls.release_all(&mut queue);
