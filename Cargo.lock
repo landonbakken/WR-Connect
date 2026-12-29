@@ -1828,7 +1828,7 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 
 [[package]]
 name = "wr-connect-client"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "cc",
  "egui",
@@ -1849,7 +1849,7 @@ dependencies = [
 
 [[package]]
 name = "wr-connect-clipboard"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "png",
  "sha2",
@@ -1860,7 +1860,7 @@ dependencies = [
 
 [[package]]
 name = "wr-connect-host"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1877,7 +1877,7 @@ dependencies = [
 
 [[package]]
 name = "wr-connect-keeper"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "minisign",
  "serde_json",
@@ -1888,7 +1888,7 @@ dependencies = [
 
 [[package]]
 name = "wr-connect-net"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "quinn",
  "quinn-proto",
@@ -1902,7 +1902,7 @@ dependencies = [
 
 [[package]]
 name = "wr-connect-protocol"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "hmac",
  "postcard",
@@ -1914,7 +1914,7 @@ dependencies = [
 
 [[package]]
 name = "wr-connect-release"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "minisign",
  "rpassword",
@@ -1925,7 +1925,7 @@ dependencies = [
 
 [[package]]
 name = "wr-connect-setup"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "minisign",
  "windows",
@@ -1935,7 +1935,7 @@ dependencies = [
 
 [[package]]
 name = "wr-connect-sound"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "unsafe-libopus",
  "wr-connect-protocol",
@@ -1943,7 +1943,7 @@ dependencies = [
 
 [[package]]
 name = "wr-connect-update"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "minisign",
  "minisign-verify",
@@ -1954,7 +1954,7 @@ dependencies = [
 
 [[package]]
 name = "wr-connect-winproc"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "windows",
  "wr-connect-update",
