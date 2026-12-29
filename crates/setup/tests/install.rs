@@ -15,7 +15,9 @@ use wr_connect_setup::install::{
 use wr_connect_setup::package::{File, pack, unpack};
 use wr_connect_setup::starter::start;
 use wr_connect_setup::uninstall::uninstall;
-use wr_connect_setup::windows_parts::{remove_entry, save_shortcut, shortcut_target, system32};
+use wr_connect_setup::windows_parts::{
+    remove_entry, remove_shortcut, save_shortcut, shortcut_target, system32,
+};
 use wr_connect_update::Version;
 use wr_connect_update::layout::{CLIENT_FILE, ClientLayout, GUEST_FILE, STARTER_FILE};
 
@@ -142,6 +144,20 @@ fn junction(link: &Path, to: &Path) {
         .stdout(Stdio::null())
         .status();
     assert!(done.unwrap().success());
+}
+
+/// Also if its path is written in another way than in the shortcut, but no other program's shortcut.
+#[test]
+fn only_its_own_shortcut_is_deleted() {
+    let pc = Pc::new();
+    pc.install(1).unwrap();
+    let shortcut = &pc.places.shortcut;
+    remove_shortcut(shortcut, &pc.version(1).join(CLIENT_FILE)).unwrap();
+    assert!(shortcut.exists());
+    let other_way = pc.folder.join("menu/..");
+    let exe = ClientLayout::new(&other_way).starter_exe();
+    remove_shortcut(shortcut, &exe).unwrap();
+    assert!(!shortcut.exists());
 }
 
 #[test]

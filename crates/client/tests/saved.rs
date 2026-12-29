@@ -112,7 +112,9 @@ fn assert_private(file: &Path) {
         .unwrap();
         text.to_string().unwrap()
     };
-    let user = access.strip_prefix("D:P(A;;FA;;;SY)(A;;FA;;;S-1-5-21-");
+    let user = access.strip_prefix("D:P(A;;FA;;;SY)(A;;FA;;;");
     let user = user.and_then(|rest| rest.strip_suffix(')'));
-    assert!(user.is_some_and(|user| !user.contains('(')), "{access}");
+    // The built-in administrator, who runs this on GitHub, is written as LA.
+    let one = |user: &str| user == "LA" || user.starts_with("S-1-5-21-") && !user.contains('(');
+    assert!(user.is_some_and(one), "{access}");
 }

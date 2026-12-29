@@ -117,8 +117,13 @@ pub fn shortcut_target(shortcut: &Path) -> Option<PathBuf> {
 /// Deletes a shortcut only if it starts this program.
 pub fn remove_shortcut(shortcut: &Path, exe: &Path) -> Outcome<()> {
     let lower = |path: &Path| path.to_string_lossy().to_lowercase();
+    // Windows may write it in another way in the shortcut, such as with long names.
+    let real = |path: &Path| std::fs::canonicalize(path).ok();
+    let is_it = |target: &Path| {
+        lower(target) == lower(exe) || real(target).is_some_and(|found| real(exe) == Some(found))
+    };
     match shortcut_target(shortcut) {
-        Some(target) if lower(&target) == lower(exe) => remove_file_if_there(shortcut),
+        Some(target) if is_it(&target) => remove_file_if_there(shortcut),
         _ => Ok(()),
     }
 }
